@@ -31,7 +31,7 @@ installed, check its version and move on. Don't reinstall it.
   they now recommend a different Python version or install command, follow the docs and tell the
   team.
 - [ ] **LeRobot**, inside the env, with the motor drivers for the SO-101 arms:
-  `pip install 'lerobot[feetech]'`
+  `pip install "lerobot[feetech]"` (double quotes, so it also works in Windows cmd.exe)
 - [ ] **Hugging Face login** with your own token: `hf auth login` (older versions:
   `huggingface-cli login`). Paste the token at the prompt. Never write it to a file in the repo.
 - [ ] **Dev tools**, inside the env: `pip install ruff==0.17.6 pytest`. That's the same ruff
@@ -66,8 +66,12 @@ Pick your OS:
 
   ```bash
   python -c "import lerobot; print(lerobot.__version__)"
-  ruff check . && ruff format --check .
+  ruff check .
+  ruff format --check .
   ```
+
+  Run the commands one per line: Windows PowerShell 5.1 doesn't support `&&`. Both ruff
+  commands must pass.
 
 - [ ] When everything works, tick your name on
   [issue #3 (Dev environment for everyone)](https://github.com/gonnzalofr/Benelux_Hack/issues/3).
@@ -78,8 +82,8 @@ Pick your OS:
 
 - **Never push to `main`.** It's protected. Branch as `<your-github-name>/<topic>`, keep PRs
   small and focused on one area, and fill in the PR template.
-- **Before opening a PR:** run `git pull --rebase origin main`, then
-  `ruff check . && ruff format --check .` (plus `pytest` if `tests/` exists). Self-review the
+- **Before opening a PR:** run `git pull --rebase origin main`, then `ruff check .` and
+  `ruff format --check .` (plus `pytest` if `tests/` exists). All must pass. Self-review the
   diff against [REVIEW.md](../REVIEW.md) with your AI assistant (in Claude Code: `/code-review`).
 - **After opening a PR:** comment `@coderabbitai review` if it didn't run automatically. Address
   its comments or reply with why not, and resolve the threads. Merge only when `lint` is green,

@@ -26,8 +26,8 @@ it.
    `conda install -y ffmpeg -c conda-forge`.
    First check https://huggingface.co/docs/lerobot/en/installation. If it now recommends a
    different Python version or install command, follow the docs and tell me.
-3. **LeRobot**, inside the env: `pip install 'lerobot[feetech]'` (the motor drivers for the
-   SO-101 arms).
+3. **LeRobot**, inside the env: `pip install "lerobot[feetech]"` (the motor drivers for the
+   SO-101 arms). Keep the double quotes so it also works in Windows cmd.exe.
 4. **Hugging Face login**: `hf auth login` (on older versions, `huggingface-cli login`). I paste
    my own token myself. Never write it to a file in the repo.
 5. **Dev tools**, inside the env: `pip install ruff==0.17.6 pytest`. That's the same ruff version
@@ -48,8 +48,9 @@ it.
 3. Create a local `.env` (it's already gitignored) for machine-specific values, e.g.
    `ROBOT_FOLLOWER_PORT=` and `ROBOT_LEADER_PORT=`. Leave the values empty until the arm is
    plugged in.
-4. Smoke test: `python -c "import lerobot; print(lerobot.__version__)"`, then
-   `ruff check . && ruff format --check .` in the repo.
+4. Smoke test: `python -c "import lerobot; print(lerobot.__version__)"`, then `ruff check .`
+   and `ruff format --check .` in the repo, as separate commands (Windows PowerShell 5.1
+   doesn't support `&&`). Check that each one succeeds.
 5. When everything works, tick my name on issue #3 (Dev environment for everyone):
    `gh issue view 3 -R gonnzalofr/Benelux_Hack`, then edit the checkbox next to my username.
 
@@ -57,8 +58,9 @@ it.
 
 - **Never push to `main`.** It's protected. Branch as `<your-github-name>/<topic>`, keep PRs
   small and focused on one area, and fill in the PR template.
-- **Before opening a PR:** `git pull --rebase origin main`, run
-  `ruff check . && ruff format --check .` (plus `pytest` if `tests/` exists), and self-review
+- **Before opening a PR:** `git pull --rebase origin main`, then run `ruff check .` and
+  `ruff format --check .` as separate commands (plus `pytest` if `tests/` exists), check that
+  each one passes, and self-review
   the diff against `REVIEW.md` (in Claude Code: `/code-review`).
 - **After opening a PR:** comment `@coderabbitai review`, address its comments or reply with why
   not, and resolve threads. Merge only when `lint` is green, and always squash-merge. Ask me
