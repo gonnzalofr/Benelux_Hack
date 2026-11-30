@@ -22,7 +22,7 @@ installed, check its version and move on. Don't reinstall it.
 - [ ] **Miniforge** (conda). Create and activate the env, then add ffmpeg:
 
   ```bash
-  conda create -y -n lerobot python=3.10
+  conda create -y -n lerobot python=3.12
   conda activate lerobot
   conda install -y ffmpeg -c conda-forge
   ```
@@ -30,8 +30,10 @@ installed, check its version and move on. Don't reinstall it.
   Check the [LeRobot install docs](https://huggingface.co/docs/lerobot/en/installation) first. If
   they now recommend a different Python version or install command, follow the docs and tell the
   team.
-- [ ] **LeRobot**, inside the env, with the motor drivers for the SO-101 arms:
-  `pip install "lerobot[feetech]"` (double quotes, so it also works in Windows cmd.exe)
+- [ ] **LeRobot**, inside the env, with the motor drivers for the SO-101 arms (`feetech`) and the
+  record / replay / calibrate tools (`core_scripts`):
+  `pip install "lerobot[feetech,core_scripts]"`. Keep the double quotes so it also works in
+  Windows cmd.exe.
 - [ ] **Hugging Face login** with your own token: `hf auth login` (older versions:
   `huggingface-cli login`). Paste the token at the prompt. Never write it to a file in the repo.
 - [ ] **Dev tools**, inside the env: `pip install ruff==0.17.6 pytest`. That's the same ruff

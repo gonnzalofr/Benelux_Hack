@@ -22,12 +22,13 @@ it.
 
 1. **Git** and **GitHub CLI** (`gh`). Then run `gh auth login` (HTTPS, browser login).
 2. **Miniforge** (conda). Create the env:
-   `conda create -y -n lerobot python=3.10`, then `conda activate lerobot`, then
+   `conda create -y -n lerobot python=3.12`, then `conda activate lerobot`, then
    `conda install -y ffmpeg -c conda-forge`.
    First check https://huggingface.co/docs/lerobot/en/installation. If it now recommends a
    different Python version or install command, follow the docs and tell me.
-3. **LeRobot**, inside the env: `pip install "lerobot[feetech]"` (the motor drivers for the
-   SO-101 arms). Keep the double quotes so it also works in Windows cmd.exe.
+3. **LeRobot**, inside the env: `pip install "lerobot[feetech,core_scripts]"`. `feetech` is the
+   motor driver for the SO-101 arms, and `core_scripts` adds the record / replay / calibrate
+   tools. Keep the double quotes so it also works in Windows cmd.exe.
 4. **Hugging Face login**: `hf auth login` (on older versions, `huggingface-cli login`). I paste
    my own token myself. Never write it to a file in the repo.
 5. **Dev tools**, inside the env: `pip install ruff==0.17.6 pytest`. That's the same ruff version
