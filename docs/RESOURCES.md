@@ -49,6 +49,6 @@ LeRobot is Hugging Face's Python library for real robots. It covers teleoperatio
 
 ## 5. Prep before Thursday 3 Dec
 
-1. Everyone: `pip install lerobot` and get a Hugging Face account and token. Read the LeRobot imitation-learning tutorial.
+1. Everyone: set up your laptop with the [laptop setup checklist](LAPTOP_SETUP.md) (or paste the [local agent prompt](LOCAL_AGENT_PROMPT.md) into your AI session). You need a Hugging Face account and token for it. Read the LeRobot imitation-learning tutorial.
 2. Book GPU access for training (Colab or HF / Nebius credits). Training ACT takes hours, so start recording data early on day 1.
 3. Choose the demo idea and assign roles: data/teleop, training, perception/LLM layer, integration and demo.
