@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit config. Schema and docs: https://docs.coderabbit.ai/reference/configuration
+language: en-US
+tone_instructions: "Be concise and concrete. Prioritise safety, secrets and hardware issues over style."
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: false
+  poem: false
+  in_progress_fortune: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^main$"
+
+  # Large data and model artifacts: never review (they should not be in git anyway).
+  path_filters:
+    - "!outputs/**"
+    - "!data/**"
+    - "!wandb/**"
+    - "!**/*.safetensors"
+    - "!**/*.pt"
+    - "!**/*.pth"
+    - "!**/*.ckpt"
+    - "!**/*.parquet"
+    - "!**/*.mp4"
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Review against the team rules in REVIEW.md at the repo root. Flag as blockers:
+        - secrets, API keys or tokens committed (including .env files);
+        - datasets, recordings or model checkpoints committed instead of linked on the Hugging Face Hub;
+        - PRs that mix unrelated areas (suggest splitting).
+    - path: "**/*.py"
+      instructions: |
+        Apply REVIEW.md. For hardware or motion code (LeRobot, SO-101, ElRobot, motors, serial):
+        - require a clear stop/safety path (try/finally, context manager or signal handler that
+          disables torque or returns to rest on Ctrl+C or exceptions);
+        - require conservative default speed, acceleration and torque, with faster settings opt-in;
+        - flag hard-coded serial ports, device paths or camera indices (/dev/ttyACM0, COM3, ...);
+          they must come from config, CLI args or environment variables;
+        - flag changes that could break the demo script.
+        Keep comments short; skip pure style nits that ruff already enforces.
+    - path: "**/*.md"
+      instructions: |
+        Check that setup steps, env vars and commands in the docs match the code changes in this PR
+        (REVIEW.md rule: docs follow setup).
+
+chat:
+  auto_reply: true
