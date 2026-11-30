@@ -2,6 +2,8 @@
 
 Event: 3–4 Dec 2026, Holst Centre (HTC 31), Eindhoven. Day 1 09:00–16:00, day 2 08:30–15:00. No overnight hacking, so you get about 13 hours of build time.
 
+Bring an ID card or passport for check-in at reception (per https://luma.com/hdg4ktrb).
+
 Track: **Embodied, with northstar**. Build a physical AI demo on ElRobot arms (also available: Franka FR3, vacuum-gripper arms, SO-101, Dobot Magician, Reachy Mini, Unitree Go2, Jetson Orin Nano).
 
 Sponsors to keep in mind: Hugging Face, NormaCore (the company behind ElRobot), ElevenLabs (voice), Avular.
@@ -31,7 +33,7 @@ LeRobot is Hugging Face's Python library for real robots. It covers teleoperatio
 
 ## 3. Other hardware (pick one at most, as a stretch goal)
 
-- **Reachy Mini** (expressive desk robot, Python SDK, simulator available): https://huggingface.co/docs/reachy_mini/index.md. Run the daemon first, then your scripts.
+- **Reachy Mini** (expressive desk robot, Python SDK, simulator available): https://huggingface.co/docs/reachy_mini/index. Run the daemon first, then your scripts.
 - **Unitree** via LeRobot (G1 guide; there's no Go2 guide): https://huggingface.co/docs/lerobot/en/unitree_g1
 - **Jetson Orin Nano**: use it for on-device inference (a small VLM or the policy). Expect to spend time setting it up.
 
@@ -45,7 +47,7 @@ LeRobot is Hugging Face's Python library for real robots. It covers teleoperatio
 
 **Pattern:** one narrow, visual task, done reliably, plus a "wow" layer (voice instructions via ElevenLabs, or a VLM that decides what to pick). Perceive → decide → act, exactly as the track describes.
 
-## 5. Prep before Wednesday
+## 5. Prep before Thursday 3 Dec
 
 1. Everyone: `pip install lerobot` and get a Hugging Face account and token. Read the LeRobot imitation-learning tutorial.
 2. Book GPU access for training (Colab or HF / Nebius credits). Training ACT takes hours, so start recording data early on day 1.
