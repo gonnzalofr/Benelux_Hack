@@ -1,0 +1,2 @@
+# Hooks must keep LF endings, or sh fails on Linux, macOS and WSL2 when core.autocrlf is on.
+.githooks/* text eol=lf
