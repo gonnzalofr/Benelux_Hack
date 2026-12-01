@@ -9,24 +9,28 @@ if [ -n "$BASE" ]; then
     echo "ERROR: BASE=$BASE is not a commit here (CI needs actions/checkout with fetch-depth: 0)."
     exit 1
   fi
-  files=$(git diff --name-only --diff-filter=ACMR "$BASE"...HEAD)
+  files=$(git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$BASE"...HEAD)
   # Every commit in the PR, so a secret added and then deleted still counts.
-  added=$(git log -p --format= "$BASE"..HEAD -- . ':!.githooks' | grep '^+[^+]')
+  diff=$(git log -p --format= "$BASE"..HEAD -- . ':!.githooks/pre-commit') \
+    || { echo "ERROR: git log $BASE..HEAD failed."; exit 1; }
   size() { git cat-file -s "HEAD:$1"; }
 else
   if [ "$(git branch --show-current)" = main ]; then
     echo "BLOCKED: you are on main, which is protected. Run: git switch -c <your-github-name>/<topic>"
     exit 1
   fi
-  files=$(git diff --cached --name-only --diff-filter=ACMR)
-  added=$(git diff --cached -U0 -- . ':!.githooks' | grep '^+[^+]')
+  files=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR)
+  diff=$(git diff --cached -U0 -- . ':!.githooks/pre-commit') || { echo "ERROR: git diff failed."; exit 1; }
   size() { git cat-file -s ":$1"; }
 fi
-[ -z "$files" ] && exit 0
+# Added lines only, read inside diff hunks so the +++ file headers are skipped.
+added=$(printf '%s\n' "$diff" | awk '/^diff --git/{h=0} /^@@/{h=1} h && /^\+/')
+[ -z "$files" ] && [ -z "$added" ] && exit 0
 fail=0
 
 # Rule 2: datasets, checkpoints, videos and archives belong on the HF Hub, not in git.
 while IFS= read -r f; do
+  [ -z "$f" ] && continue
   case "$f" in
     data/* | outputs/* | wandb/* | *.safetensors | *.pt | *.pth | *.ckpt | *.onnx | *.parquet | \
     *.mp4 | *.mov | *.avi | *.mkv | *.zip | *.tar | *.tar.* | *.tgz)
@@ -40,7 +44,8 @@ $files
 EOF
 
 # Rules 1 and 2: a gitignored path added with git add -f (.env, outputs/, checkpoints...).
-ignored=$(printf '%s\n' "$files" | git check-ignore --no-index --stdin)
+ignored=""
+[ -n "$files" ] && ignored=$(printf '%s\n' "$files" | git check-ignore --no-index --stdin)
 if [ -n "$ignored" ]; then
   echo "BLOCKED: gitignored file(s) force-added (REVIEW.md rules 1 and 2):"
   printf '%s\n' "$ignored" | sed 's/^/  /'
