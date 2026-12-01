@@ -11,8 +11,8 @@ if [ -n "$BASE" ]; then
   fi
   files=$(git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$BASE"...HEAD)
   # Every commit in the PR, so a secret added and then deleted still counts.
-  # --diff-merges=first-parent also shows lines added while resolving a merge.
-  diff=$(git log -p --format= --diff-merges=first-parent "$BASE"..HEAD -- . ':!.githooks/pre-commit') \
+  # --full-history walks every merged branch; --diff-merges=first-parent shows merge resolutions.
+  diff=$(git log -p --format= --full-history --diff-merges=first-parent "$BASE"..HEAD -- . ':!.githooks/pre-commit') \
     || { echo "ERROR: git log $BASE..HEAD failed."; exit 1; }
   size() { git cat-file -s "HEAD:$1"; }
 else
