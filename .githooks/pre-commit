@@ -1,0 +1,96 @@
+#!/bin/sh
+# Team commit guard: REVIEW.md blockers 1, 2 and 4, plus ruff on the Python files you commit.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Skip once (urgent):     git commit --no-verify   (CI runs the same checks on the PR anyway)
+# CI mode:                BASE=origin/main sh .githooks/pre-commit   checks the PR instead of the staged files
+
+if [ -n "$BASE" ]; then
+  if ! git rev-parse -q --verify "$BASE^{commit}" >/dev/null; then
+    echo "ERROR: BASE=$BASE is not a commit here (CI needs actions/checkout with fetch-depth: 0)."
+    exit 1
+  fi
+  files=$(git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$BASE"...HEAD)
+  # Every commit in the PR, so a secret added and then deleted still counts.
+  # --full-history walks every merged branch; --diff-merges=first-parent shows merge resolutions.
+  diff=$(git log -p --format= --full-history --diff-merges=first-parent "$BASE"..HEAD -- . ':!.githooks/pre-commit') \
+    || { echo "ERROR: git log $BASE..HEAD failed."; exit 1; }
+  size() { git cat-file -s "HEAD:$1"; }
+else
+  if [ "$(git branch --show-current)" = main ]; then
+    echo "BLOCKED: you are on main, which is protected. Run: git switch -c <your-github-name>/<topic>"
+    exit 1
+  fi
+  files=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR)
+  diff=$(git diff --cached -U0 -- . ':!.githooks/pre-commit') || { echo "ERROR: git diff failed."; exit 1; }
+  size() { git cat-file -s ":$1"; }
+fi
+# Added lines only, read inside diff hunks so the +++ file headers are skipped.
+added=$(printf '%s\n' "$diff" | awk '/^diff --git/{h=0} /^@@/{h=1} h && /^\+/')
+[ -z "$files" ] && [ -z "$added" ] && exit 0
+fail=0
+
+# Rule 2: datasets, checkpoints, videos and archives belong on the HF Hub, not in git.
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  case "$f" in
+    data/* | outputs/* | wandb/* | *.safetensors | *.pt | *.pth | *.ckpt | *.onnx | *.parquet | \
+    *.mp4 | *.mov | *.avi | *.mkv | *.zip | *.tar | *.tar.* | *.tgz)
+      echo "BLOCKED $f: datasets/checkpoints/videos go to the HF Hub (REVIEW.md rule 2)"; fail=1 ;;
+  esac
+  if [ "$(size "$f" 2>/dev/null || echo 0)" -gt 5000000 ]; then
+    echo "BLOCKED $f: over 5 MB, put it on the HF Hub (REVIEW.md rule 2)"; fail=1
+  fi
+done <<EOF
+$files
+EOF
+
+# Rules 1 and 2: a gitignored path added with git add -f (.env, outputs/, checkpoints...).
+ignored=""
+[ -n "$files" ] && ignored=$(printf '%s\n' "$files" | git check-ignore --no-index --stdin)
+if [ -n "$ignored" ]; then
+  echo "BLOCKED: gitignored file(s) force-added (REVIEW.md rules 1 and 2):"
+  printf '%s\n' "$ignored" | sed 's/^/  /'
+  fail=1
+fi
+
+# Rule 1: tokens and keys (HF, Anthropic/OpenAI, ElevenLabs, GitHub, AWS, W&B, private keys).
+# A dummy value in a test can carry the comment gitleaks:allow on the same line.
+secret='hf_[A-Za-z0-9]{30,}|sk-(ant-|proj-)?[A-Za-z0-9_-]{20,}|sk_[a-f0-9]{32,}|gh[pousr]_[A-Za-z0-9]{30,}'
+secret="$secret|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY"
+secret="$secret|WANDB_API_KEY[[:space:]]*=[[:space:]]*['\"]?[A-Za-z0-9]{30,}"
+if printf '%s\n' "$added" | grep -v 'gitleaks:allow' | grep -Eq "$secret"; then
+  echo "BLOCKED: something that looks like a token or private key is in the diff (REVIEW.md rule 1)."
+  echo "  Read it from an environment variable instead. If one was pushed already, rotate it."
+  fail=1
+fi
+
+# Rule 4 (warning only, CodeRabbit judges): hard-coded serial ports in Python.
+py=$(printf '%s\n' "$files" | grep '\.py$')
+if [ -n "$py" ]; then
+  if [ -n "$BASE" ]; then pydiff=$(git diff -U0 "$BASE"...HEAD -- '*.py'); else pydiff=$(git diff --cached -U0 -- '*.py'); fi
+  ports=$(printf '%s\n' "$pydiff" | grep '^+[^+]' | grep -E '/dev/tty(ACM|USB)[0-9]|tty\.usbmodem|["'\'']COM[0-9]+["'\'']')
+  if [ -n "$ports" ]; then
+    printf '%s\n' "$ports"
+    echo "WARNING: hard-coded serial port above? Read it from .env/config (REVIEW.md rule 4). Not blocking."
+  fi
+fi
+
+# Ruff on the staged Python files (hook only; CI runs ruff on the whole repo).
+if [ -n "$py" ] && [ -z "$BASE" ]; then
+  ruff=$(command -v ruff)
+  [ -z "$ruff" ] && [ -x .venv/Scripts/ruff.exe ] && ruff=.venv/Scripts/ruff.exe
+  [ -z "$ruff" ] && [ -x .venv/bin/ruff ] && ruff=.venv/bin/ruff
+  if [ -z "$ruff" ]; then
+    echo "NOTE: ruff not found (activate your env). Skipping lint here; CI still runs it."
+  else
+    git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' | xargs -0 "$ruff" check \
+      || { echo "  Fix with: ruff check --fix .  then git add the files"; fail=1; }
+    git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' | xargs -0 "$ruff" format --check \
+      || { echo "  Fix with: ruff format .  then git add the files"; fail=1; }
+  fi
+fi
+
+if [ "$fail" != 0 ] && [ -z "$BASE" ]; then
+  echo "Commit refused. Fix the above, or skip once with: git commit --no-verify"
+fi
+exit "$fail"

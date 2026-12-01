@@ -30,6 +30,12 @@ wandb/
 *.pt
 *.pth
 *.ckpt
+*.onnx
+*.parquet
+*.mp4
+*.mov
+*.avi
+*.mkv
 
 # Editors / OS
 .vscode/

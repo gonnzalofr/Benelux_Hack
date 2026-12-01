@@ -54,6 +54,8 @@ Pick your OS:
 ## 2. Set up the repo
 
 - [ ] Clone it into your projects folder: `gh repo clone gonnzalofr/Benelux_Hack`
+- [ ] Turn on the team commit guard, in the repo folder: `git config core.hooksPath .githooks`.
+  It checks each commit for secrets, datasets/checkpoints, big files and ruff.
 - [ ] Read [README.md](../README.md), [CONTRIBUTING.md](../CONTRIBUTING.md),
   [REVIEW.md](../REVIEW.md) and [RESOURCES.md](RESOURCES.md).
 - [ ] Create a local `.env` in the repo root for machine-specific values. It's already

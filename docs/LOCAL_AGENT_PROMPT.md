@@ -44,6 +44,7 @@ it.
 ## 2. Repo setup
 
 1. Ask me which folder I keep projects in. Clone there: `gh repo clone gonnzalofr/Benelux_Hack`.
+   Then, in the repo, turn on the team commit guard: `git config core.hooksPath .githooks`.
 2. Read `README.md`, `CONTRIBUTING.md`, `REVIEW.md`, `docs/RESOURCES.md` and
    `docs/LAPTOP_SETUP.md`, and follow them.
 3. Create a local `.env` (it's already gitignored) for machine-specific values, e.g.
