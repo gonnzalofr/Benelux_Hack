@@ -23,6 +23,7 @@ def server(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "TAPS_FILE", tmp_path / "taps.csv")
+    monkeypatch.setattr(module, "CALIBRATION_FILE", tmp_path / "calibration.csv")
     return module
 
 
@@ -556,9 +557,12 @@ const elements = {
   light: makeEl("light"),
   label: makeEl("label"),
   target: makeEl("target", { hidden: true }),
+  calTarget: makeEl("calTarget", { hidden: true }),
+  calText: makeEl("calText", { hidden: true }),
   status: makeEl("status"),
   viewport: makeEl("viewport"),
   fingerMode: makeEl("fingerMode"),
+  calibrateBtn: makeEl("calibrateBtn", { hidden: true }),
   gear: makeEl("gear"),
   panel: makeEl("panel", { hidden: true }),
   setObject: makeEl("setObject"),
@@ -616,16 +620,19 @@ const ctx = vm.createContext({
   },
   setInterval: () => 0,
   setTimeout: () => 0,
+  clearTimeout: () => {},
+  setImmediate,
   Number, Math, Set, Object, Array, JSON, Date, Error, Promise,
   __elements: elements,
   __fetchCalls: fetchCalls,
 });
 vm.runInContext(pageScript, ctx);
-const out = vm.runInContext("(async () => { " + testSnippet + " })()", ctx);
-Promise.resolve(out).then(
-  (v) => { process.stdout.write(JSON.stringify(v)); },
-  (err) => { console.error(err); process.exit(1); },
-);
+new Promise((r) => setImmediate(r))
+  .then(() => vm.runInContext("(async () => { " + testSnippet + " })()", ctx))
+  .then(
+    (v) => { process.stdout.write(JSON.stringify(v)); },
+    (err) => { console.error(err); process.exit(1); },
+  );
 """
     proc = subprocess.run(
         [node, "-e", runner],
@@ -746,3 +753,410 @@ return { beforeLabel, beforeSlider, afterBgOnly, afterAngleLabel, afterAngleEdit
     assert res["afterBgOnly"].get("angle", 270) == 270
     assert res["afterAngleLabel"] == "45°"
     assert res["afterAngleEdit"]["angle"] == 45
+
+
+# -- calibration mode (app/API.md "Calibration mode") ----------------------------------------
+
+
+def test_normal_trials_report_calibration_false_without_corner_or_id(server):
+    client = server.app.test_client()
+    initial = client.get("/api/current").get_json()
+    assert initial["calibration"] is False
+    assert "corner" not in initial and "calibration_id" not in initial
+
+    normal = client.post("/api/next", json={"object": "mug"}).get_json()
+    assert normal["calibration"] is False
+    assert "corner" not in normal and "calibration_id" not in normal
+
+    cal = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    assert cal["calibration"] is True and cal["corner"] == 0 and cal["calibration_id"]
+
+    after = client.post("/api/next", json={"object": "key"}).get_json()
+    assert after["calibration"] is False
+    assert "corner" not in after and "calibration_id" not in after
+
+
+def test_calibration_four_corners_logged_separately_from_taps(server):
+    from urllib.parse import urlencode
+
+    client = server.app.test_client()
+    # Before any calibration exists, ?id=latest returns an empty, incomplete session.
+    assert client.get("/api/calibration?id=latest").get_json() == {
+        "calibration_id": None,
+        "complete": False,
+        "taps": [],
+    }
+    assert client.get("/api/calibration?id=missing").status_code == 404
+
+    # Manual settings must not interfere with calibration trials.
+    client.post("/api/settings", json={"object": "mug", "bg": "wood", "angle": 45})
+    client.get("/api/current?w=1180&h=820")  # demo iPad 11" CSS px -> ~100 CSS px inset
+
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    assert c0["calibration"] is True and c0["corner"] == 0
+    assert c0["object"] is None and c0["image"] is None and c0["angle"] == 0.0
+    assert c0["target"]["x"] == pytest.approx(100 / 1180, abs=1e-4)
+    assert c0["target"]["y"] == pytest.approx(100 / 820, abs=1e-4)
+    cal_id = c0["calibration_id"]
+
+    # Newly started calibration is immediately queryable even before corner 0's tap arrives.
+    q = urlencode({"id": cal_id})
+    assert client.get(f"/api/calibration?{q}").get_json() == {
+        "calibration_id": cal_id,
+        "complete": False,
+        "taps": [],
+    }
+
+    inset = {"x": 0.085, "y": 0.122}
+    expected_targets = [
+        (0.085, 0.122),
+        (0.915, 0.122),
+        (0.915, 0.878),
+        (0.085, 0.878),
+    ]
+    # Restart a fresh calibration with explicit inset and walk all 4 corners.
+    cal_id2 = None
+    trial_ids = []
+    for k, (ex, ey) in enumerate(expected_targets):
+        step = client.post(
+            "/api/next", json={"calibration": True, "corner": k, "inset": inset}
+        ).get_json()
+        assert step["calibration"] is True and step["corner"] == k
+        assert step["target"] == {"x": pytest.approx(ex), "y": pytest.approx(ey)}
+        if k == 0:
+            cal_id2 = step["calibration_id"]
+            assert cal_id2 != cal_id
+        else:
+            assert step["calibration_id"] == cal_id2
+        assert client.get("/api/current").get_json()["calibration_id"] == cal_id2
+        trial_ids.append(step["trial_id"])
+
+        tap_body = {
+            "trial_id": step["trial_id"],
+            "run_id": step["run_id"],
+            "touch": {"x": ex + 0.002, "y": ey - 0.003},
+            "touch_px": {"x": round((ex + 0.002) * 1180), "y": round((ey - 0.003) * 820)},
+            "screen_px": {"w": 1180, "h": 820},
+        }
+        res = client.post("/api/tap", json=tap_body)
+        assert res.status_code == 200
+        body = res.get_json()
+        assert body["ok"] is True and body["calibration"] is True
+        # One-tap-per-trial rule still applies to calibration trials.
+        assert client.post("/api/tap", json=tap_body).status_code == 409
+
+        cal_state = client.get(f"/api/calibration?{urlencode({'id': cal_id2})}").get_json()
+        assert cal_state["calibration_id"] == cal_id2
+        assert cal_state["complete"] is (k == 3)
+        assert len(cal_state["taps"]) == k + 1
+
+    # Calibration taps live in calibration.csv ONLY, never in taps.csv or GET /api/taps.
+    assert not server.TAPS_FILE.exists()
+    assert client.get("/api/taps?since=-1").get_json() == []
+    header = server.CALIBRATION_FILE.read_text(encoding="utf-8").splitlines()[0]
+    assert header.split(",") == server.CALIBRATION_CSV_COLUMNS
+
+    # GET /api/calibration?id=latest returns numbers as numbers (not strings).
+    latest = client.get("/api/calibration?id=latest").get_json()
+    assert latest["calibration_id"] == cal_id2 and latest["complete"] is True
+    assert [t["trial_id"] for t in latest["taps"]] == trial_ids
+    assert [t["corner"] for t in latest["taps"]] == [0, 1, 2, 3]
+    first_tap = latest["taps"][0]
+    assert isinstance(first_tap["trial_id"], int) and isinstance(first_tap["corner"], int)
+    assert isinstance(first_tap["target"]["x"], float)
+    assert isinstance(first_tap["touch"]["x"], float)
+    assert first_tap["screen_px"] == {"w": 1180, "h": 820}
+
+
+def test_late_calibration_tap_still_routes_to_calibration_csv(server):
+    from urllib.parse import urlencode
+
+    client = server.app.test_client()
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    # A normal trial starts before corner 0's tap arrives.
+    normal = client.post("/api/next", json={"object": "mug"}).get_json()
+    assert normal["calibration"] is False
+
+    reply = client.post(
+        "/api/tap",
+        json={
+            "trial_id": c0["trial_id"],
+            "run_id": c0["run_id"],
+            "touch": {"x": 0.09, "y": 0.12},
+            "screen_px": {"w": 1180, "h": 820},
+        },
+    )
+    assert reply.status_code == 200 and reply.get_json()["calibration"] is True
+    assert client.get("/api/taps?since=-1").get_json() == []
+    cal = client.get(f"/api/calibration?{urlencode({'id': c0['calibration_id']})}").get_json()
+    assert len(cal["taps"]) == 1 and cal["taps"][0]["trial_id"] == c0["trial_id"]
+
+
+def test_calibration_validation_session_rules_and_screen_mode_guard(server, monkeypatch):
+    client = server.app.test_client()
+
+    # Invalid inputs -> HTTP 400.
+    for bad in (
+        {"calibration": "yes", "corner": 0},
+        {"calibration": 1, "corner": 0},
+        {"corner": 0},
+        {"inset": {"x": 0.1, "y": 0.1}},
+        {"calibration": True},
+        {"calibration": True, "corner": -1},
+        {"calibration": True, "corner": 4},
+        {"calibration": True, "corner": True},
+        {"calibration": True, "corner": 1.5},
+        {"calibration": True, "corner": "0"},
+        {"calibration": True, "corner": 0, "inset": "bad"},
+        {"calibration": True, "corner": 0, "inset": {"x": 0.1}},
+        {"calibration": True, "corner": 0, "inset": {"x": 0.5, "y": 0.1}},
+        {"calibration": True, "corner": 0, "inset": {"x": -0.01, "y": 0.1}},
+        {"calibration": True, "corner": 0, "inset": {"x": True, "y": 0.1}},
+    ):
+        assert client.post("/api/next", json=bad).status_code == 400, bad
+
+    # Corner 1..3 before corner 0 is refused.
+    assert client.post("/api/next", json={"calibration": True, "corner": 1}).status_code == 400
+
+    # Frozen clock still issues unique calibration_ids for back-to-back calibrations.
+    class FrozenDatetime(server.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 15, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(server, "datetime", FrozenDatetime)
+    id1 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()[
+        "calibration_id"
+    ]
+    id2 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()[
+        "calibration_id"
+    ]
+    assert id1 != id2
+
+    # Starting a normal trial clears the active calibration so corner 1 requires corner 0 again.
+    client.post("/api/next")
+    assert client.post("/api/next", json={"calibration": True, "corner": 1}).status_code == 400
+
+    # Outside app screen mode, calibration taps are refused with 423.
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    client.post("/api/screen", json={"mode": "board"})
+    blocked = client.post(
+        "/api/tap", json={"trial_id": c0["trial_id"], "touch": {"x": 0.085, "y": 0.122}}
+    )
+    assert blocked.status_code == 423
+    assert not server.CALIBRATION_FILE.exists()
+
+
+def test_old_calibration_csv_is_archived_before_writing(server):
+    server.CALIBRATION_FILE.write_text("old_col_a,old_col_b\n1,2\n", encoding="utf-8")
+    client = server.app.test_client()
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    assert (
+        client.post(
+            "/api/tap",
+            json={
+                "trial_id": c0["trial_id"],
+                "touch": {"x": 0.085, "y": 0.122},
+                "screen_px": {"w": 1180, "h": 820},
+            },
+        ).status_code
+        == 200
+    )
+    assert len(list(server.CALIBRATION_FILE.parent.glob("calibration-old-*.csv"))) == 1
+    header = server.CALIBRATION_FILE.read_text(encoding="utf-8").splitlines()[0]
+    assert header.split(",") == server.CALIBRATION_CSV_COLUMNS
+
+
+def test_tablet_page_calibration_mode_ui_and_no_error_display():
+    snippet = """
+let currentReply = {
+  trial_id: 12, object: null, image: null,
+  target: { x: 0.085, y: 0.122 }, angle: 0, aspect: 1.44, run_id: "r1",
+  calibration: true, corner: 0, calibration_id: "cal-1",
+};
+const postedTaps = [];
+const nextCalls = [];
+fetch = async (url, init) => {
+  if (String(url).startsWith("/api/current")) {
+    return { ok: true, status: 200, json: async () => currentReply };
+  }
+  if (url === "/api/tap") {
+    postedTaps.push(JSON.parse(init.body));
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        ok: true, error: { dx: 0.02, dy: -0.01, dist: 0.022 }, calibration: true,
+      }),
+    };
+  }
+  if (url === "/api/next") {
+    nextCalls.push(init && init.body ? JSON.parse(init.body) : null);
+    return { ok: true, status: 200, json: async () => ({}) };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+
+// Finger mode OFF (robot run): button hidden, clicking it does nothing.
+const btnHiddenOff = __elements.calibrateBtn.hidden;
+__elements.calibrateBtn.dispatch("click");
+await poll();
+
+const inCal = {
+  photoHidden: __elements.photo.hidden,
+  lightHidden: __elements.light.hidden,
+  targetHidden: __elements.target.hidden,
+  calTargetHidden: __elements.calTarget.hidden,
+  calTargetLeft: __elements.calTarget.style.left,
+  calTargetTop: __elements.calTarget.style.top,
+  calTextHidden: __elements.calText.hidden,
+  calText: __elements.calText.textContent,
+  stageClass: __elements.stage.className,
+  statusBeforeTap: __elements.status.textContent,
+};
+
+// Tap on corner 0: sends POST /api/tap, no red dot appended, no error shown, double tap ignored.
+fullscreenAsked = true;
+const stageChildrenBefore = __elements.stage.children.length;
+await onTouch({ clientX: 100, clientY: 100 });
+await onTouch({ clientX: 105, clientY: 105 });  // ignored double tap
+const afterTap = {
+  tapsSent: postedTaps.length,
+  redDotsAdded: __elements.stage.children.length - stageChildrenBefore,
+  statusAfterTap: __elements.status.textContent,
+  nextCallsWithFingerOff: nextCalls.length,
+};
+
+// Switch back to a normal trial: calibration elements hidden, scene & photo restored.
+currentReply = {
+  trial_id: 13, object: "mug", image: "/static/images/mug.svg",
+  target: { x: 0.625, y: 0.5 }, angle: 0, aspect: 1.44, run_id: "r1",
+  scene: { bg: "wood", light_deg: 90, light: 0.8 }, calibration: false,
+};
+await poll();
+const backToNormal = {
+  calTargetHidden: __elements.calTarget.hidden,
+  calTextHidden: __elements.calText.hidden,
+  photoHidden: __elements.photo.hidden,
+  lightHidden: __elements.light.hidden,
+  targetHidden: __elements.target.hidden,
+  stageClass: __elements.stage.className,
+};
+
+return { btnHiddenOff, inCal, afterTap, backToNormal };
+"""
+    res = _run_tablet_page_js(snippet)
+    assert res["btnHiddenOff"] is True
+    assert res["inCal"] == {
+        "photoHidden": True,
+        "lightHidden": True,
+        "targetHidden": True,
+        "calTargetHidden": False,
+        "calTargetLeft": "8.5%",
+        "calTargetTop": "12.2%",
+        "calTextHidden": False,
+        "calText": "Calibration: corner 1 of 4",
+        "stageClass": "bg-calibration",
+        "statusBeforeTap": "Calibration: corner 1 of 4",
+    }
+    assert res["afterTap"]["tapsSent"] == 1
+    assert res["afterTap"]["redDotsAdded"] == 0
+    assert "error" not in res["afterTap"]["statusAfterTap"].lower()
+    assert res["afterTap"]["nextCallsWithFingerOff"] == 0
+    assert res["backToNormal"] == {
+        "calTargetHidden": True,
+        "calTextHidden": True,
+        "photoHidden": False,
+        "lightHidden": False,
+        "targetHidden": False,
+        "stageClass": "bg-wood",
+    }
+
+
+def test_tablet_page_finger_mode_calibrate_button_walks_four_corners():
+    snippet = """
+const timers = [];
+setTimeout = (fn) => { timers.push(fn); return timers.length; };
+clearTimeout = () => {};
+
+let seq = 0;
+let currentReply = { trial_id: 0, target: null, run_id: "r1", calibration: false };
+const nextRequests = [];
+
+fetch = async (url, init) => {
+  if (url === "/api/next") {
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    nextRequests.push(body);
+    seq += 1;
+    if (body && body.calibration) {
+      currentReply = {
+        trial_id: seq, object: null, image: null,
+        target: { x: 0.085, y: 0.122 }, angle: 0, aspect: 1.44, run_id: "r1",
+        calibration: true, corner: body.corner, calibration_id: "cal-1",
+      };
+    } else {
+      currentReply = {
+        trial_id: seq, object: "mug", image: "/static/images/mug.svg",
+        target: { x: 0.625, y: 0.5 }, angle: 0, aspect: 1.44, run_id: "r1",
+        scene: { bg: "plain", light_deg: 315, light: 0.6 }, calibration: false,
+      };
+    }
+    return { ok: true, status: 200, json: async () => currentReply };
+  }
+  if (String(url).startsWith("/api/current")) {
+    return { ok: true, status: 200, json: async () => currentReply };
+  }
+  if (url === "/api/tap") {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        ok: true, error: { dx: 0, dy: 0, dist: 0 }, calibration: !!currentReply.calibration,
+      }),
+    };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+
+// Enable finger mode -> Calibrate button appears.
+__elements.fingerMode.checked = true;
+__elements.fingerMode.dispatch("change");
+const btnHiddenOn = __elements.calibrateBtn.hidden;
+fullscreenAsked = true;
+
+// Click Calibrate -> starts corner 0.
+__elements.calibrateBtn.dispatch("click");
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+
+const captions = [];
+for (let k = 0; k < 4; k++) {
+  captions.push(__elements.calText.textContent);
+  await onTouch({ clientX: 100, clientY: 100 });
+  const cb = timers.pop();
+  await cb();
+}
+
+return {
+  btnHiddenOn,
+  captions,
+  nextRequests,
+  finalCalibration: trial.calibration,
+  finalObject: trial.object,
+};
+"""
+    res = _run_tablet_page_js(snippet)
+    assert res["btnHiddenOn"] is False
+    assert res["captions"] == [
+        "Calibration: corner 1 of 4",
+        "Calibration: corner 2 of 4",
+        "Calibration: corner 3 of 4",
+        "Calibration: corner 4 of 4",
+    ]
+    assert res["nextRequests"] == [
+        {"calibration": True, "corner": 0},
+        {"calibration": True, "corner": 1},
+        {"calibration": True, "corner": 2},
+        {"calibration": True, "corner": 3},
+        None,
+    ]
+    assert res["finalCalibration"] is False
+    assert res["finalObject"] == "mug"

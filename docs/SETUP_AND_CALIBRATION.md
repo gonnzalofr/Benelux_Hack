@@ -133,18 +133,17 @@ verify with one short run. `--out` keeps the demo's `results/trials.csv` (opened
 python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --out results/verify.csv
 ```
 
-It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`, centred at
-`(220, 0)`; it does not read `results/tablet_anchor.json`: iPad (A16)
-11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 19 mm from each edge),
-one ordinary app trial each, fits the frame by least squares, then runs 5 trials. (`--tapper sim`
-keeps the 10.1" simulated tablet.)
+It uses the app's 4-corner calibration mode ([app/API.md](../app/API.md), "Calibration mode"): the
+iPad shows a dark screen with one white corner crosshair at a time near the 4 corners of where the
+iPad is believed to be (`bench.real_tablet()`, centred at `(220, 0)` unless `--level-file` gives a
+probed centre: iPad (A16) 11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm,
+inset 19 mm from each edge), logs those 4 corner taps to `results/calibration.csv` (keeping
+`results/taps.csv` clean), fits the frame by least squares, remembers the viewport `screen_px` (and
+stops if it changes mid-run), then runs 5 trials. (`--tapper sim` keeps the 10.1" simulated tablet.)
 
 Good: each of the 5 taps is under about 1-2 mm. If not, re-check steps 3-4 (stylus grounding,
-tablet height, full screen, finger mode off).
-
-**(proposed)** The app gets a calibration mode: it shows the 4 corner targets one at a time and
-keeps those taps apart from normal trials. Spec: "PROPOSED: calibration mode" in
-[app/API.md](../app/API.md). Owner: Tuana. Not implemented yet.
+tablet height, full screen, finger mode off). To hand-test calibration without the arm, open
+`/?finger=1` and click **Calibrate**.
 
 ## 6. The demo run
 
@@ -172,7 +171,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 | Result | Where |
 |---|---|
 | Tablet height | `DOBOT_TABLET_Z` (and optional `DOBOT_Z_MIN`) in `.env`; the probe's anchor in `results/tablet_anchor.json` and points/plane in `results/tablet_level.json` |
-| Tablet-to-Dobot frame | Today: in memory for that run only, never saved; the corner taps sit in `results/taps.csv` as ordinary trials. Proposed: `results/calibration.csv` (app/API.md) |
+| Tablet-to-Dobot frame | Fitted fresh per run in memory (and saved to `results/tablet_frame.json` for cameras on real runs); corner taps logged to `results/calibration.csv` ([app/API.md](../app/API.md)) |
 | Camera board | `results/board.json` (PR #32) |
 | Camera intrinsics and poses | `results/cameras/cam<N>_intrinsics.json`, `cam<N>_pose.json` (PR #32) |
 

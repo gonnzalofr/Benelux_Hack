@@ -42,9 +42,9 @@ from benelux_hack.bench_app import (  # noqa: E402
     SimTapper,
     Tapper,
     VLMTargetResolver,
-    calibrate_via_app,
     default_url,
     run_app_trial_with_retries,
+    run_calibration_via_app,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
@@ -216,9 +216,20 @@ def run(
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
     if frame is None or inset_px is None:
         frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
+    expected_screen_px: tuple[float, float] | None = None
     if args.calibrate:
-        frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
-        print("Calibrated the tablet frame from 4 corner taps.")
+        cal = run_calibration_via_app(client, tapper, frame, args.timeout, inset_px)
+        frame = cal.frame
+        expected_screen_px = cal.screen_px
+        viewport_note = (
+            f", viewport {cal.screen_px[0]:g}x{cal.screen_px[1]:g} px"
+            if cal.screen_px is not None
+            else ""
+        )
+        print(
+            f"Calibrated the tablet frame from 4 corner taps "
+            f"(id {cal.calibration_id}{viewport_note})."
+        )
         if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
             print(f"Saved it to {frame.save()}")
     if corrector is None:
@@ -259,6 +270,7 @@ def run(
                 target_resolver=vlm_resolver,
                 recover=getattr(tapper, "recover", None),
                 on_retry=_warn_retry,
+                expected_screen_px=expected_screen_px,
             )
             total_retries += retries_used
             expected_id = None if last_id is None else last_id + 1 + retries_used

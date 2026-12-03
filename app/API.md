@@ -49,10 +49,12 @@ The trial being shown now. The page adds its screen size in pixels: `GET /api/cu
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
 {"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00",
- "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}}
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}, "calibration": false}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
-Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
+Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`. Normal trials return
+`"calibration": false` and no `corner` or `calibration_id`; calibration trials set
+`"calibration": true` and include `corner` and `calibration_id` (see "Calibration mode" below).
 
 `run_id` is when this server started (ISO 8601 text). `trial_id` starts again at 1 when the
 server restarts, so compare `run_id` too: a new `run_id` means a restart (the page redraws, the
@@ -62,7 +64,9 @@ robot loop should ignore rows of other runs). Treat it as an opaque string.
 Starts a new trial: picks a random object from `app/objects.json` (never repeating the same object
 twice in a row when picking randomly) and returns it in the same shape as `GET /api/current`.
 Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead
-of a random one (a number of degrees; anything else is HTTP 400).
+of a random one (a number of degrees; anything else is HTTP 400). Pass
+`{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration instead of an
+object trial (see "Calibration mode" below).
 
 ### Scene: background and light
 Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
@@ -143,6 +147,11 @@ sends the `run_id` of the trial it tapped.
 reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
 The page also ignores touches until the next target.
 
+**Calibration trials:** if `trial_id` is a calibration trial (started with
+`POST /api/next {"calibration": true, "corner": k}`), the tap is written to
+`results/calibration.csv` and **not** to `results/taps.csv`, and the reply adds
+`"calibration": true` (see "Calibration mode" below).
+
 **Not in app mode:** while the screen mode (below) is `board`, `latency`, `blank` or `centre`,
 every tap is refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
 and nothing is saved or marked as tapped (the page doesn't send them either).
@@ -150,6 +159,7 @@ and nothing is saved or marked as tapped (the page doesn't send them either).
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
 Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for `?since=-1`.
+Never returns calibration taps (use `GET /api/calibration`).
 
 ## Screen mode: one URL for everything on the tablet
 
@@ -165,8 +175,9 @@ scripts switch what that same page shows, without a reload (so full screen is ke
 | `centre` | white canvas with subtle 1 px crosshairs at 50%/50% and a red centre dot (alignment) | ignored |
 
 The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
-The board, clock, blank and centre views live in `app/static/screen.js`, as a layer over the app. A
-`calibration` mode (the 4-corner one proposed below) may be added later.
+The board, clock, blank and centre views live in `app/static/screen.js`, as a layer over the app.
+The 4-corner calibration mode runs inside `app` mode (see "Calibration mode" below) so taps are
+accepted as usual.
 Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`,
 `centre`) or from Python with `benelux_hack.screen.set_screen("board")`.
 
@@ -230,14 +241,12 @@ grab point **before** rotation. Pictures are top-down views, 16:10, object near 
 
 ---
 
-## PROPOSED: calibration mode (not implemented yet)
+## Calibration mode
 
-> **Status: PROPOSED.** Owner: **Tuana** (the page; the server part with her teammate). Nothing in
-> this section exists yet, and the contract above stays as it is until it is built. When it is,
-> move this into the contract above in the same PR. Why: the setup is reassembled every time, so a
-> 4-corner calibration runs before every run
-> ([docs/SETUP_AND_CALIBRATION.md](../docs/SETUP_AND_CALIBRATION.md)). Today those taps are
-> ordinary trials, scored against whatever object was shown (#25 item 7).
+The setup is reassembled every time, so a 4-corner calibration runs before every run
+([docs/SETUP_AND_CALIBRATION.md](../docs/SETUP_AND_CALIBRATION.md)). Calibration mode shows the
+4 corner targets one at a time inside `app` screen mode and keeps those taps separate from
+`results/taps.csv`.
 
 ### Request a corner: `POST /api/next` with `calibration`
 
@@ -245,58 +254,71 @@ grab point **before** rotation. Pictures are top-down views, 16:10, object near 
 {"calibration": true, "corner": 0}
 ```
 
-- `corner`: `0` top-left, `1` top-right, `2` bottom-right, `3` bottom-left.
-- The target is the corner inset by about 100 CSS px of the full-screen viewport, sent normalised
-  like every coordinate. On the demo iPad (iPad A16 11-inch, landscape, 1180 x 820 CSS px =
-  2360 x 1640 physical px) that is `x` = 0.085 or 0.915 and `y` = 0.122 or 0.878, about 19 mm from
-  the edges, which keeps all four corners inside the Dobot's workspace box (docs/DOBOT.md) when
-  the iPad is centred 220 mm in front of the base.
-  Optional `"inset": {"x": 0.085, "y": 0.122}` (normalised) overrides it.
+- `corner`: `0` top-left, `1` top-right, `2` bottom-right, `3` bottom-left (integer `0..3`;
+  anything else is HTTP 400). Passing `corner` or `inset` without `"calibration": true`, or a
+  non-boolean `calibration`, is HTTP 400.
+- The target is the corner inset by 100 CSS px of the reported viewport (capped at `0.25`), or
+  `(0.085, 0.122)` before the page has reported its viewport. On the demo iPad (iPad A16 11-inch,
+  landscape, 1180 x 820 CSS px = 2360 x 1640 physical px) that is `x` = 0.085 or 0.915 and `y` =
+  0.122 or 0.878, about 19 mm from the edges, which keeps all four corners inside the Dobot's
+  workspace box (docs/DOBOT.md) when the iPad is centred 220 mm in front of the base.
+  Optional `"inset": {"x": 0.085, "y": 0.122}` (normalised, each in `[0, 0.5)`) overrides it.
+- Manual settings from `/api/settings` are ignored for calibration trials.
 - It is a normal trial: it takes the next `trial_id`, and the one-tap-per-trial rule applies.
 - Reply (and `GET /api/current` while it is shown): the usual shape plus three fields.
 
 ```json
 {"trial_id": 12, "object": null, "image": null, "target": {"x": 0.085, "y": 0.122},
- "calibration": true, "corner": 0, "calibration_id": "2026-12-03T15:02:11+01:00"}
+ "angle": 0.0, "aspect": 1.439, "run_id": "2026-12-03T15:02:11+01:00",
+ "scene": {"bg": "plain", "light_deg": 315.0, "light": 0.6},
+ "calibration": true, "corner": 0, "calibration_id": "2026-12-03T15:02:11.123+01:00"}
 ```
 
-`calibration_id` is the server time (ISO 8601) when corner 0 was requested; corners 1-3 reuse it.
+`calibration_id` is a unique ISO 8601 server timestamp created when corner 0 is requested; corners
+1–3 reuse it (requesting corners 1–3 before corner 0, or after a normal trial has cleared the
+active calibration, answers HTTP 400).
 Normal trials return `"calibration": false` and no `corner` or `calibration_id`.
 
 ### What the page shows
 
-- No photo: a plain dark screen with a thin white crosshair and a small ring centred exactly on
-  `target`, and "Calibration: corner 1 of 4" in small text well away from the corner.
-- No error display. Touches are ignored until the next target, as for normal trials.
-- Finger testing: with finger mode on, a "calibrate" button walks corners 0-3 itself (one
-  `POST /api/next` after each touch), then goes back to normal targets. With finger mode off (the
-  robot), the page never calls `/api/next`.
+- No photo, no light overlay, no table texture: a plain dark screen with a thin white crosshair and
+  a small ring centred exactly on `target`, and `"Calibration: corner 1 of 4"` in small text centred
+  on the screen (well away from all four corners).
+- No error display and no red touch dot. Touches are ignored until the next target, as for normal
+  trials.
+- Finger testing: with finger mode on, a **"Calibrate"** button appears in the top-right controls
+  and walks corners 0–3 itself (one `POST /api/next` after each touch), then goes back to normal
+  targets. With finger mode off (the robot), the button is hidden and the page never calls
+  `/api/next`.
 
 ### What the server stores
 
 - `POST /api/tap` is unchanged. If its `trial_id` is a calibration trial, the tap is written to
   `results/calibration.csv` and **not** to `results/taps.csv`; the reply adds `"calibration": true`.
 - `results/calibration.csv` (gitignored), one row per corner tap, columns in this order:
-  `calibration_id, trial_id, corner, target_x, target_y, touch_x, touch_y, touch_px_x, touch_px_y, screen_w, screen_h, server_time`
+  `calibration_id, trial_id, corner, target_x, target_y, touch_x, touch_y, touch_px_x, touch_px_y, screen_w, screen_h, server_time`.
+  If an older file has different columns, it is renamed to `calibration-old-<date>-<time>.csv`.
 - `GET /api/taps` never returns calibration taps.
-- New `GET /api/calibration?id=latest` (or an exact id): that calibration's taps, numbers as
-  numbers (not strings), `complete` once all 4 corners are in:
+- `GET /api/calibration?id=latest` (default `latest`, or an exact URL-encoded `calibration_id`):
+  that calibration's taps, numbers as numbers (not strings), `complete` once all 4 corners (`0..3`)
+  are in (HTTP 404 for an unknown explicit `id`; `{"calibration_id": null, "complete": false, "taps": []}`
+  for `id=latest` before any calibration exists):
 
 ```json
-{"calibration_id": "2026-12-03T15:02:11+01:00", "complete": false,
+{"calibration_id": "2026-12-03T15:02:11.123+01:00", "complete": false,
  "taps": [{"trial_id": 12, "corner": 0, "target": {"x": 0.085, "y": 0.122},
            "touch": {"x": 0.087, "y": 0.119}, "screen_px": {"w": 1180, "h": 820}}]}
 ```
 
-### How `scripts/run_tap_bench.py --calibrate` would use it
+### How `scripts/run_tap_bench.py --calibrate` uses it
 
-Today `calibrate_via_app` (`src/benelux_hack/bench_app.py`) runs 4 ordinary trials
-(`POST /api/next`), ignores their targets and commands the guess frame's corners. With this mode:
+`run_calibration_via_app` / `calibrate_via_app` (`src/benelux_hack/bench_app.py`):
 
-1. For corner k = 0..3: `POST /api/next {"calibration": true, "corner": k}`, command
+1. For corner `k = 0..3`: `POST /api/next {"calibration": true, "corner": k, "inset": ...}`, command
    `norm_to_mm(guess, target)` (so the arm aims at the crosshair), tap, then poll
-   `GET /api/calibration?id=<calibration_id>` until corner k's touch arrives.
-2. Fit `TabletFrame.from_taps(touches_px, commands, size_px)` exactly as today.
+   `GET /api/calibration?id=<calibration_id>` until corner `k`'s touch arrives.
+2. Check that `screen_px` stays consistent across all 4 corners, then fit
+   `TabletFrame.from_taps(touches_px, commands, size_px)`.
 3. Keep `calibration_id` and `screen_px` for the run. The run uses only the calibration it just
-   made, never an older one, and stops if a later tap's `screen_px` differs from the calibration's
-   (the viewport changed: recalibrate).
+   made, never an older one, and stops (`AppError`, not retried) if a later tap's `screen_px`
+   differs from the calibration's (the viewport changed: recalibrate).

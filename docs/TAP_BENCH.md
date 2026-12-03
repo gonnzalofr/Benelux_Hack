@@ -163,8 +163,10 @@ starting the server for a fresh run — so a join does not mix earlier runs into
   Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
   Ctrl+C (or any error) halts it and lifts the stylus.
 - `--server` (default: `APP_URL` from env or `.env`, else `http://127.0.0.1:<APP_PORT or 5000>`),
-  `--corrector map|affine|offset|none` (default map), `--calibrate` (4 corner taps, each one app
-  trial, before the run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+  `--corrector map|affine|offset|none` (default map), `--calibrate` (4-corner calibration mode in
+  the app before the run: corner taps go to `results/calibration.csv`, not `results/taps.csv`, and
+  the run stops if the tablet's `screen_px` viewport changes afterwards), `--delay` (seconds between
+  trials), `--timeout` (seconds to wait for a touch), `--out`.
 - `--jump-mm` (default 2.0, bump-reset threshold for `affine`/`map`; raise if the stylus is
   noisier than ~0.3 mm), `--max-correction-mm` (default 15.0, caps `|command - target|` for
   `map`/`affine`/`offset`), `--max-outlier-mm` (default 25.0, ignores stray touches far from the

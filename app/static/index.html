@@ -35,6 +35,7 @@
                      radial-gradient(rgba(0,0,0,.13) 1px, transparent 1.6px) 0 0 / 7px 7px,
                      radial-gradient(rgba(255,255,255,.18) 1px, transparent 1.6px) 3px 4px / 11px 11px,
                      linear-gradient(160deg, #b0ada8, #96938e); }
+    .bg-calibration { background: #121212; }
     /* The stage fills the whole screen. Photo, target and touch dots sit on top of it. */
     #stage { position: fixed; inset: 0; }
     /* object-fit: contain keeps the 16:10 SVG's true proportions on every tablet (portrait or
@@ -49,12 +50,21 @@
     /* Green ring with a thin white edge, easy to see on light and dark objects. */
     #target { width: 40px; height: 40px; border: 4px solid #00c853; box-sizing: border-box;
               box-shadow: 0 0 0 2px #fff, inset 0 0 0 2px #fff; }
+    /* Calibration mode: thin white crosshair + small ring centred on target, caption in centre. */
+    #calTarget { position: absolute; width: 64px; height: 64px; transform: translate(-50%, -50%);
+                 pointer-events: none; }
+    #calTarget svg { display: block; width: 100%; height: 100%; }
+    #calText { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+               font-size: 16px; color: rgba(255,255,255,.78); pointer-events: none;
+               text-align: center; }
     .touch { width: 14px; height: 14px; background: #f33; }
     /* Small white pills so the text is readable on every background. */
     #status, #controls { position: absolute; font-size: 14px; padding: 3px 8px; border-radius: 8px;
                          background: rgba(255,255,255,.75); color: #222; }
     #status { left: 8px; bottom: 8px; }
     #controls { right: 8px; top: 8px; }
+    #calibrateBtn { margin-left: 8px; padding: 2px 8px; font-size: 13px; border-radius: 6px;
+                    border: 1px solid #999; background: #f4f4f4; color: #222; cursor: pointer; }
     #gear { margin-left: 8px; font-size: 18px; border: none; background: none; cursor: pointer; }
     /* Settings panel: opened with the gear button. Each setting is "random" or a chosen value. */
     #panel { position: absolute; right: 8px; top: 44px; width: 290px; padding: 12px 14px;
@@ -90,6 +100,15 @@
     <div id="light"></div>
     <div id="label"></div>
     <div id="target" class="dot" hidden></div>
+    <!-- Calibration mode: thin white crosshair + small ring on target, caption well away from corners. -->
+    <div id="calTarget" hidden>
+      <svg viewBox="-32 -32 64 64" aria-hidden="true">
+        <line x1="-32" y1="0" x2="32" y2="0" stroke="#fff" stroke-width="1.5"/>
+        <line x1="0" y1="-32" x2="0" y2="32" stroke="#fff" stroke-width="1.5"/>
+        <circle cx="0" cy="0" r="10" fill="none" stroke="#fff" stroke-width="1.5"/>
+      </svg>
+    </div>
+    <div id="calText" hidden></div>
   </div>
   <div id="status">Connecting...</div>
   <div id="viewport"></div>
@@ -97,6 +116,7 @@
     <!-- Finger mode: the page asks for targets itself (testing without the robot).
          Off by default so it never steals the robot loop's trials. Open /?finger=1 to start with it on. -->
     <label><input type="checkbox" id="fingerMode"> finger mode</label>
+    <button id="calibrateBtn" hidden title="Walk the 4 calibration corners (finger mode)">Calibrate</button>
     <button id="gear" title="Settings">⚙</button>
   </div>
 
@@ -145,9 +165,20 @@
     let startingTrial = false;  // true while our POST /api/next is on its way: send only one at a time
     let polling = false;  // true while a poll is running: slow Wi-Fi must not pile up polls
     let fullscreenAsked = false;  // true after the first tap, which only asks for full screen
+    let nextTimer = null;  // pending finger-mode timer before requesting the next target
 
     const $ = (id) => document.getElementById(id);
     $("fingerMode").checked = new URLSearchParams(location.search).get("finger") === "1";
+
+    // Only show the manual "Calibrate" button when finger mode is on (never calls /api/next off).
+    function syncFingerControls() {
+      const on = $("fingerMode").checked;
+      $("calibrateBtn").hidden = !on;
+      if (!on && nextTimer !== null) {
+        clearTimeout(nextTimer);
+        nextTimer = null;
+      }
+    }
 
     // How the page is shown, like the calibration board page (scripts/board_server.py):
     // "fullscreen", "standalone" (opened from the home screen) or "browser" (address bar showing).
@@ -180,18 +211,33 @@
       showViewport();
     }
 
-    // Finger mode: ask the server for a new target. Shows the problem if the server says no.
-    async function startTrial() {
-      if (startingTrial) return;
+    // Finger mode: ask the server for a new target (or calibration corner).
+    async function startTrial(body = null) {
+      if (startingTrial) return false;
       startingTrial = true;
       try {
-        const res = await fetch("/api/next", { method: "POST" });
-        if (!res.ok) $("status").textContent = "could not start a trial: HTTP " + res.status;
+        const opts = { method: "POST" };
+        if (body) {
+          opts.headers = { "Content-Type": "application/json" };
+          opts.body = JSON.stringify(body);
+        }
+        const res = await fetch("/api/next", opts);
+        if (!res.ok) {
+          $("status").textContent = "could not start a trial: HTTP " + res.status;
+          return false;
+        }
+        return true;
       } catch (e) {
         $("status").textContent = "could not start a trial: server not reachable";
+        return false;
       } finally {
         startingTrial = false;
       }
+    }
+
+    function calibrationCaption(corner) {
+      const n = Number.isInteger(corner) ? corner + 1 : 1;
+      return "Calibration: corner " + n + " of 4";
     }
 
     const PHOTO_ASPECT = 1.6;  // all object SVGs use viewBox="0 0 1600 1000" (16:10)
@@ -265,17 +311,37 @@
         + blur.toFixed(1) + "px rgba(0,0,0," + darkness.toFixed(2) + "))";
     }
 
-    // Draw the current trial: photo (or the object name) and the green target ring.
+    // Draw the current trial: calibration crosshair on a dark screen, or photo + green ring.
     function draw() {
-      $("photo").hidden = !trial.image;
-      if (trial.image) $("photo").src = trial.image;
-      placePhoto();
-      drawScene();
-      $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
-      $("target").hidden = !trial.target;
-      if (trial.target) {
-        $("target").style.left = trial.target.x * 100 + "%";
-        $("target").style.top = trial.target.y * 100 + "%";
+      const isCal = !!trial.calibration;
+      $("calTarget").hidden = !isCal || !trial.target;
+      $("calText").hidden = !isCal;
+      if (isCal) {
+        $("photo").hidden = true;
+        $("photo").style.filter = "";
+        $("light").hidden = true;
+        $("label").textContent = "";
+        $("target").hidden = true;
+        $("panel").hidden = true;
+        document.body.className = "bg-calibration";
+        $("stage").className = "bg-calibration";
+        if (trial.target) {
+          $("calTarget").style.left = trial.target.x * 100 + "%";
+          $("calTarget").style.top = trial.target.y * 100 + "%";
+        }
+        $("calText").textContent = calibrationCaption(trial.corner);
+      } else {
+        $("light").hidden = false;
+        $("photo").hidden = !trial.image;
+        if (trial.image) $("photo").src = trial.image;
+        placePhoto();
+        drawScene();
+        $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
+        $("target").hidden = !trial.target;
+        if (trial.target) {
+          $("target").style.left = trial.target.x * 100 + "%";
+          $("target").style.top = trial.target.y * 100 + "%";
+        }
       }
       document.querySelectorAll(".touch").forEach((el) => el.remove());  // clear old red dots
       tapped = false;  // new target: ready for one tap
@@ -296,10 +362,14 @@
         }
         // A new trial, or the server restarted (new run_id: its trial ids start again at 1).
         if (data.trial_id !== trial.trial_id || data.run_id !== trial.run_id) { trial = data; draw(); }
-        $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "")
-          + (trial.angle ? " · " + Math.round(trial.angle) + "°" : "")
-          + (trial.scene ? " · " + trial.scene.bg + " · light " + Math.round(trial.scene.light_deg)
-             + "° " + Math.round(trial.scene.light * 100) + "%" : "");
+        if (trial.calibration) {
+          $("status").textContent = calibrationCaption(trial.corner);
+        } else {
+          $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "")
+            + (trial.angle ? " · " + Math.round(trial.angle) + "°" : "")
+            + (trial.scene ? " · " + trial.scene.bg + " · light " + Math.round(trial.scene.light_deg)
+               + "° " + Math.round(trial.scene.light * 100) + "%" : "");
+        }
       } catch (e) {
         $("status").textContent = "server not reachable";
       } finally {
@@ -318,16 +388,21 @@
       tapped = true;
       const tappedTrial = trial.trial_id;  // the trial this touch belongs to
       const tappedRun = trial.run_id;  // the server run this touch belongs to
+      const wasCalibration = !!trial.calibration;
+      const tappedCorner = trial.corner;
 
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
 
-      // Red dot where it landed, so you can see the error.
-      const dot = document.createElement("div");
-      dot.className = "dot touch";
-      dot.style.left = ev.clientX + "px";
-      dot.style.top = ev.clientY + "px";
-      $("stage").appendChild(dot);
+      // Red dot where it landed, so you can see the error (not shown in calibration mode).
+      let dot = null;
+      if (!wasCalibration) {
+        dot = document.createElement("div");
+        dot.className = "dot touch";
+        dot.style.left = ev.clientX + "px";
+        dot.style.top = ev.clientY + "px";
+        $("stage").appendChild(dot);
+      }
 
       let reply;
       try {
@@ -346,9 +421,11 @@
         if (res.status === 409) {
           // The server already has a tap for this trial (e.g. the page was reloaded after
           // tapping). Nothing new is saved, but finger mode still moves on to the next target.
-          dot.remove();
-          $("status").textContent = "trial " + tappedTrial + " already has a tap";
-          nextTargetInFingerMode();
+          if (dot) dot.remove();
+          $("status").textContent = wasCalibration
+            ? calibrationCaption(tappedCorner)
+            : "trial " + tappedTrial + " already has a tap";
+          nextTargetInFingerMode(wasCalibration, tappedCorner, tappedTrial, tappedRun);
           return;
         }
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -357,21 +434,39 @@
         // Not saved (Wi-Fi drop or server error). If that trial is still on screen, unlock it so
         // the next touch can try again. A newer trial or server run has its own `tapped`.
         if (trial.trial_id === tappedTrial && trial.run_id === tappedRun) tapped = false;
-        dot.remove();
+        if (dot) dot.remove();
         $("status").textContent = "tap not saved (" + e.message + "), tap again";
         return;
       }
-      $("status").textContent = reply.error
-        ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
-        : (reply.note || "tap saved (no target yet)");
-      nextTargetInFingerMode();
+      const calTap = wasCalibration || !!reply.calibration;
+      if (calTap) {
+        // No error display in calibration mode.
+        $("status").textContent = calibrationCaption(tappedCorner);
+      } else {
+        $("status").textContent = reply.error
+          ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
+          : (reply.note || "tap saved (no target yet)");
+      }
+      nextTargetInFingerMode(calTap, tappedCorner, tappedTrial, tappedRun);
     }
 
-    // Finger mode: show the next target shortly after a tap, so you can see where it landed.
-    function nextTargetInFingerMode() {
-      if ($("fingerMode").checked) {
-        setTimeout(async () => { await startTrial(); poll(); }, 800);
-      }
+    // Finger mode: advance to the next calibration corner (0 -> 1 -> 2 -> 3 -> normal target)
+    // or the next normal target shortly after a tap. Never calls /api/next when finger mode is off.
+    function nextTargetInFingerMode(wasCalibration, tappedCorner, tappedTrial, tappedRun) {
+      if (!$("fingerMode").checked) return;
+      if (nextTimer !== null) clearTimeout(nextTimer);
+      const delay = wasCalibration ? 400 : 800;
+      nextTimer = setTimeout(async () => {
+        nextTimer = null;
+        if (!$("fingerMode").checked) return;
+        if (trial.trial_id !== tappedTrial || trial.run_id !== tappedRun) return;
+        if (wasCalibration && Number.isInteger(tappedCorner) && tappedCorner >= 0 && tappedCorner < 3) {
+          await startTrial({ calibration: true, corner: tappedCorner + 1 });
+        } else {
+          await startTrial();
+        }
+        await poll();
+      }, delay);
     }
 
     // ---------- Settings panel ----------
@@ -510,12 +605,19 @@
       return false;
     }
 
+    $("fingerMode").addEventListener("change", syncFingerControls);
+    $("calibrateBtn").addEventListener("click", async () => {
+      if (!$("fingerMode").checked) return;
+      if (nextTimer !== null) { clearTimeout(nextTimer); nextTimer = null; }
+      if (await startTrial({ calibration: true, corner: 0 })) await poll();
+    });
     $("stage").addEventListener("pointerdown", onTouch);
     $("stage").addEventListener("click", enterFullscreen);
-    const onViewportChange = () => { placePhoto(); showViewport(); };
+    const onViewportChange = () => { if (!trial.calibration) placePhoto(); showViewport(); };
     window.addEventListener("resize", onViewportChange);
     document.addEventListener("fullscreenchange", onViewportChange);
     document.addEventListener("webkitfullscreenchange", onViewportChange);
+    syncFingerControls();
     showViewport();
     // Apply URL settings before the first poll so finger mode reports screen size and uses them.
     (async () => {

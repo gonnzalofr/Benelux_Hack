@@ -28,6 +28,7 @@ from benelux_hack.bench_app import (
     norm_to_px,
     px_to_norm,
     run_app_trial,
+    run_calibration_via_app,
 )
 from benelux_hack.bench_sim import CENTRE_MM, SIZE_PX, SimTablet, nominal_frame
 from benelux_hack.dobot import DobotError, WorkspaceError
@@ -43,27 +44,96 @@ class FakeApp:
         self.trial_id = 0
         self.target = None
         self.rows: list[dict] = []
+        self.cal_seq = 0
+        self.active_cal_id: str | None = None
+        self.cal_trials: dict[int, tuple[str, int, dict]] = {}
+        self.cal_taps: dict[str, list[dict]] = {}
 
     def restart(self) -> None:
         """The server restarts: trial ids start again, results/taps.csv keeps its rows."""
-        self.trial_id, self.target = 0, None
+        self.trial_id, self.target, self.active_cal_id = 0, None, None
+        self.cal_trials.clear()
 
     def handle(self, method: str, path: str, body: dict | None = None):
         url = urlparse(path)
         if (method, url.path) == ("POST", "/api/next"):
+            payload = body or {}
             self.trial_id += 1
+            if payload.get("calibration"):
+                corner = int(payload["corner"])
+                inset = payload.get("inset") or {"x": 0.085, "y": 0.122}
+                ix, iy = float(inset["x"]), float(inset["y"])
+                corners = [
+                    (ix, iy),
+                    (1.0 - ix, iy),
+                    (1.0 - ix, 1.0 - iy),
+                    (ix, 1.0 - iy),
+                ]
+                tx, ty = corners[corner]
+                self.target = {"x": round(tx, 5), "y": round(ty, 5)}
+                if corner == 0:
+                    self.cal_seq += 1
+                    self.active_cal_id = f"2026-12-03T15:02:{self.cal_seq:02d}.000+01:00"
+                    self.cal_taps[self.active_cal_id] = []
+                assert self.active_cal_id is not None
+                self.cal_trials[self.trial_id] = (self.active_cal_id, corner, self.target)
+                return {
+                    "trial_id": self.trial_id,
+                    "object": None,
+                    "image": None,
+                    "target": self.target,
+                    "calibration": True,
+                    "corner": corner,
+                    "calibration_id": self.active_cal_id,
+                }
+            self.active_cal_id = None
             self.target = dict(zip("xy", GRABS[self.trial_id % len(GRABS)], strict=True))
-            return {"trial_id": self.trial_id, "object": "mug", "target": self.target}
+            return {
+                "trial_id": self.trial_id,
+                "object": "mug",
+                "target": self.target,
+                "calibration": False,
+            }
         if (method, url.path) == ("GET", "/api/current"):
-            return {"trial_id": self.trial_id, "target": self.target}
+            return {"trial_id": self.trial_id, "target": self.target, "calibration": False}
         if (method, url.path) == ("POST", "/api/tap"):
             touch = body["touch"]
-            row = {"trial_id": body["trial_id"], "touch_x": touch["x"], "touch_y": touch["y"]}
+            screen_px = body.get("screen_px") or {}
+            trial_id = body["trial_id"]
+            if trial_id in self.cal_trials:
+                cal_id, corner, target = self.cal_trials[trial_id]
+                self.cal_taps[cal_id].append(
+                    {
+                        "trial_id": trial_id,
+                        "corner": corner,
+                        "target": target,
+                        "touch": {"x": float(touch["x"]), "y": float(touch["y"])},
+                        "screen_px": {"w": screen_px.get("w"), "h": screen_px.get("h")},
+                    }
+                )
+                return {"ok": True, "calibration": True}
+            row = {
+                "trial_id": trial_id,
+                "touch_x": touch["x"],
+                "touch_y": touch["y"],
+                "screen_w": "" if screen_px.get("w") is None else screen_px["w"],
+                "screen_h": "" if screen_px.get("h") is None else screen_px["h"],
+            }
             self.rows.append({k: str(v) for k, v in row.items()})
             return {"ok": True}
         if (method, url.path) == ("GET", "/api/taps"):
             since = int(parse_qs(url.query).get("since", ["0"])[0])
             return [r for r in self.rows if int(r["trial_id"]) > since]
+        if (method, url.path) == ("GET", "/api/calibration"):
+            wanted = parse_qs(url.query).get("id", ["latest"])[0]
+            cal_id = (
+                (list(self.cal_taps)[-1] if self.cal_taps else None)
+                if wanted == "latest"
+                else wanted
+            )
+            taps = self.cal_taps.get(cal_id, []) if cal_id else []
+            complete = {t["corner"] for t in taps}.issuperset(range(4))
+            return {"calibration_id": cal_id, "complete": complete, "taps": list(taps)}
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -220,12 +290,122 @@ def test_loop_with_a_fake_tapper(client):
     assert error == pytest.approx(2.0)
 
 
-def test_calibration_through_the_app_absorbs_mounting_error(client):
+def test_calibration_through_the_app_absorbs_mounting_error(app, client):
     tablet = quiet_tablet(offset_mm=(4.0, -3.0), rotation_deg=2.0)
     frame = calibrate_via_app(client, SimTapper(client, tablet), nominal_frame(), timeout=1.0)
+    assert app.rows == []  # calibration taps stay out of taps.csv / GET /api/taps
+    assert len(app.cal_taps) == 1
+    assert len(next(iter(app.cal_taps.values()))) == 4
     for command in [(200.0, 30.0), (250.0, -60.0)]:
         touch = px_to_norm(tablet.tap(command), SIZE_PX)
         assert norm_to_mm(frame, touch) == pytest.approx(command, abs=1e-6)
+
+
+def test_calibration_through_real_flask_app_keeps_taps_csv_clean(tmp_path, monkeypatch):
+    pytest.importorskip("flask")
+    server_path = Path(__file__).resolve().parents[1] / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("task_b_server_e2e_cal", server_path)
+    server_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_mod)
+    monkeypatch.setattr(server_mod, "TAPS_FILE", tmp_path / "taps.csv")
+    monkeypatch.setattr(server_mod, "CALIBRATION_FILE", tmp_path / "calibration.csv")
+
+    flask_client = server_mod.app.test_client()
+
+    def call(method: str, path: str, body: dict | None = None):
+        res = flask_client.open(path, method=method, json=body)
+        assert res.status_code == 200, res.get_json()
+        return res.get_json()
+
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = call
+
+    # Pre-populate an older completed calibration so we prove the run never reuses it.
+    tablet_old = quiet_tablet(offset_mm=(10.0, 10.0))
+    old_cal = run_calibration_via_app(
+        client, SimTapper(client, tablet_old), nominal_frame(), timeout=1.0
+    )
+
+    tablet = quiet_tablet(offset_mm=(4.0, -3.0), rotation_deg=2.0)
+    cal = run_calibration_via_app(client, SimTapper(client, tablet), nominal_frame(), timeout=1.0)
+    assert cal.calibration_id != old_cal.calibration_id
+    assert cal.screen_px == (float(SIZE_PX[0]), float(SIZE_PX[1]))
+    assert client.calibration(cal.calibration_id)["complete"] is True
+    assert not server_mod.TAPS_FILE.exists()
+
+    # Subsequent normal trials land in taps.csv with zero error thanks to the fresh frame.
+    _, error = run_app_trial(
+        client,
+        cal.frame,
+        NoCorrection(),
+        SimTapper(client, tablet),
+        expected_screen_px=cal.screen_px,
+    )
+    assert error == pytest.approx(0.0, abs=1e-4)
+    assert len(client.taps(since=-1)) == 1
+    cal_rows = list(csv.DictReader(server_mod.CALIBRATION_FILE.open(encoding="utf-8")))
+    assert len(cal_rows) == 8  # 4 from old_cal + 4 from cal
+
+
+def test_calibration_aborts_if_viewport_changes_mid_calibration(client):
+    tablet = quiet_tablet()
+
+    class ResizingTapper:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def tap(self, trial_id, command):
+            self.n += 1
+            size = (1180, 750) if self.n == 3 else (1180, 820)
+            client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), size)
+
+    with pytest.raises(AppError, match="viewport changed during calibration"):
+        run_calibration_via_app(client, ResizingTapper(), nominal_frame(), timeout=1.0)
+
+
+def test_run_stops_immediately_when_viewport_changes_after_calibration(
+    app, client, tmp_path, capsys, monkeypatch
+):
+    import argparse
+
+    script = _load_run_tap_bench()
+    tablet = quiet_tablet()
+    tap_count = 0
+
+    class ResizingAfterFirstTrialTapper:
+        def tap(self, trial_id, command):
+            nonlocal tap_count
+            tap_count += 1
+            # Corners 1..4 and normal trial 1 use 1180x820; normal trial 2 shrinks (address bar).
+            size = (1180, 750) if tap_count == 6 else (1180, 820)
+            client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), size)
+
+    args = argparse.Namespace(
+        tapper="sim",
+        trials=3,
+        corrector="map",
+        jump_mm=2.0,
+        max_correction_mm=15.0,
+        max_outlier_mm=25.0,
+        calibrate=True,
+        bump_at=None,
+        delay=0.0,
+        timeout=1.0,
+        tap_retries=2,
+        out=tmp_path / "trials.csv",
+    )
+    with pytest.raises(AppError, match="viewport changed since calibration"):
+        script.run(
+            args,
+            client,
+            ResizingAfterFirstTrialTapper(),
+            None,
+            frame=nominal_frame(),
+            inset_px=100.0,
+        )
+    # 4 calibration taps + 1 good trial + 1 resized trial -> stopped immediately (never retried).
+    assert tap_count == 6
+    assert "viewport 1180x820 px" in capsys.readouterr().out
 
 
 def _load_run_tap_bench():
