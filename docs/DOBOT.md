@@ -158,7 +158,9 @@ reaching the floor, which is why the first run uses a short travel.
 
 **Arbitrary tablet placement (`--save-anchor`, `--anchor`, `--anchor-file`, `--span`).** If the
 iPad is not centred at `(220, 0)` (for example, our real iPad sat at `(225.2, -38.9, z=-100.2)`),
-record its centre first without moving the arm:
+record its centre first without moving the arm. The anchor is used by the probe only: the tap
+bench's `--calibrate` still starts from the iPad centred at `(220, 0)` (`bench.real_tablet()`).
+To record the anchor:
 
 1. Hold the unlock button, guide the stylus right over the **centre** of the screen just above the
    glass (not touching), release, and save the anchor (read-only; nothing moves):

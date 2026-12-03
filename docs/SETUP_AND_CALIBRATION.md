@@ -86,9 +86,12 @@ the **centre** of the screen just above the glass (not touching), release, and r
 python scripts/tablet_probe.py --save-anchor                        # writes results/tablet_anchor.json
 ```
 
-This works wherever the iPad sits inside the workspace (not only at `(220, 0)`): it records
-`x, y, z_above_glass`, centres the 5 probe points and the 15 mm touch-place check on `(x, y)`, and
-starts the probe at `z_above_glass + 5 mm` when `--start-z` is omitted. If the stylus/pen-holder
+The probe works wherever the iPad sits inside the workspace (not only at `(220, 0)`): the anchor
+records `x, y, z_above_glass`, centres the 5 probe points and the 15 mm touch-place check on
+`(x, y)`, and starts the probe at `z_above_glass + 5 mm` when `--start-z` is omitted. Only the
+probe reads the anchor: steps 5 and 6 (`run_tap_bench.py --calibrate`) still start from the iPad
+centred at `(220, 0)`, so for those runs the iPad must sit centred there (screen top away from the
+arm). If the stylus/pen-holder
 puts the glass below `-80` mm, set `DOBOT_Z_MIN` in `.env` (allowed `[-140, -20]`, e.g.
 `DOBOT_Z_MIN=-115`) or pass `--floor`. Then, with a hand on the arm's power switch:
 
@@ -125,7 +128,8 @@ verify with one short run. `--out` keeps the demo's `results/trials.csv` (opened
 python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --out results/verify.csv
 ```
 
-It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`: iPad (A16)
+It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`, centred at
+`(220, 0)`; it does not read `results/tablet_anchor.json`: iPad (A16)
 11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 19 mm from each edge),
 one ordinary app trial each, fits the frame by least squares, then runs 5 trials. (`--tapper sim`
 keeps the 10.1" simulated tablet.)

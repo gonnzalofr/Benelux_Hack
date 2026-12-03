@@ -22,9 +22,11 @@ from benelux_hack.tablet_probe import (
     anchor_points,
     check_points,
     descent_heights,
+    env_lines,
     fit_plane,
     level,
     load_anchor,
+    recommended_env,
     save,
     save_anchor,
     start_z_from_saved,
@@ -762,3 +764,60 @@ def test_cli_anchor_flag_and_explicit_start_z_override(tmp_path, capsys):
     plan = capsys.readouterr().out
     assert "Start z -35.00" in plan
     assert "anchor z_above_glass" not in plan
+
+
+def _flat_contacts(z):
+    return [Contact(i, x, y, z, z, z, (0.5, 0.5)) for i, (x, y) in enumerate(POINTS)]
+
+
+def _flat_result(z):
+    return level(_flat_contacts(z))
+
+
+def test_recommended_z_min_always_keeps_the_tap_above_the_floor(tmp_path):
+    # Default floor fits: no DOBOT_Z_MIN line.
+    assert recommended_env(_flat_result(-42.3), 0.5) == {
+        "DOBOT_TABLET_Z": -42.3,
+        "DOBOT_PRESS_MM": 0.5,
+    }
+    # A lowered floor that fits is recommended as is.
+    assert recommended_env(_flat_result(-100.7), 0.5, -115.0)["DOBOT_Z_MIN"] == -115.0
+    # Contact right at the floor: the tap (-115.5) would be below -115, so lower it to -116.
+    values = recommended_env(_flat_result(-115.0), 0.5, -115.0)
+    assert values["DOBOT_Z_MIN"] == -116.0
+    assert values["DOBOT_Z_MIN"] <= values["DOBOT_TABLET_Z"] - values["DOBOT_PRESS_MM"]
+    assert env_lines(_flat_result(-115.0), 0.5, -115.0)[-1] == "DOBOT_Z_MIN=-116"
+    # Also when the tap just crosses the -80 default.
+    assert recommended_env(_flat_result(-79.8), 0.5)["DOBOT_Z_MIN"] == -81.0
+
+    # Needing a floor below the hard -140 mm: no recommendation, printed or saved.
+    deep = _flat_result(-139.8)
+    with pytest.raises(ValueError, match="hard mechanical floor"):
+        env_lines(deep, 1.0, -140.0)
+    settings = ProbeSettings(
+        start_z=-135.0, global_floor_z=-140.0, workspace=Workspace(z=(-140.0, 150.0))
+    )
+    record = save(
+        tmp_path / "deep.json",
+        _flat_contacts(-139.8),
+        deep,
+        settings,
+        "auto",
+        "pencil",
+        press_mm=1.0,
+    )
+    assert record["recommended"] == {}
+    assert any("hard mechanical floor" in w for w in record["warnings"])
+
+
+def test_save_anchor_quotes_a_path_with_spaces_in_the_printed_commands(
+    tmp_path, monkeypatch, capsys
+):
+    script = load_script()
+    anchor_file = tmp_path / "my anchors" / "tablet anchor.json"
+    device = FakeDevice(start=(220.0, 0.0, -40.0, 0.0))
+    monkeypatch.setattr(script, "open_arm_readonly", lambda: make_arm(device, tablet=None))
+    assert script.main(["--save-anchor", "--anchor-file", str(anchor_file)]) == 0
+    out = capsys.readouterr().out
+    assert f'--anchor-file "{anchor_file}" --max-travel 6' in out
+    assert script.quote_path(Path("plain.json")) == "plain.json"

@@ -107,6 +107,12 @@ def parse_points(texts: list[str]) -> list[tuple[float, float]]:
     return points
 
 
+def quote_path(path: Path) -> str:
+    """A path for a printed command line: double-quoted (bash, PowerShell, cmd) if it has spaces."""
+    text = str(path)
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+
+
 def resolve_z_limits(floor_arg: float | None) -> tuple[float, Workspace]:
     """Resolve (global_floor_z, workspace) from DOBOT_Z_MIN and optional --floor."""
     env_z_min = dobot_z_min()
@@ -284,11 +290,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"(or pass --floor {suggested_min:g})."
             )
             extra = f" --floor {suggested_min:g}"
+        quoted = quote_path(anchor_path)
         print("Next, review the plan (nothing moves), then run with --yes:")
-        print(f"  python scripts/tablet_probe.py --anchor-file {anchor_path} --max-travel 6{extra}")
+        print(f"  python scripts/tablet_probe.py --anchor-file {quoted} --max-travel 6{extra}")
         print(
-            f"  python scripts/tablet_probe.py --anchor-file {anchor_path} "
-            f"--max-travel 6{extra} --yes"
+            f"  python scripts/tablet_probe.py --anchor-file {quoted} --max-travel 6{extra} --yes"
         )
         return 0
 
@@ -502,9 +508,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WARNING: {warning}")
     mode = "manual" if args.manual else "auto"
     save(args.out, contacts, result, settings, mode, args.stylus, args.press, anchor=anchor_meta)
-    print(f"Saved {args.out}\nSet in .env:")
-    z_min_env = settings.workspace.z[0] if settings.workspace.z[0] < DEFAULT_Z_MIN else None
-    for line in env_lines(result, args.press, z_min=z_min_env):
+    print(f"Saved {args.out}")
+    try:
+        lines = env_lines(result, args.press, settings.workspace.z[0])
+    except ValueError as error:
+        print(f"WARNING: {error}")
+        return 1
+    print("Set in .env:")
+    for line in lines:
         print(f"  {line}")
     cx, cy = round(result.centre[0], 1), round(result.centre[1], 1)
     print(f"Then check one tap: python scripts/dobot_check.py --tap {cx:g} {cy:g} --yes")

@@ -659,14 +659,43 @@ def level(
     return Levelling(plane, centre, centre_z, residuals, warnings)
 
 
+def recommended_env(
+    result: Levelling,
+    press_mm: float = DEFAULT_PRESS_MM,
+    workspace_z_min: float = DEFAULT_Z_MIN,
+) -> dict[str, float]:
+    """The .env values to set after a levelling.
+
+    DOBOT_Z_MIN is included when the floor is below the -80 mm default, and is lowered (to a whole
+    mm) when the tap z, DOBOT_TABLET_Z - DOBOT_PRESS_MM, would sit below it: the driver refuses a
+    tap below its workspace floor. Raises ValueError if that needs a floor below the hard -140 mm.
+    """
+    values = {"DOBOT_TABLET_Z": result.tablet_z, "DOBOT_PRESS_MM": press_mm}
+    tap_z = result.tablet_z - press_mm
+    z_min = workspace_z_min
+    if tap_z < z_min:
+        z_min = float(math.floor(tap_z))
+        if z_min < HARD_Z_MIN_RANGE[0]:
+            raise ValueError(
+                f"tap z {tap_z:.2f} mm (DOBOT_TABLET_Z {result.tablet_z:.2f} - DOBOT_PRESS_MM "
+                f"{press_mm:g}) is below the hard mechanical floor {HARD_Z_MIN_RANGE[0]:g} mm: "
+                "no .env values recommended. Check the pen holder and stylus length."
+            )
+    if z_min < DEFAULT_Z_MIN or z_min != workspace_z_min:
+        values["DOBOT_Z_MIN"] = z_min
+    return values
+
+
 def env_lines(
     result: Levelling,
     press_mm: float = DEFAULT_PRESS_MM,
-    z_min: float | None = None,
+    workspace_z_min: float = DEFAULT_Z_MIN,
 ) -> list[str]:
-    lines = [f"DOBOT_TABLET_Z={result.tablet_z:.2f}", f"DOBOT_PRESS_MM={press_mm:g}"]
-    if z_min is not None and z_min < DEFAULT_Z_MIN:
-        lines.append(f"DOBOT_Z_MIN={z_min:g}")
+    """The .env lines for `recommended_env` (raises ValueError the same way)."""
+    values = recommended_env(result, press_mm, workspace_z_min)
+    lines = [f"DOBOT_TABLET_Z={values['DOBOT_TABLET_Z']:.2f}", f"DOBOT_PRESS_MM={press_mm:g}"]
+    if "DOBOT_Z_MIN" in values:
+        lines.append(f"DOBOT_Z_MIN={values['DOBOT_Z_MIN']:g}")
     return lines
 
 
@@ -681,12 +710,12 @@ def save(
     anchor: Anchor | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write the levelling to `path` (strict JSON) and return what was written."""
-    recommended: dict[str, Any] = {
-        "DOBOT_TABLET_Z": result.tablet_z,
-        "DOBOT_PRESS_MM": press_mm,
-    }
-    if settings.workspace.z[0] < DEFAULT_Z_MIN:
-        recommended["DOBOT_Z_MIN"] = settings.workspace.z[0]
+    warnings = list(result.warnings)
+    try:
+        recommended: dict[str, Any] = recommended_env(result, press_mm, settings.workspace.z[0])
+    except ValueError as error:
+        recommended = {}
+        warnings.append(str(error))
     record: dict[str, Any] = {
         "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         "mode": mode,
@@ -703,7 +732,7 @@ def save(
         "tilt_deg": result.plane.tilt_deg,
         "centre": {"x": result.centre[0], "y": result.centre[1], "z": result.centre_z},
         "recommended": recommended,
-        "warnings": result.warnings,
+        "warnings": warnings,
     }
     if anchor is not None:
         record["anchor"] = asdict(anchor) if isinstance(anchor, Anchor) else dict(anchor)
