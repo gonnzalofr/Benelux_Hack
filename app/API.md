@@ -103,8 +103,10 @@ before the page has sent its screen size.
 
 `aspect` is the screen width / height the target was computed for (`null` before the page has sent
 its screen size). If the page's screen later has another shape (reloaded, resized, address bar
-shown), the page scales the photo around the turn so its grab point still sits on `target`. `target`
-never changes during a trial, so the robot loop and the page always agree on it.
+shown), the page scales the photo around the turn so its grab point still sits on `target`. When a
+trial starts before the page has sent its screen size (`aspect` is `null` and `angle` is `0`), the
+page shifts the uniformly-fitted photo without stretching it so its grab point still sits on
+`target`. `target` never changes during a trial, so the robot loop and the page always agree on it.
 
 ### `POST /api/tap`
 Sent by the page on every touch.

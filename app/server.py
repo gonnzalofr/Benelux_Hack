@@ -111,6 +111,35 @@ def load_objects() -> list[dict]:
     return json.loads(OBJECTS_FILE.read_text(encoding="utf-8"))
 
 
+def parse_number(
+    name: str, value: object, low: float | None = None, high: float | None = None
+) -> float:
+    """Turn a JSON value into a finite float (rejecting booleans), or raise ValueError."""
+    if isinstance(value, bool):
+        number = math.nan
+    else:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            number = math.nan
+    if low is not None and high is not None:
+        if not low <= number <= high:
+            raise ValueError(f"{name} {value!r} must be a number from {low} to {high}")
+    elif not math.isfinite(number):
+        raise ValueError(f"{name} {value!r} is not a number")
+    return number
+
+
+def parse_json_object(label: str) -> dict:
+    """Read an optional JSON object body. Empty counts as {}; malformed JSON raises ValueError."""
+    if not request.get_data(as_text=True).strip():
+        return {}
+    raw = request.get_json(silent=True)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} body must be a JSON object")
+    return raw
+
+
 def pick_scene(body: dict) -> dict:
     """Background and light for a new trial: random each time (unless APP_RANDOM_SCENE=0),
     and anything given in the POST /api/next body wins. Raises ValueError on a bad value."""
@@ -128,13 +157,7 @@ def pick_scene(body: dict) -> dict:
         scene["bg"] = body["bg"]
     for key, low, high in (("light_deg", 0, 360), ("light", 0, 1)):
         if key in body:
-            try:
-                value = float(body[key])
-            except (TypeError, ValueError):
-                value = math.nan
-            if not low <= value <= high:
-                raise ValueError(f"{key} {body[key]!r} must be a number from {low} to {high}")
-            scene[key] = value
+            scene[key] = parse_number(key, body[key], low, high)
     return scene
 
 
@@ -216,115 +239,105 @@ def get_current():
     global screen_aspect
     w, h = request.args.get("w", type=float), request.args.get("h", type=float)
     with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
-        if w and h and w > 0 and h > 0:
+        if w and h and math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0:
             screen_aspect = w / h
         return jsonify(current)
 
 
-def check_settings(new: dict) -> dict:
+def check_settings(new: dict, names: list[str] | None = None) -> dict:
     """Return the settings in `new` (None or "" = random), or raise ValueError on a bad value."""
     unknown = set(new) - set(SETTING_NAMES)
     if unknown:
         raise ValueError(f"unknown setting(s) {sorted(unknown)}; known: {SETTING_NAMES}")
     clean = {k: (None if v in (None, "") else v) for k, v in new.items()}
-    names = [o["object"] for o in load_objects()]
+    if names is None:
+        names = [o["object"] for o in load_objects()]
     if clean.get("object") is not None and clean["object"] not in names:
         raise ValueError(f"object {clean['object']!r} is not one of {names}")
     # pick_scene checks bg, light_deg and light for us.
     scene_part = {k: v for k, v in clean.items() if k in ("bg", "light_deg", "light")}
-    pick_scene({k: v for k, v in scene_part.items() if v is not None})
-    for key in ("light_deg", "light", "angle"):
+    parsed_scene = pick_scene({k: v for k, v in scene_part.items() if v is not None})
+    for key in ("light_deg", "light"):
         if clean.get(key) is not None:
-            try:
-                clean[key] = float(clean[key])
-            except (TypeError, ValueError):
-                raise ValueError(f"{key} {clean[key]!r} is not a number") from None
-            if not math.isfinite(clean[key]):
-                raise ValueError(f"{key} {clean[key]!r} is not a number")
+            clean[key] = parsed_scene[key]
+    if clean.get("angle") is not None:
+        clean["angle"] = parse_number("angle", clean["angle"])
     return clean
-
-
-def settings_reply():
-    """Settings plus the choices the page can offer in its dropdowns."""
-    names = [o["object"] for o in load_objects()]
-    with lock:
-        return jsonify({"settings": dict(settings), "objects": names, "backgrounds": BACKGROUNDS})
 
 
 @app.get("/api/settings")
 def get_settings():
     """The manual settings (None = random) and the possible choices."""
-    return settings_reply()
+    names = [o["object"] for o in load_objects()]
+    with lock:
+        return jsonify({"settings": dict(settings), "objects": names, "backgrounds": BACKGROUNDS})
 
 
 @app.post("/api/settings")
 def set_settings():
     """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again."""
-    raw = request.get_json(silent=True)
-    if raw is None:
-        raw = {}
-    if not isinstance(raw, dict):
-        return jsonify({"ok": False, "message": "settings body must be a JSON object"}), 400
     try:
-        clean = check_settings(raw)
+        raw = parse_json_object("settings")
+        names = [o["object"] for o in load_objects()]
+        clean = check_settings(raw, names)
     except ValueError as error:
         return jsonify({"ok": False, "message": str(error)}), 400
     with lock:
         settings.update(clean)
-    return settings_reply()
+        snapshot = dict(settings)
+    return jsonify({"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS})
 
 
 @app.post("/api/next")
 def next_trial():
     """Start a new trial with a random (or chosen) object, turned by a random angle."""
     objects = load_objects()
-    raw = request.get_json(silent=True)
-    if raw is None:
-        raw = {}
-    if not isinstance(raw, dict):
-        return jsonify({"ok": False, "message": "request body must be a JSON object"}), 400
-    body = raw
-    # Manual settings fill in what the body doesn't say. Whatever is still missing is random.
-    with lock:
-        chosen = {k: v for k, v in settings.items() if v is not None}
-        previous_object = current["object"]
-        aspect = screen_aspect
-    body = {**chosen, **body}
-    wanted = body.get("object")
-    if wanted:
-        choices = [o for o in objects if o["object"] == wanted]
-    else:
-        # Random pick: never repeat the same object twice in a row (unless only one exists).
-        choices = [o for o in objects if o["object"] != previous_object] or objects
-    if not choices:
-        return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
-    obj = random.choice(choices)
-    # Turn the picture by a random angle so the grab point lands somewhere new each time.
-    # Only when there is a picture and we know the screen shape (else the target would be wrong).
-    angle = 0.0
-    if obj.get("image") and aspect:
-        try:
-            limit = max_angle()
-        except ValueError as error:
-            return jsonify({"ok": False, "message": str(error)}), 500
-        if "angle" in body:
-            try:
-                angle = float(body["angle"])
-            except (TypeError, ValueError):
-                angle = math.nan
-            if not math.isfinite(angle):
-                return jsonify(
-                    {"ok": False, "message": f"angle {body['angle']!r} is not a number"}
-                ), 400
-        else:
-            angle = round(random.uniform(-limit, limit), 1)
-    target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or PHOTO_ASPECT)
-    # Background and light source, so we can test the arm under different looks and shadows.
     try:
-        scene = pick_scene(body)
+        raw = parse_json_object("request")
     except ValueError as error:
         return jsonify({"ok": False, "message": str(error)}), 400
+    # Hold `lock` across reading the previous object, picking the next one, and committing the
+    # trial so overlapping requests can never pick the same random object twice in a row.
+    # Nothing called inside this block (max_angle, pick_scene, rotate_point, archive_old_taps)
+    # acquires `lock`.
     with lock:
+        chosen = {k: v for k, v in settings.items() if v is not None}
+        body = {**chosen, **raw}
+        previous_object = current["object"]
+        aspect = screen_aspect
+        wanted = body.get("object")
+        if wanted not in (None, ""):
+            choices = [o for o in objects if o["object"] == wanted]
+        else:
+            # Random pick: never repeat the same object twice in a row (unless only one exists).
+            choices = [o for o in objects if o["object"] != previous_object] or objects
+        if not choices:
+            return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
+        obj = random.choice(choices)
+        requested_angle = None
+        if "angle" in body:
+            try:
+                requested_angle = parse_number("angle", body["angle"])
+            except ValueError as error:
+                return jsonify({"ok": False, "message": str(error)}), 400
+        # Turn the picture by a random angle so the grab point lands somewhere new each time.
+        # Only when there is a picture and we know the screen shape (else target would be wrong).
+        angle = 0.0
+        if obj.get("image") and aspect:
+            try:
+                limit = max_angle()
+            except ValueError as error:
+                return jsonify({"ok": False, "message": str(error)}), 500
+            if requested_angle is not None:
+                angle = requested_angle
+            else:
+                angle = round(random.uniform(-limit, limit), 1)
+        target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or PHOTO_ASPECT)
+        # Background and light source, so we can test the arm under different looks and shadows.
+        try:
+            scene = pick_scene(body)
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 400
         archive_old_taps()
         current.update(
             trial_id=current["trial_id"] + 1,

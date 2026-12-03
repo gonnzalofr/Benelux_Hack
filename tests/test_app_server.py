@@ -1,6 +1,13 @@
 """Task B server: the API in app/API.md works without a robot."""
 
 import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -321,7 +328,8 @@ def test_foreign_run_tap_does_not_block_current_run_tap_in_either_order(server):
     ]
 
 
-def test_every_trial_gets_a_scene_and_it_is_saved(server):
+def test_every_trial_gets_a_scene_and_it_is_saved(server, monkeypatch):
+    monkeypatch.setenv("APP_RANDOM_SCENE", "1")
     client = server.app.test_client()
     seen = set()
     for _ in range(100):
@@ -401,3 +409,340 @@ def test_uniform_scaling_keeps_grab_point_aligned_on_portrait_and_wide_screens(s
     client.get("/api/current?w=2000&h=1000")
     tw = client.post("/api/next", json={"object": "mug", "angle": 0}).get_json()
     assert tw["target"] == {"x": pytest.approx(0.6), "y": pytest.approx(0.5)}
+
+
+def test_concurrent_random_next_never_repeats_consecutive_object(server, monkeypatch):
+    # With only 2 objects and trial 1 = "mug", two overlapping random POST /api/next calls would
+    # both see previous_object == "mug" and both pick "key" unless choice and commit share `lock`.
+    two_objects = [o for o in server.load_objects() if o["object"] in ("mug", "key")]
+    monkeypatch.setattr(server, "load_objects", lambda: two_objects)
+    client = server.app.test_client()
+    assert client.post("/api/next", json={"object": "mug"}).get_json()["object"] == "mug"
+
+    first_in = threading.Event()
+    second_in = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+    real_rotate = server.rotate_point
+
+    def slow_rotate(*args, **kwargs):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            n = calls
+        if n == 1:
+            first_in.set()
+            second_in.wait(timeout=0.15)
+        elif n == 2:
+            second_in.set()
+        return real_rotate(*args, **kwargs)
+
+    monkeypatch.setattr(server, "rotate_point", slow_rotate)
+
+    results = []
+
+    def call_next():
+        with server.app.test_client() as c:
+            results.append(c.post("/api/next").get_json())
+
+    t1 = threading.Thread(target=call_next)
+    t2 = threading.Thread(target=call_next)
+    t1.start()
+    assert first_in.wait(timeout=2.0)
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    ordered = sorted(results, key=lambda r: r["trial_id"])
+    assert [r["object"] for r in ordered] == ["key", "mug"]
+
+
+def test_explicit_object_and_single_object_catalog_work(server, monkeypatch):
+    client = server.app.test_client()
+    # Explicit wanted object can repeat cleanly.
+    assert client.post("/api/next", json={"object": "mug"}).get_json()["object"] == "mug"
+    assert client.post("/api/next", json={"object": "mug"}).get_json()["object"] == "mug"
+
+    # Single-object catalog does not fail when picking randomly.
+    only_one = [server.load_objects()[0]]
+    monkeypatch.setattr(server, "load_objects", lambda: only_one)
+    for _ in range(3):
+        reply = client.post("/api/next")
+        assert reply.status_code == 200 and reply.get_json()["object"] == only_one[0]["object"]
+
+
+def test_bool_malformed_and_nonfinite_inputs_are_refused(server):
+    client = server.app.test_client()
+
+    # Booleans are not numbers in JSON (even though bool subclasses int in Python).
+    for bad in ({"light": True}, {"light_deg": False}, {"angle": True}):
+        assert client.post("/api/settings", json=bad).status_code == 400
+        assert client.post("/api/next", json=bad).status_code == 400
+
+    # Bad angle is rejected even before the page has reported its screen size.
+    assert client.post("/api/next", json={"angle": "x"}).status_code == 400
+
+    # Falsy non-empty object values are rejected instead of treated as random.
+    for bad_obj in ({"object": False}, {"object": 0}):
+        assert client.post("/api/next", json=bad_obj).status_code == 400
+
+    # Malformed non-empty JSON bodies are rejected instead of treated as {}.
+    assert (
+        client.post("/api/settings", data="{bad", content_type="application/json").status_code
+        == 400
+    )
+    assert client.post("/api/next", data="{bad", content_type="application/json").status_code == 400
+
+    # Non-finite w/h on /api/current must not corrupt screen_aspect.
+    assert client.get("/api/current?w=inf&h=1000").status_code == 200
+    assert server.screen_aspect is None or math.isfinite(server.screen_aspect)
+
+
+def _run_tablet_page_js(test_snippet: str) -> dict:
+    """Run app/static/index.html's inline script in Node with a minimal DOM, then test_snippet."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (SERVER.parent / "static" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert match, "no inline <script> found in app/static/index.html"
+    page_script = match.group(1)
+
+    runner = r"""
+const vm = require("vm");
+const pageScript = process.env.PAGE_SCRIPT;
+const testSnippet = process.env.TEST_SNIPPET;
+
+function makeEl(id, opts = {}) {
+  const listeners = {};
+  let _val = opts.value !== undefined ? String(opts.value) : "";
+  const el = {
+    id,
+    hidden: !!opts.hidden,
+    checked: !!opts.checked,
+    disabled: false,
+    textContent: "",
+    className: "",
+    src: "",
+    style: {},
+    children: [],
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type, ev = {}) {
+      for (const fn of listeners[type] || []) fn({ target: el, ...ev });
+    },
+    replaceChildren(...kids) { this.children = kids; },
+    appendChild(kid) { this.children.push(kid); },
+    remove() {},
+  };
+  Object.defineProperty(el, "value", {
+    get() { return _val; },
+    set(v) {
+      if (opts.range) {
+        const n = Number(v);
+        if (Number.isFinite(n)) {
+          _val = String(Math.min(opts.max, Math.max(opts.min, n)));
+        }
+      } else {
+        _val = String(v);
+      }
+    },
+  });
+  return el;
+}
+
+const elements = {
+  stage: makeEl("stage"),
+  photo: makeEl("photo", { hidden: true }),
+  light: makeEl("light"),
+  label: makeEl("label"),
+  target: makeEl("target", { hidden: true }),
+  status: makeEl("status"),
+  viewport: makeEl("viewport"),
+  fingerMode: makeEl("fingerMode"),
+  gear: makeEl("gear"),
+  panel: makeEl("panel", { hidden: true }),
+  setObject: makeEl("setObject"),
+  setBg: makeEl("setBg"),
+  rndLightDeg: makeEl("rndLightDeg", { checked: true }),
+  setLightDeg: makeEl("setLightDeg", { range: true, min: 0, max: 360, value: 315 }),
+  outLightDeg: makeEl("outLightDeg"),
+  rndLight: makeEl("rndLight", { checked: true }),
+  setLight: makeEl("setLight", { range: true, min: 0, max: 100, value: 60 }),
+  outLight: makeEl("outLight"),
+  rndAngle: makeEl("rndAngle", { checked: true }),
+  setAngle: makeEl("setAngle", { range: true, min: -180, max: 180, value: 0 }),
+  outAngle: makeEl("outAngle"),
+  allRandom: makeEl("allRandom"),
+  apply: makeEl("apply"),
+};
+
+const fetchCalls = [];
+const windowObj = {
+  innerWidth: 1180,
+  innerHeight: 820,
+  devicePixelRatio: 2,
+  addEventListener() {},
+};
+const documentObj = {
+  body: makeEl("body"),
+  documentElement: {},
+  getElementById(id) { return elements[id] || null; },
+  createElement(tag) { return makeEl(tag); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const ctx = vm.createContext({
+  window: windowObj,
+  document: documentObj,
+  navigator: {},
+  location: { search: "" },
+  URLSearchParams,
+  matchMedia: () => ({ matches: false }),
+  fetch: async (url, init) => {
+    fetchCalls.push({ url, init });
+    if (String(url).startsWith("/api/settings")) {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          settings: { object: null, bg: null, light_deg: null, light: null, angle: null, ...body },
+          objects: ["mug", "key"],
+          backgrounds: ["plain", "wood"],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ trial_id: 0, target: null }) };
+  },
+  setInterval: () => 0,
+  setTimeout: () => 0,
+  Number, Math, Set, Object, Array, JSON, Date, Error, Promise,
+  __elements: elements,
+  __fetchCalls: fetchCalls,
+});
+vm.runInContext(pageScript, ctx);
+const out = vm.runInContext("(async () => { " + testSnippet + " })()", ctx);
+Promise.resolve(out).then(
+  (v) => { process.stdout.write(JSON.stringify(v)); },
+  (err) => { console.error(err); process.exit(1); },
+);
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "PAGE_SCRIPT": page_script, "TEST_SNIPPET": test_snippet},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def _apply_css_transform_to_grab(
+    transform: str, gx: float, gy: float, w: float, h: float
+) -> tuple[float, float, float, float]:
+    """Compute final normalised (x, y) of SVG grab (gx, gy) and photo (sx, sy) ratio after CSS."""
+    now = w / h
+    scale = min(now / 1.6, 1.0)
+    # Initial pixel offset from screen centre under object-fit: contain (16:10 photo).
+    px = (gx - 0.5) * (1.6 * scale * h)
+    py = (gy - 0.5) * (scale * h)
+    # Track unit basis vectors to verify photo aspect ratio (sx/sy == 1 means no stretching).
+    ux, uy = 1.0, 0.0
+    vx, vy = 0.0, 1.0
+    ops = re.findall(r"(translate|scale|rotate)\(([^)]+)\)", transform)
+    # CSS applies transform functions right-to-left.
+    for name, raw_args in reversed(ops):
+        parts = [a.strip() for a in raw_args.split(",")]
+        if name == "rotate":
+            rad = math.radians(float(parts[0].removesuffix("deg")))
+            c, s = math.cos(rad), math.sin(rad)
+            px, py = px * c - py * s, px * s + py * c
+            ux, uy = ux * c - uy * s, ux * s + uy * c
+            vx, vy = vx * c - vy * s, vx * s + vy * c
+        elif name == "scale":
+            sx = float(parts[0])
+            sy = float(parts[1]) if len(parts) > 1 else sx
+            px, py = px * sx, py * sy
+            ux, uy = ux * sx, uy * sy
+            vx, vy = vx * sx, vy * sy
+        elif name == "translate":
+            tx = float(parts[0].removesuffix("%")) / 100.0 * w
+            ty = float(parts[1].removesuffix("%")) / 100.0 * h if len(parts) > 1 else 0.0
+            px, py = px + tx, py + ty
+    return (0.5 + px / w, 0.5 + py / h, math.hypot(ux, uy), math.hypot(vx, vy))
+
+
+def test_tablet_page_place_photo_aligns_grab_point_with_and_without_aspect(server):
+    # Case 1: trial started before the page reported its screen size (aspect is None, angle is 0).
+    # Test on wide (2000x1000) and portrait (1024x1234) viewports, including CodeRabbit's (0.5, 0.8)
+    # and real objects (mug, pen): grab point must match target AND circles must not stretch!
+    cases = [
+        {"w": 2000, "h": 1000, "gx": 0.625, "gy": 0.5, "angle": 0, "aspect": None},
+        {"w": 1024, "h": 1234, "gx": 0.5, "gy": 0.8, "angle": 0, "aspect": None},
+        {"w": 1024, "h": 1234, "gx": 0.4434, "gy": 0.5423, "angle": 0, "aspect": None},
+        {"w": 1180, "h": 820, "gx": 0.4434, "gy": 0.5423, "angle": 0, "aspect": None},
+        # Case 2: trial with recorded aspect (matching viewport, and after mid-trial resize).
+        {"w": 1180, "h": 820, "gx": 0.625, "gy": 0.5, "angle": 35.5, "aspect": 1180 / 820},
+        {"w": 1024, "h": 1234, "gx": 0.4434, "gy": 0.5423, "angle": 90, "aspect": 1180 / 820},
+        {"w": 2000, "h": 1000, "gx": 0.3688, "gy": 0.5, "angle": -125, "aspect": 1024 / 1234},
+    ]
+    for case in cases:
+        case["target"] = server.rotate_point(
+            case["gx"], case["gy"], case["angle"], case["aspect"] or server.PHOTO_ASPECT
+        )
+
+    snippet = f"""
+const cases = {json.dumps(cases)};
+const out = [];
+for (const c of cases) {{
+  window.innerWidth = c.w;
+  window.innerHeight = c.h;
+  trial = {{ trial_id: 1, target: c.target, angle: c.angle, aspect: c.aspect }};
+  placePhoto();
+  out.push(__elements.photo.style.transform || "");
+}}
+return out;
+"""
+    transforms = _run_tablet_page_js(snippet)
+    for case, transform in zip(cases, transforms, strict=True):
+        rx, ry, sx, sy = _apply_css_transform_to_grab(
+            transform, case["gx"], case["gy"], case["w"], case["h"]
+        )
+        assert rx == pytest.approx(case["target"]["x"], abs=1e-4), (case, transform)
+        assert ry == pytest.approx(case["target"]["y"], abs=1e-4), (case, transform)
+        # When aspect is None or viewport matches trial.aspect, photo stays unstretched (sx == sy).
+        if case["aspect"] is None or math.isclose(case["w"] / case["h"], case["aspect"]):
+            assert sx == pytest.approx(sy, abs=1e-4), (case, transform)
+
+
+def test_tablet_page_preserves_out_of_range_fixed_angle_on_apply():
+    snippet = """
+showSettings({
+  settings: { object: null, bg: null, light_deg: null, light: null, angle: 270 },
+  objects: ["mug", "key"],
+  backgrounds: ["plain", "wood"],
+});
+const beforeLabel = __elements.outAngle.textContent;
+const beforeSlider = Number(__elements.setAngle.value);
+
+// Change ONLY the background, leave angle untouched, and click Apply.
+__elements.setBg.value = "wood";
+__elements.panel.dispatch("change", { target: __elements.setBg });
+const afterBgOnly = panelValues();
+
+// Now move the angle slider explicitly: Apply should send the new angle.
+__elements.setAngle.value = "45";
+__elements.panel.dispatch("input", { target: __elements.setAngle });
+const afterAngleLabel = __elements.outAngle.textContent;
+const afterAngleEdit = panelValues();
+
+return { beforeLabel, beforeSlider, afterBgOnly, afterAngleLabel, afterAngleEdit };
+"""
+    res = _run_tablet_page_js(snippet)
+    assert res["beforeLabel"] == "270°"
+    assert res["beforeSlider"] == -90
+    assert res["afterBgOnly"].get("bg") == "wood"
+    assert res["afterBgOnly"].get("angle", 270) == 270
+    assert res["afterAngleLabel"] == "45°"
+    assert res["afterAngleEdit"]["angle"] == 45

@@ -100,7 +100,7 @@
     <!-- Sliders: tick "random" to let the server choose, untick to use the slider. -->
     <div class="row"><span>Light from</span>
       <label><input type="checkbox" id="rndLightDeg" checked> random</label></div>
-    <div class="row"><input type="range" id="setLightDeg" min="0" max="359" value="315">
+    <div class="row"><input type="range" id="setLightDeg" min="0" max="360" value="315">
       <output id="outLightDeg">315°</output></div>
     <div class="row"><span>Light strength</span>
       <label><input type="checkbox" id="rndLight" checked> random</label></div>
@@ -180,12 +180,28 @@
     // Turn the uniformly-fitted photo clockwise by the server's angle around the screen centre.
     // On the screen shape in trial.aspect this is a pure unstretched rotation (k = r = 1). If the
     // viewport changed mid-trial (resized or rotated), scale around the turn so the grab point
-    // still stays under the green ring.
+    // still stays under the green ring. If the trial started before the page reported its screen
+    // size (trial.aspect is null, angle is 0), shift the uniformly-fitted photo without stretching
+    // it so the grab point still lands on trial.target.
     function placePhoto() {
       if (!window.innerWidth || !window.innerHeight) return;
-      const angle = trial.angle || 0;
+      const angle = Number.isFinite(Number(trial.angle)) ? Number(trial.angle) : 0;
       const now = window.innerWidth / window.innerHeight;
-      const made = trial.aspect || now;
+      if (!trial.aspect) {
+        if (!trial.target) {
+          $("photo").style.transform = "";
+          return;
+        }
+        const scale = Math.min(now / PHOTO_ASPECT, 1);
+        const fitW = (PHOTO_ASPECT * scale) / now;
+        const fitH = scale;
+        const dx = (trial.target.x - 0.5) * (1 - fitW) * 100;
+        const dy = (trial.target.y - 0.5) * (1 - fitH) * 100;
+        $("photo").style.transform =
+          "translate(" + dx.toFixed(4) + "%, " + dy.toFixed(4) + "%)";
+        return;
+      }
+      const made = trial.aspect;
       const k = now / made;
       const r = Math.min(made / PHOTO_ASPECT, 1) / Math.min(now / PHOTO_ASPECT, 1);
       $("photo").style.transform =
@@ -208,7 +224,8 @@
 
       // Glow: centred on the lamp's side of the screen, fading to shade on the far side.
       const lampX = 50 + 60 * Math.sin(a), lampY = 50 - 60 * Math.cos(a);  // in % of the screen
-      $("light").style.background = "radial-gradient(circle at " + lampX + "% " + lampY + "%, "
+      $("light").style.background = "radial-gradient(circle at "
+        + lampX.toFixed(1) + "% " + lampY.toFixed(1) + "%, "
         + "rgba(255,250,235," + (0.35 * strength).toFixed(2) + ") 0%, "
         + "rgba(0,0,0,0) 45%, "
         + "rgba(0,0,0," + (0.45 * (1 - strength) + 0.1).toFixed(2) + ") 110%)";
@@ -216,7 +233,8 @@
       // Shadow: falls on the side away from the lamp. A brighter light gives a darker, sharper
       // shadow. The photo is turned by trial.angle and CSS draws its shadow before turning it,
       // so we turn the shadow direction back by the same angle to keep it fixed on the screen.
-      const s = a - (trial.angle || 0) * Math.PI / 180;
+      const angle = Number.isFinite(Number(trial.angle)) ? Number(trial.angle) : 0;
+      const s = a - angle * Math.PI / 180;
       const length = 28;  // px
       const dx = -Math.sin(s) * length, dy = Math.cos(s) * length;
       const blur = 18 - 10 * strength;
@@ -334,6 +352,28 @@
 
     // ---------- Settings panel ----------
 
+    // Last settings returned by the server, plus which settings the user has edited in the panel.
+    // Sending only edited settings on Apply keeps untouched server values (such as a fixed angle
+    // outside the slider's -180..180 range, e.g. /?angle=270) from being silently replaced.
+    let savedSettings = { object: null, bg: null, light_deg: null, light: null, angle: null };
+    const dirtySettings = new Set();
+    const CONTROL_TO_SETTING = {
+      setObject: "object",
+      setBg: "bg",
+      rndLightDeg: "light_deg",
+      setLightDeg: "light_deg",
+      rndLight: "light",
+      setLight: "light",
+      rndAngle: "angle",
+      setAngle: "angle",
+    };
+
+    // Map any angle in degrees onto the slider's -180..180 range (same rotation on screen).
+    function wrapAngle(deg) {
+      const wrapped = ((deg + 180) % 360 + 360) % 360 - 180;
+      return wrapped === -180 && deg > 0 ? 180 : wrapped;
+    }
+
     // Show the server's settings in the panel. `reply` is what /api/settings sends back.
     function showSettings(reply) {
       const fill = (select, names, value) => {
@@ -345,55 +385,83 @@
         select.value = value || "";
       };
       const set = reply.settings;
+      savedSettings = Object.assign({}, set);
+      dirtySettings.clear();
       fill($("setObject"), reply.objects, set.object);
       fill($("setBg"), reply.backgrounds, set.bg);
       // For each slider: ticked "random" when the setting is empty, else move the slider to it.
-      const slider = (key, box, range, scale) => {
+      const slider = (key, box, range, scale, normalize) => {
         $(box).checked = set[key] === null;
-        if (set[key] !== null) $(range).value = Math.round(set[key] * scale);
+        if (set[key] !== null) {
+          const val = normalize ? normalize(set[key]) : set[key];
+          $(range).value = Math.round(val * scale);
+        }
       };
       slider("light_deg", "rndLightDeg", "setLightDeg", 1);
       slider("light", "rndLight", "setLight", 100);
-      slider("angle", "rndAngle", "setAngle", 1);
+      slider("angle", "rndAngle", "setAngle", 1, wrapAngle);
       updateSliderLabels();
     }
 
     // The little numbers next to the sliders, and grey out sliders that are on "random".
     function updateSliderLabels() {
-      $("outLightDeg").textContent = $("setLightDeg").value + "°";
-      $("outLight").textContent = $("setLight").value + "%";
-      $("outAngle").textContent = $("setAngle").value + "°";
+      const shown = (key, box, range, scale) => {
+        if (!$(box).checked && !dirtySettings.has(key) && savedSettings[key] !== null) {
+          return scale === 1 ? savedSettings[key] : Math.round(savedSettings[key] * scale);
+        }
+        return $(range).value;
+      };
+      $("outLightDeg").textContent = shown("light_deg", "rndLightDeg", "setLightDeg", 1) + "°";
+      $("outLight").textContent = shown("light", "rndLight", "setLight", 100) + "%";
+      $("outAngle").textContent = shown("angle", "rndAngle", "setAngle", 1) + "°";
       $("setLightDeg").disabled = $("rndLightDeg").checked;
       $("setLight").disabled = $("rndLight").checked;
       $("setAngle").disabled = $("rndAngle").checked;
     }
 
-    // Send settings to the server. null = random.
-    async function saveSettings(values) {
-      const res = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(values),
-      });
-      const reply = await res.json();
-      if (!res.ok) { $("status").textContent = "settings not saved: " + reply.message; return; }
-      showSettings(reply);
-      if ($("fingerMode").checked) { await startTrial(); poll(); }  // show the change right away
+    // Remember which setting the user edited in the panel, then refresh the slider readouts.
+    function onPanelEdit(ev) {
+      const key = ev && ev.target && CONTROL_TO_SETTING[ev.target.id];
+      if (key) dirtySettings.add(key);
+      updateSliderLabels();
     }
 
-    // What the panel says now, as settings for the server.
+    // Send settings to the server. null = random. Returns true when saved.
+    async function saveSettings(values, startNow = true) {
+      try {
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(values),
+        });
+        const reply = await res.json();
+        if (!res.ok) { $("status").textContent = "settings not saved: " + reply.message; return false; }
+        showSettings(reply);
+        if (startNow && $("fingerMode").checked) { await startTrial(); poll(); }  // show right away
+        return true;
+      } catch (e) {
+        $("status").textContent = "settings not saved: server not reachable";
+        return false;
+      }
+    }
+
+    // Only the settings the user edited in the panel (untouched server values stay as they are).
     function panelValues() {
-      return {
+      const all = {
         object: $("setObject").value || null,
         bg: $("setBg").value || null,
         light_deg: $("rndLightDeg").checked ? null : Number($("setLightDeg").value),
         light: $("rndLight").checked ? null : Number($("setLight").value) / 100,
         angle: $("rndAngle").checked ? null : Number($("setAngle").value),
       };
+      const changed = {};
+      for (const key of dirtySettings) changed[key] = all[key];
+      return changed;
     }
 
     $("gear").addEventListener("click", () => { $("panel").hidden = !$("panel").hidden; });
-    $("panel").addEventListener("input", updateSliderLabels);
+    $("panel").addEventListener("input", onPanelEdit);
+    $("panel").addEventListener("change", onPanelEdit);
     $("apply").addEventListener("click", () => saveSettings(panelValues()));
     $("allRandom").addEventListener("click", () =>
       saveSettings({ object: null, bg: null, light_deg: null, light: null, angle: null }));
@@ -404,19 +472,18 @@
     async function loadSettings() {
       const params = new URLSearchParams(location.search);
       const fromUrl = {};
-      for (const key of ["object", "bg", "light_deg", "light", "angle"]) {
-        if (params.has(key)) fromUrl[key] = params.get(key);
-      }
       if (params.get("random") === "1") {
         Object.assign(fromUrl, { object: null, bg: null, light_deg: null, light: null, angle: null });
       }
+      for (const key of ["object", "bg", "light_deg", "light", "angle"]) {
+        if (params.has(key)) fromUrl[key] = params.get(key);
+      }
       try {
-        if (Object.keys(fromUrl).length) await saveSettings(fromUrl);
-        else {
-          const res = await fetch("/api/settings");
-          if (res.ok) showSettings(await res.json());
-        }
+        if (Object.keys(fromUrl).length) return await saveSettings(fromUrl, false);
+        const res = await fetch("/api/settings");
+        if (res.ok) showSettings(await res.json());
       } catch (e) { /* server not up yet: the panel stays empty until reload */ }
+      return false;
     }
 
     $("stage").addEventListener("pointerdown", onTouch);
@@ -426,9 +493,16 @@
     document.addEventListener("fullscreenchange", onViewportChange);
     document.addEventListener("webkitfullscreenchange", onViewportChange);
     showViewport();
-    loadSettings();
-    setInterval(poll, 300);
-    poll();
+    // Apply URL settings before the first poll so finger mode reports screen size and uses them.
+    (async () => {
+      const urlSaved = await loadSettings();
+      await poll();
+      if (urlSaved && $("fingerMode").checked && trial.trial_id > 0) {
+        await startTrial();
+        await poll();
+      }
+      setInterval(poll, 300);
+    })();
     // TODO (Tuana): bigger photos, a nicer target marker.
   </script>
 </body>

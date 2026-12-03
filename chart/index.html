@@ -344,10 +344,11 @@ function parseTaps(text) {
     const id = num(at(c, "trial_id"));
     if (c.length < head.length || !(id > 0) || !at(c, "object")) continue;
     const bg = (at(c, "bg") || "").trim();
+    const rawAngle = num(at(c, "angle_deg"));
     const rows = byTrial.get(id) ?? [];
     rows.push({
       object: at(c, "object"),
-      angle: num(at(c, "angle_deg")) || 0,
+      angle: Number.isFinite(rawAngle) ? rawAngle : 0,
       target: [num(at(c, "target_x")), num(at(c, "target_y"))],
       touch: [num(at(c, "touch_x")), num(at(c, "touch_y"))],
       aspect: num(at(c, "screen_w")) / num(at(c, "screen_h")),
@@ -411,7 +412,7 @@ function updateReplay() {
     const strength = Math.min(1, Math.max(0, tap.light));
     const lampX = 50 + 60 * Math.sin(a), lampY = 50 - 60 * Math.cos(a);
     $("objLight").style.background =
-      `radial-gradient(circle at ${lampX}% ${lampY}%, `
+      `radial-gradient(circle at ${lampX.toFixed(1)}% ${lampY.toFixed(1)}%, `
       + `rgba(255,250,235,${(0.35 * strength).toFixed(2)}) 0%, `
       + `rgba(0,0,0,0) 45%, `
       + `rgba(0,0,0,${(0.45 * (1 - strength) + 0.1).toFixed(2)}) 110%)`;
