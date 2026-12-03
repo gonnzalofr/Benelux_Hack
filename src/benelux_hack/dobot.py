@@ -186,6 +186,7 @@ class DobotArm:
         self._device: Device | None = None
         self._r = 0.0
         self._sent_motion = False  # the stop path lifts only if this session moved the arm
+        self.last_stop_error: str | None = None
 
     @classmethod
     def from_config(cls, **overrides: Any) -> DobotArm:
@@ -210,6 +211,7 @@ class DobotArm:
             raise
         self._device = device
         self._sent_motion = False
+        self.last_stop_error = None
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
@@ -228,6 +230,7 @@ class DobotArm:
         only once the arm is at rest. Nothing is lifted if this session sent no motion command:
         then the stylus is where someone put it by hand (e.g. on the glass to measure z).
         """
+        self.last_stop_error = None
         if self._device is None:
             return
         try:
@@ -241,16 +244,28 @@ class DobotArm:
                         )
                     self._lift_to_hover()
                 except (DobotError, WorkspaceError) as error:
-                    print(f"dobot: not lifting to hover: {error}", file=sys.stderr)
+                    self.last_stop_error = f"not lifting to hover: {error}"
+                    print(f"dobot: {self.last_stop_error}", file=sys.stderr)
                     # A lift that was queued but timed out must not run after we close the port
                     # (e.g. once someone clears an alarm in DobotStudio): clear the queue.
                     try:
                         self._device.halt()
                     except Exception as halt_error:
+                        self.last_stop_error = (
+                            f"{self.last_stop_error}; clearing the queue failed: {halt_error!r}"
+                        )
                         print(f"dobot: clearing the queue failed: {halt_error!r}", file=sys.stderr)
+        except Exception as error:
+            self.last_stop_error = f"stop failed: {error}"
+            raise
         finally:
             device, self._device = self._device, None
-            device.close()
+            try:
+                device.close()
+            except Exception as close_error:
+                if self.last_stop_error is None:
+                    self.last_stop_error = f"close failed: {close_error}"
+                raise
 
     # -- reading ----------------------------------------------------------------------------
 

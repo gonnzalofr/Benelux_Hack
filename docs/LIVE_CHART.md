@@ -23,8 +23,9 @@ python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100   # or th
 
 With the tablet app running (`app/server.py`), a fourth card shows the object of the last tap: its
 name, how far it was turned, and the picture as the tablet showed it (zoomed on the screen's middle),
-with the green target ring and a red dot where the tap landed. Hovering the chart shows each tap's
-object too.
+with the green target ring and a red dot where the tap landed. When `taps.csv` also logs scene
+columns (`bg`, `light_deg`, `light`), the card renders the same table-top background, lighting glow
+and shadow. Hovering the chart shows each tap's object too.
 
 - The chart server also serves the app's log (`results/taps.csv`, change it with `--taps`), its
   `objects.json` and the pictures in `app/static/images/`. Nothing else in `app/` is reachable.

@@ -1,12 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
-  <!-- Screw lying flat, seen from above. Grab point: the shaft at (850, 500). -->
-  <rect x="620" y="472" width="420" height="56" fill="#9a9a9a"/>
-  <g stroke="#6f6f6f" stroke-width="8">
-    <line x1="680" y1="472" x2="700" y2="528"/><line x1="740" y1="472" x2="760" y2="528"/>
-    <line x1="800" y1="472" x2="820" y2="528"/><line x1="860" y1="472" x2="880" y2="528"/>
-    <line x1="920" y1="472" x2="940" y2="528"/><line x1="980" y1="472" x2="1000" y2="528"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid meet">
+  <!-- Steel screw lying flat, seen from above. Grab point: the shaft at (850, 500). -->
+  <defs>
+    <linearGradient id="shaft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef0f2"/><stop offset=".45" stop-color="#a7acb2"/><stop offset="1" stop-color="#555a60"/>
+    </linearGradient>
+    <radialGradient id="head" cx="38%" cy="35%" r="70%">
+      <stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#b9bec4"/><stop offset="1" stop-color="#5c6167"/>
+    </radialGradient>
+  </defs>
+  <path d="M620 472 H1040 L1105 500 L1040 528 H620 Z" fill="url(#shaft)" stroke="#6b7076" stroke-width="3"/>
+  <g stroke="#4b5056" stroke-width="7" stroke-linecap="round" opacity=".75">
+    <line x1="670" y1="473" x2="690" y2="527"/><line x1="715" y1="473" x2="735" y2="527"/>
+    <line x1="760" y1="473" x2="780" y2="527"/><line x1="805" y1="473" x2="825" y2="527"/>
+    <line x1="850" y1="473" x2="870" y2="527"/><line x1="895" y1="473" x2="915" y2="527"/>
+    <line x1="940" y1="473" x2="960" y2="527"/><line x1="985" y1="473" x2="1005" y2="527"/>
+    <line x1="1030" y1="476" x2="1045" y2="522"/>
   </g>
-  <polygon points="1040,472 1100,500 1040,528" fill="#9a9a9a"/>
-  <circle cx="570" cy="500" r="75" fill="#c4c4c4"/>
-  <rect x="525" y="492" width="90" height="16" fill="#555"/>
+  <g stroke="#fff" stroke-width="3" stroke-linecap="round" opacity=".6">
+    <line x1="676" y1="473" x2="684" y2="495"/><line x1="721" y1="473" x2="729" y2="495"/>
+    <line x1="766" y1="473" x2="774" y2="495"/><line x1="811" y1="473" x2="819" y2="495"/>
+    <line x1="856" y1="473" x2="864" y2="495"/><line x1="901" y1="473" x2="909" y2="495"/>
+    <line x1="946" y1="473" x2="954" y2="495"/><line x1="991" y1="473" x2="999" y2="495"/>
+  </g>
+  <circle cx="570" cy="500" r="78" fill="url(#head)" stroke="#585d63" stroke-width="3"/>
+  <circle cx="570" cy="500" r="62" fill="none" stroke="#fff" stroke-width="3" opacity=".35"/>
+  <g transform="rotate(20 570 500)">
+    <rect x="510" y="490" width="120" height="20" rx="5" fill="#3c4045"/>
+    <rect x="512" y="490" width="116" height="5" rx="2" fill="#16181a" opacity=".6"/>
+  </g>
 </svg>

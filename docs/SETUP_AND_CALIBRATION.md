@@ -75,18 +75,30 @@ python scripts/ipad_screen.py app   # if a script left it on another screen
 Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) adds a row to
 `results/taps.csv`. Turn finger mode off again and reload nothing after this point.
 
-## 4. Tablet height and one tap check
+## 4. Tablet height (probe) and one tap check
 
-With the page open (it shows each touch), measure `DOBOT_TABLET_Z` by hand-guiding the stylus onto
-the glass at the four corners ([DOBOT.md](DOBOT.md), "Measure the tablet height"), put the highest z
-in `.env`, and check one tap:
+The arm finds the glass height itself with the probe ([DOBOT.md](DOBOT.md), "Level the tablet
+(probe)"); the page stays open with finger mode off. Measure only the start height by hand: hold
+the unlock button, lower the stylus over the centre of the screen to about **5 mm above** the glass
+(not touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on
+the arm's power switch:
+
+```bash
+python scripts/tablet_probe.py --start-z <z>                        # plan only; nothing moves
+python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes   # first run: short travel
+```
+
+Put the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, and check one tap:
 
 ```bash
 python scripts/dobot_check.py --tap 220 0 --yes   # stops 3 mm above the glass, asks before tapping
 ```
 
-Good: the four corner z values agree within about 1 mm, the stylus stops just above the glass
-without touching, and the one slow tap registers on the page.
+Good: no tilt or residual warning (tilt under 1 deg, residuals under 0.3 mm), the stylus stops just
+above the glass without touching, and the one slow tap registers on the page. If the probe aborts
+with "no touch", check the stylus registers (grounding, Pencil paired) before raising
+`--max-travel`. Without the app, `--manual` is the paper test by eye; the old hand measurement at
+the four corners is still in [DOBOT.md](DOBOT.md).
 
 ## 5. Tablet-to-Dobot calibration and a short verification
 
@@ -137,7 +149,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 
 | Result | Where |
 |---|---|
-| Tablet height | `DOBOT_TABLET_Z` in `.env` |
+| Tablet height | `DOBOT_TABLET_Z` in `.env`; the probe's points and plane in `results/tablet_level.json` |
 | Tablet-to-Dobot frame | Today: in memory for that run only, never saved; the corner taps sit in `results/taps.csv` as ordinary trials. Proposed: `results/calibration.csv` (app/API.md) |
 | Camera board | `results/board.json` (PR #32) |
 | Camera intrinsics and poses | `results/cameras/cam<N>_intrinsics.json`, `cam<N>_pose.json` (PR #32) |
