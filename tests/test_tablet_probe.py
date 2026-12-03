@@ -1,3 +1,4 @@
+import builtins
 import importlib.util
 import json
 import math
@@ -8,7 +9,9 @@ import pytest
 from test_dobot import FakeDevice, make_arm
 
 from benelux_hack import config
-from benelux_hack.dobot import DobotError, Pose, WorkspaceError
+from benelux_hack.bench import real_tablet
+from benelux_hack.bench_app import norm_to_mm
+from benelux_hack.dobot import DobotError, Pose, Workspace, WorkspaceError
 from benelux_hack.tablet_probe import (
     AppTouches,
     Contact,
@@ -16,11 +19,14 @@ from benelux_hack.tablet_probe import (
     ProbeSettings,
     TabletProber,
     Touch,
+    anchor_points,
     check_points,
     descent_heights,
     fit_plane,
     level,
+    load_anchor,
     save,
+    save_anchor,
     start_z_from_saved,
 )
 
@@ -41,6 +47,7 @@ def load_script():
 def no_dotenv(monkeypatch):
     monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("DOBOT_URL", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
 
 
 class FakeArm:
@@ -421,6 +428,8 @@ def test_settings_and_script_reject_invalid_floor_place_tolerance_and_press(tmp_
     with pytest.raises(ValueError):
         ProbeSettings(start_z=-38.0, global_floor_z=-90.0)
     with pytest.raises(ValueError):
+        ProbeSettings(start_z=-38.0, global_floor_z=-150.0, workspace=Workspace(z=(-140.0, 150.0)))
+    with pytest.raises(ValueError):
         ProbeSettings(start_z=-38.0, place_tolerance_mm=math.inf)
     with pytest.raises(ValueError):
         ProbeSettings(start_z=-38.0, place_tolerance_mm=math.nan)
@@ -429,7 +438,7 @@ def test_settings_and_script_reject_invalid_floor_place_tolerance_and_press(tmp_
     out = tmp_path / "level.json"
     for bad_argv in (
         ["--start-z", "-38", "--floor", "nan", "--out", str(out)],
-        ["--start-z", "-38", "--floor", "-100", "--out", str(out)],
+        ["--start-z", "-38", "--floor", "-150", "--out", str(out)],
         ["--start-z", "-38", "--press", "10", "--out", str(out)],
         ["--start-z", "-38", "--press", "-1", "--out", str(out)],
         ["--start-z", "-38", "--press", "nan", "--out", str(out)],
@@ -460,3 +469,296 @@ def test_cli_reports_unconfirmed_lift_when_abort_lift_fails(tmp_path, monkeypatc
     output = capsys.readouterr().out
     assert "the stylus was lifted" not in output
     assert "lift NOT confirmed" in output
+
+
+def test_cli_abort_and_ctrl_c_messages_reflect_clearance_honestly(tmp_path, monkeypatch, capsys):
+    script = load_script()
+    out = tmp_path / "level.json"
+
+    class LiftFailingArm:
+        def __init__(self):
+            self.z = 0.0  # starts above travel_z (-28), so initial lift is a no-op
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def pose(self):
+            return Pose(220.0, 0.0, self.z, 0.0)
+
+        def move_to(self, x, y, z):
+            if z > self.z:
+                raise RuntimeError("serial dead on lift")
+            self.z = z
+            return self.pose()
+
+    monkeypatch.setattr(script, "open_arm", lambda settings: LiftFailingArm())
+    monkeypatch.setattr(builtins, "input", lambda _prompt: "q")
+    rc = script.main(["--start-z", "-38", "--manual", "--no-app", "--out", str(out), "--yes"])
+    assert rc == 1
+    captured = capsys.readouterr().out
+    assert "lift NOT confirmed" in captured
+    assert "verify the stylus is clear" in captured
+
+    # When the abort lift succeeds, the CLI reports travel_z and still advises checking clearance.
+    device = FakeDevice(start=(220.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        script,
+        "open_arm",
+        lambda settings: make_arm(
+            device, tablet=script.probe_envelope(settings), workspace=settings.workspace
+        ),
+    )
+    rc = script.main(["--start-z", "-38", "--manual", "--no-app", "--out", str(out), "--yes"])
+    assert rc == 1
+    captured = capsys.readouterr().out
+    assert "stylus lifted to z=-28.00 mm" in captured
+    assert "verify clearance" in captured
+
+    class InterruptArm:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def pose(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(script, "open_arm", lambda settings: InterruptArm())
+    rc = script.main(["--start-z", "-38", "--manual", "--no-app", "--out", str(out), "--yes"])
+    assert rc == 130
+    captured = capsys.readouterr().out
+    assert "halt and lift were requested" in captured
+    assert "verify the stylus is clear" in captured
+
+
+# -- DOBOT_Z_MIN & deep hardware setup ----------------------------------------------------------
+
+
+def test_probe_settings_stays_env_isolated_while_cli_honors_dobot_z_min(
+    tmp_path, monkeypatch, capsys
+):
+    script = load_script()
+    out = tmp_path / "level.json"
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+
+    # Bare ProbeSettings and Workspace keep the -80 default even with DOBOT_Z_MIN=-115 in env.
+    assert Workspace().z[0] == -80.0
+    assert ProbeSettings(start_z=-75.0, max_travel_mm=10.0).floor_z == -80.0
+
+    # CLI picks up DOBOT_Z_MIN=-115 for real hardware where the iPad sits at z=-100.7.
+    rc = script.main(["--start-z", "-95", "--max-travel", "8", "--out", str(out)])
+    assert rc == 0
+    plan = capsys.readouterr().out
+    assert "floor -103.00" in plan
+    assert "workspace z_min -115" in plan
+    assert "Nothing moved" in plan
+
+
+@pytest.mark.parametrize("bad_floor", ["-150", "nan", "inf"])
+def test_cli_rejects_invalid_floor_and_bad_dobot_z_min(tmp_path, monkeypatch, capsys, bad_floor):
+    script = load_script()
+    out = tmp_path / "level.json"
+    rc = script.main(["--start-z", "-38", "--floor", bad_floor, "--out", str(out)])
+    assert rc == 2
+    assert "Not moving" in capsys.readouterr().out
+
+    monkeypatch.setenv("DOBOT_Z_MIN", bad_floor)
+    rc = script.main(["--start-z", "-38", "--out", str(out)])
+    assert rc == 2
+    assert "Not moving" in capsys.readouterr().out
+
+
+# -- Arbitrary tablet placement (anchor) --------------------------------------------------------
+
+
+def test_save_anchor_is_readonly_and_writes_expected_json(tmp_path, monkeypatch, capsys):
+    script = load_script()
+    anchor_file = tmp_path / "tablet_anchor.json"
+    device = FakeDevice(start=(225.2, -38.9, -100.2, 12.5))
+    monkeypatch.setattr(script, "open_arm_readonly", lambda: make_arm(device, tablet=None))
+    rc = script.main(["--save-anchor", "--anchor-file", str(anchor_file)])
+    assert rc == 0
+    assert device.moves == []  # strictly read-only!
+    assert device.closed
+
+    data = json.loads(anchor_file.read_text(encoding="utf-8"))
+    assert set(data.keys()) == {"x", "y", "z_above_glass", "r", "timestamp"}
+    assert data["x"] == pytest.approx(225.2)
+    assert data["y"] == pytest.approx(-38.9)
+    assert data["z_above_glass"] == pytest.approx(-100.2)
+    assert data["r"] == pytest.approx(12.5)
+    assert data["timestamp"]
+
+    out = capsys.readouterr().out
+    assert "--anchor-file" in out
+    assert "DOBOT_Z_MIN=" in out  # helpful hint because -100.2 < -80
+
+    loaded = load_anchor(anchor_file)
+    assert loaded.xy == pytest.approx((225.2, -38.9))
+    assert loaded.z_above_glass == pytest.approx(-100.2)
+
+
+def test_anchor_points_and_workspace_check_before_moving(tmp_path, capsys):
+    pts = anchor_points((225.2, -38.9), 50.0)
+    assert pts == [
+        (225.2, -38.9),
+        (175.2, 11.1),
+        (275.2, 11.1),
+        (275.2, -88.9),
+        (175.2, -88.9),
+    ]
+    script = load_script()
+    out = tmp_path / "level.json"
+    # Anchor too close to base (x=160 with span=50 -> 110 < 150) is refused before connecting.
+    rc = script.main(["--anchor", "160,0", "--span", "50", "--start-z", "-38", "--out", str(out)])
+    assert rc == 2
+    assert "Not moving" in capsys.readouterr().out
+
+
+def test_anchor_file_sets_start_z_shifts_place_check_and_saves_anchor(
+    tmp_path, monkeypatch, capsys
+):
+    script = load_script()
+    anchor_file = tmp_path / "tablet_anchor.json"
+    out = tmp_path / "tablet_level.json"
+    save_anchor(anchor_file, Pose(225.2, -38.9, -100.2, 0.0))
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+
+    # Dry-run plan uses z_above_glass + 5.0 = -95.20 and logs it clearly.
+    rc = script.main(["--anchor-file", str(anchor_file), "--out", str(out)])
+    assert rc == 0
+    plan = capsys.readouterr().out
+    assert "-95.20" in plan
+    assert "anchor z_above_glass -100.20 + 5 mm" in plan
+    assert "iPad frame centred at (225.2, -38.9)" in plan
+    assert "Nothing moved" in plan
+
+    # Full run with shifted frame: touches land at the real iPad centre (225.2, -38.9) at -100.7.
+    shifted_frame = real_tablet().frame(centre_mm=(225.2, -38.9))
+    w, h = shifted_frame.size_px
+    device = FakeDevice(start=(225.2, -38.9, -70.0, 0.0))
+
+    class ShiftedAppClient:
+        def __init__(self, _url=None):
+            self.trial = 0
+            self.rows = []
+
+        def current(self):
+            return {"trial_id": self.trial, "run_id": "run-anchor"}
+
+        def next_trial(self):
+            self.trial += 1
+            return type("T", (), {"trial_id": self.trial})()
+
+        def taps(self, since=0):
+            x, y, z = device.position[:3]
+            if z <= -100.7 + 1e-9 and not any(int(r["trial_id"]) == self.trial for r in self.rows):
+                px, py = shifted_frame.to_px((x, y))
+                self.rows.append(
+                    {
+                        "trial_id": str(self.trial),
+                        "touch_x": f"{px / w:.6f}",
+                        "touch_y": f"{py / h:.6f}",
+                        "run_id": "run-anchor",
+                    }
+                )
+            return [r for r in self.rows if int(r["trial_id"]) > since]
+
+    monkeypatch.setattr(script, "AppClient", ShiftedAppClient)
+    monkeypatch.setattr(
+        script,
+        "open_arm",
+        lambda settings: make_arm(
+            device,
+            tablet=script.probe_envelope(settings),
+            workspace=settings.workspace,
+        ),
+    )
+    monkeypatch.setattr(script.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("benelux_hack.tablet_probe.time.sleep", lambda _s: None)
+
+    rc = script.main(
+        [
+            "--anchor-file",
+            str(anchor_file),
+            "--max-travel",
+            "8",
+            "--skip-touch-check",
+            "--out",
+            str(out),
+            "--yes",
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "DOBOT_TABLET_Z=-100.70" in stdout
+    assert "DOBOT_Z_MIN=-115" in stdout
+    assert "--tap 225.2 -38.9 --yes" in stdout
+
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["anchor"]["x"] == pytest.approx(225.2)
+    assert saved["anchor"]["y"] == pytest.approx(-38.9)
+    assert saved["anchor"]["z_above_glass"] == pytest.approx(-100.2)
+    assert saved["anchor"]["span_mm"] == pytest.approx(50.0)
+    assert saved["recommended"]["DOBOT_TABLET_Z"] == pytest.approx(-100.7)
+    assert saved["recommended"]["DOBOT_Z_MIN"] == pytest.approx(-115.0)
+    assert saved["warnings"] == []
+
+    # Verify shifted place_check catches a touch landing at the OLD (220, 0) centre!
+    old_norm = (0.5, 0.5)
+    # Normalised (0.5, 0.5) maps to (225.2, -38.9), over 35 mm from the old (220, 0) centre.
+    assert (
+        math.hypot(
+            norm_to_mm(shifted_frame, old_norm)[0] - 220.0,
+            norm_to_mm(shifted_frame, old_norm)[1] - 0.0,
+        )
+        > 35.0
+    )
+    arm = FakeArm(start=(225.2, -38.9, -70.0))
+    # Touch reported at where (220, 0) would be on the shifted screen -> ~39 mm off -> ProbeAbort!
+    old_px = shifted_frame.to_px((220.0, 0.0))
+    bad_glass = FakeGlass(
+        arm,
+        glass_z=lambda x, y: -100.7,
+        touch_at=(old_px[0] / w, old_px[1] / h),
+    )
+    deep_settings = ProbeSettings(
+        start_z=-95.2,
+        global_floor_z=-115.0,
+        workspace=Workspace(z=(-115.0, 150.0)),
+    )
+    with pytest.raises(ProbeAbort, match="from the probe point"):
+        prober(
+            arm,
+            bad_glass,
+            settings=deep_settings,
+            to_mm=lambda p: norm_to_mm(shifted_frame, p),
+        ).probe_all(anchor_points((225.2, -38.9), 50.0))
+
+
+def test_cli_anchor_flag_and_explicit_start_z_override(tmp_path, capsys):
+    script = load_script()
+    out = tmp_path / "level.json"
+    anchor_file = tmp_path / "anchor.json"
+    save_anchor(anchor_file, Pose(225.2, -38.9, -45.0, 0.0))
+
+    # --anchor X,Y with --span 40 generates 5 points around (225.2, -38.9).
+    rc = script.main(
+        ["--anchor", "225.2,-38.9", "--span", "40", "--start-z", "-38", "--out", str(out)]
+    )
+    assert rc == 0
+    plan = capsys.readouterr().out
+    assert "Anchor: (225.2, -38.9) mm, span 40 mm" in plan
+    assert "P1: x=225.2 y=-38.9" in plan
+    assert "P2: x=185.2 y=1.1" in plan
+
+    # Explicit --start-z overrides anchor's z_above_glass + 5.0.
+    rc = script.main(["--anchor-file", str(anchor_file), "--start-z", "-35", "--out", str(out)])
+    assert rc == 0
+    plan = capsys.readouterr().out
+    assert "Start z -35.00" in plan
+    assert "anchor z_above_glass" not in plan

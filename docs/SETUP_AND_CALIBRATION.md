@@ -78,20 +78,33 @@ Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) 
 ## 4. Tablet height (probe) and one tap check
 
 The arm finds the glass height itself with the probe ([DOBOT.md](DOBOT.md), "Level the tablet
-(probe)"); the page stays open with finger mode off. Measure only the start height by hand: hold
-the unlock button, lower the stylus over the centre of the screen to about **5 mm above** the glass
-(not touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on
-the arm's power switch:
+(probe)"); the page stays open with finger mode off. Hold the unlock button, lower the stylus over
+the **centre** of the screen just above the glass (not touching), release, and record the anchor
+(read-only; nothing moves):
 
 ```bash
-python scripts/tablet_probe.py --start-z <z>                        # plan only; nothing moves
-python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes   # first run: short travel
+python scripts/tablet_probe.py --save-anchor                        # writes results/tablet_anchor.json
 ```
 
-Put the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, and check one tap:
+This works wherever the iPad sits inside the workspace (not only at `(220, 0)`): it records
+`x, y, z_above_glass`, centres the 5 probe points and the 15 mm touch-place check on `(x, y)`, and
+starts the probe at `z_above_glass + 5 mm` when `--start-z` is omitted. If the stylus/pen-holder
+puts the glass below `-80` mm, set `DOBOT_Z_MIN` in `.env` (allowed `[-140, -20]`, e.g.
+`DOBOT_Z_MIN=-115`) or pass `--floor`. Then, with a hand on the arm's power switch:
 
 ```bash
-python scripts/dobot_check.py --tap 220 0 --yes   # stops 3 mm above the glass, asks before tapping
+python scripts/tablet_probe.py --anchor-file                        # plan only; nothing moves
+python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes   # first run: short travel
+```
+
+(If the iPad is centred at the default `(220, 0)` you can pass `--start-z <z>` directly instead of
+using an anchor file, or pass `--anchor X,Y --span 50 --start-z <z>`.)
+
+Put the printed `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` (and `DOBOT_Z_MIN` if printed) in `.env`, and
+check one tap at the probed centre:
+
+```bash
+python scripts/dobot_check.py --tap <cx> <cy> --yes   # stops 3 mm above the glass, asks before tapping
 ```
 
 Good: no tilt or residual warning (tilt under 1 deg, residuals under 0.3 mm), the stylus stops just
@@ -149,7 +162,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 
 | Result | Where |
 |---|---|
-| Tablet height | `DOBOT_TABLET_Z` in `.env`; the probe's points and plane in `results/tablet_level.json` |
+| Tablet height | `DOBOT_TABLET_Z` (and optional `DOBOT_Z_MIN`) in `.env`; the probe's anchor in `results/tablet_anchor.json` and points/plane in `results/tablet_level.json` |
 | Tablet-to-Dobot frame | Today: in memory for that run only, never saved; the corner taps sit in `results/taps.csv` as ordinary trials. Proposed: `results/calibration.csv` (app/API.md) |
 | Camera board | `results/board.json` (PR #32) |
 | Camera intrinsics and poses | `results/cameras/cam<N>_intrinsics.json`, `cam<N>_pose.json` (PR #32) |

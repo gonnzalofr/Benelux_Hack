@@ -28,7 +28,7 @@ grid = load()
 def no_dotenv(monkeypatch):
     """Ignore this laptop's .env: each test sets the tablet height it needs."""
     monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
-    for name in ("DOBOT_TABLET_Z", "DOBOT_PRESS_MM", "DOBOT_HOVER_MM"):
+    for name in ("DOBOT_TABLET_Z", "DOBOT_PRESS_MM", "DOBOT_HOVER_MM", "DOBOT_Z_MIN"):
         monkeypatch.delenv(name, raising=False)
 
 

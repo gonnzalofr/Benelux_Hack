@@ -352,3 +352,59 @@ def test_halt_force_stops_the_move_in_progress(monkeypatch):
         "_set_queued_cmd_clear",
         "_set_queued_cmd_start_exec",
     ]
+
+
+def test_dobot_z_min_defaults_and_env_isolation(monkeypatch):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    assert dobot.dobot_z_min() == -80.0
+    assert Workspace.from_env().z == (-80.0, 150.0)
+
+    # Setting DOBOT_Z_MIN in env must NOT leak into bare Workspace() or TabletSetup() defaults.
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    assert dobot.dobot_z_min() == -115.0
+    assert Workspace().z == (-80.0, 150.0)
+    assert Workspace.from_env().z == (-115.0, 150.0)
+    with pytest.raises(ValueError, match="DOBOT_TABLET_Z"):
+        TabletSetup(surface_z=-100.7)
+    assert TabletSetup(surface_z=-100.7, z_min=-115.0).tap_z == pytest.approx(-101.7)
+
+
+@pytest.mark.parametrize("bad", ["-141", "-500", "-19", "0", "10", "nan", "inf", "-inf", "abc"])
+def test_dobot_z_min_rejects_out_of_bounds_or_non_finite(monkeypatch, bad):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_Z_MIN", bad)
+    with pytest.raises(ValueError):
+        dobot.dobot_z_min()
+    with pytest.raises(ValueError):
+        Workspace.from_env()
+
+
+def test_from_config_wires_dobot_z_min_for_deep_tablet(monkeypatch):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    monkeypatch.setenv("DOBOT_TABLET_Z", "-100.7")
+    monkeypatch.setenv("DOBOT_PRESS_MM", "0.5")
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+
+    device = FakeDevice(start=(225.2, -38.9, -50.0, 0.0))
+    clock = iter(range(10_000))
+    arm = DobotArm.from_config(
+        open_device=lambda port: device,
+        sleep=lambda s: None,
+        clock=lambda: float(next(clock)),
+    )
+    assert arm.workspace.z[0] == -115.0
+    assert arm.tablet is not None
+    assert arm.tablet.surface_z == pytest.approx(-100.7)
+    assert arm.tablet.tap_z == pytest.approx(-101.2)
+    with arm:
+        arm.tap(225.2, -38.9)
+        with pytest.raises(WorkspaceError):
+            arm.move_to(225.2, -38.9, -102.0)
+    assert device.moves == [
+        (225.2, -38.9, pytest.approx(-85.7)),
+        (225.2, -38.9, pytest.approx(-101.2)),
+        (225.2, -38.9, pytest.approx(-85.7)),
+    ]

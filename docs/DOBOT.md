@@ -55,8 +55,8 @@ you to home the arm or move it by hand into the box.
 | What | Default | Change it with |
 |---|---|---|
 | Speed / acceleration | 25 / 25 (pydobot `speed()`: PTP ratio in %, and mm/s, mm/s²) | `DobotArm(speed=..., acceleration=...)`; above 50 needs `fast=True`; 100 is the hard cap |
-| Workspace box | x 150 to 300, y -150 to 150, z -80 to 150 mm, reach (distance from the base axis) at most 310 mm | `DobotArm(workspace=Workspace(...))` |
-| z floor | the tap z (tablet surface minus press depth); `z = 0` while no tablet height is set | `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` |
+| Workspace box | x 150 to 300, y -150 to 150, z -80 to 150 mm, reach (distance from the base axis) at most 310 mm | `DOBOT_Z_MIN` (allowed `[-140, -20]`, e.g. `-115` when a tall pen holder puts the tablet below `-80`), or `DobotArm(workspace=Workspace(...))` |
+| z floor | the tap z (tablet surface minus press depth); `z = 0` while no tablet height is set | `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM`, `DOBOT_Z_MIN` |
 | Press depth | 1 mm below the measured surface (max 5) | `DOBOT_PRESS_MM` |
 | Hover height | 15 mm above the surface (5 to 60) | `DOBOT_HOVER_MM` |
 | Move timeout | 30 s per move, 90 s for homing, then `DobotError` | `move_timeout_s`, `home_timeout_s` |
@@ -64,7 +64,10 @@ you to home the arm or move it by hand into the box.
 - Every target, and all three points of a tap, are checked before anything is sent.
 - The arm only moves from a pose inside the box. The z floor allows the 1 mm arrival tolerance
   (a tap presses to exactly the floor); the box sides do not.
-- `DOBOT_TABLET_Z` must be between -80 and 0 mm, which catches typos such as a lost minus sign.
+- `DOBOT_TABLET_Z` must be between `DOBOT_Z_MIN` (default `-80`, allowed `[-140, -20]`) and `0` mm,
+  which catches typos such as a lost minus sign. If a tall pen holder or stylus puts the iPad glass
+  below `-80` mm (for example `-100.7` mm on our setup), set `DOBOT_Z_MIN=-115` in `.env` so both
+  the workspace box and `TabletSetup` allow it while keeping a hard floor.
   A wrong but plausible value can only be caught by eye: see step 5 below.
 - Each move waits until the pose arrives within 1 mm, so only one move is ever queued.
 - **Stop path:** leaving the `with` block normally, on an error or on Ctrl+C force-stops the move
@@ -115,30 +118,37 @@ bed-levelling probe, so you no longer guide the stylus onto the glass by hand at
 stylus (Apple Pencil or a grounded capacitive stylus) has an unknown length, so the glass height is
 unknown, and `z = 0` is **not** guaranteed to be above the glass: never guess it.
 
-**How it works.** At 5 points (the centre first, then the 4 screen corners inset 25 mm, from the
-iPad frame guess; `--points X,Y ...` and `--inset` change them) the stylus goes over the point at
+**How it works.** At 5 points — either the default iPad frame guess centred at `(220, 0)` (centre
+first, then the 4 corners inset `--inset` 25 mm), or an anchored 5-point cross around the tablet's
+actual centre `(ax, ay)` and `(ax±span, ay±span)` (`--anchor X,Y` / `--anchor-file`, `--span`
+default 50 mm; `--points X,Y ...` overrides points directly) — the stylus goes over the point at
 `--start-z` + 10 mm, then steps down from `--start-z` in 0.5 mm steps, waiting 0.3 s after each.
 Each pass starts a trial in the tablet app (`POST /api/next`), and the page's touch for that trial
 (`POST /api/tap`) is the contact sensor. On the first touch the stylus lifts straight back to
 `--start-z`, then a fine pass from 1 mm above that height steps down 0.1 mm at a time. The contact
 z is the first step that registered. A least-squares plane through the 5 contacts gives the tilt,
 the per-point residuals and the glass height at the centre, which is the recommended
-`DOBOT_TABLET_Z`. It saves `results/tablet_level.json` and prints the `.env` lines, with
-`DOBOT_PRESS_MM=0.5`: the probe found the exact contact, so taps need not press deeper. A tilt
-above 1 deg or a residual above 0.3 mm prints a warning: shim the tablet flat and probe again.
+`DOBOT_TABLET_Z`. It saves `results/tablet_level.json` (including optional `"anchor"` metadata) and
+prints the `.env` lines, with `DOBOT_PRESS_MM=0.5`: the probe found the exact contact, so taps need
+not press deeper. A tilt above 1 deg or a residual above 0.3 mm prints a warning: shim the tablet
+flat and probe again.
 
 **Hard limits** (`src/benelux_hack/tablet_probe.py`):
 
 - the stylus never goes more than `--max-travel` (default 8 mm, capped at 15) below `--start-z`,
-  and never below -80 mm. On the local arm the driver itself is given that floor
+  and never below `DOBOT_Z_MIN` (default `-80` mm; `--floor` overrides it down to the hard
+  mechanical floor `-140` mm). On the local arm the driver itself is given that floor and workspace
   (a `TabletSetup` whose surface is the probe floor, no press), so it refuses anything lower too;
 - every point is checked against the workspace box at every height before anything moves;
-- the run aborts, lifts the stylus and stops the arm on: no touch within the travel; a touch
-  already at the first height of a pass (the glass is higher than `--start-z` says); a touch for
-  any other trial or server run (someone else is touching the screen or using the app); a touch
-  more than 15 mm from the probe point by the iPad frame guess (`--no-place-check` turns this off
-  if the iPad is deliberately elsewhere); any arm or app error or timeout;
-- Ctrl+C halts the arm, lifts it to the travel height and closes the port (the driver's stop path);
+- the run aborts, attempts a lift to the travel height, and stops the arm on: no touch within the
+  travel; an early touch as the trial opens or already at the first height of a pass (the glass is
+  higher than `--start-z` says); a touch for any other trial or server run (someone else is
+  touching the screen or using the app); a touch more than 15 mm from the probe point by the iPad
+  frame (centred at `(ax, ay)` when `--anchor` / `--anchor-file` is used, else `(220, 0)`;
+  `--no-place-check` turns this off); any arm or app error or timeout;
+- Ctrl+C requests a halt and lift to the travel height and closes the port (the driver's stop
+  path); always verify visually that the stylus is clear of the glass before intervening or
+  retrying, especially if any driver warning was printed;
 - slow: 10 mm/s on the local arm, and a move counts as arrived within 0.3 mm (not 1 mm).
 
 Before the arm moves, the script asks you to tap the page once with a finger (full screen), then
@@ -146,28 +156,62 @@ to touch it once more: that proves the app sees touches for the probe's trials. 
 itself does not register (not grounded, Pencil not paired), the probe can only find out by
 reaching the floor, which is why the first run uses a short travel.
 
+**Arbitrary tablet placement (`--save-anchor`, `--anchor`, `--anchor-file`, `--span`).** If the
+iPad is not centred at `(220, 0)` (for example, our real iPad sat at `(225.2, -38.9, z=-100.2)`),
+record its centre first without moving the arm:
+
+1. Hold the unlock button, guide the stylus right over the **centre** of the screen just above the
+   glass (not touching), release, and save the anchor (read-only; nothing moves):
+
+   ```bash
+   python scripts/tablet_probe.py --save-anchor
+   ```
+
+   This writes `{x, y, z_above_glass, r, timestamp}` to `results/tablet_anchor.json` (or
+   `--anchor-file PATH`) and prints the follow-up probe commands (plus a `DOBOT_Z_MIN` / `--floor`
+   hint if `z_above_glass` is below `-80` mm).
+2. Run the probe from the anchor file (when `--start-z` is omitted, it uses `z_above_glass + 5 mm`
+   and logs it in the plan; the 5 probe points are `(ax, ay)` and `(ax±span, ay±span)` with
+   `--span` default 50 mm, and the 15 mm `place_check` frame shifts its centre to `(ax, ay)`):
+
+   ```bash
+   python scripts/tablet_probe.py --anchor-file --max-travel 6         # plan only; nothing moves
+   python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes   # safe first run
+   ```
+
+   You can also pass a centre directly with `--anchor X,Y --start-z Z` (e.g.
+   `--anchor 225.2,-38.9 --span 50 --start-z -95 --floor -115`).
+
 **Safe first use.** Home the arm, iPad taped flat in place, `python app/server.py` running, the
 page open on the iPad with finger mode off.
 
-1. Measure `--start-z` by hand: hold the unlock button, lower the stylus over the **centre** of
-   the screen to about **5 mm above the glass** (not touching), release, run
-   `python scripts/dobot_check.py` and note `z`. Check the corners are not higher: move the
-   stylus over each corner at that height by hand; it must not touch anywhere.
-2. Read the plan (nothing moves): `python scripts/tablet_probe.py --start-z <z>`.
+1. Record the tablet centre and start height by hand: hold the unlock button, lower the stylus over
+   the **centre** of the screen just above the glass (not touching), release, and run
+   `python scripts/tablet_probe.py --save-anchor` (read-only). Alternatively, hold the stylus
+   about **5 mm above** the glass, run `python scripts/dobot_check.py` and pass `--start-z <z>`.
+   Check the corners are not higher: move the stylus over each corner at the start height by hand;
+   it must not touch anywhere. If `z` is below `-80` mm, set `DOBOT_Z_MIN` in `.env` (e.g.
+   `DOBOT_Z_MIN=-115`, allowed `[-140, -20]`) or pass `--floor`.
+2. Read the plan (nothing moves): `python scripts/tablet_probe.py --anchor-file` (or
+   `--start-z <z>` for the default `(220, 0)` placement).
 3. First run with a short travel, a hand on the power switch at the back of the base:
-   `python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes`. With the stylus 5 mm
-   above the glass it can press at most 1 mm past the glass even if no touch ever registers.
-   Watch the first descent; switch off if the stylus bends or the tablet moves.
-4. Set the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env` and check one tap:
-   `python scripts/dobot_check.py --tap 220 0 --yes`.
+   `python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes` (or
+   `--start-z <z> --max-travel 6 --yes`). With the stylus ~5 mm above the glass it can press at
+   most ~1 mm past the glass even if no touch ever registers. Watch the first descent; switch off
+   if the stylus bends or the tablet moves.
+4. Set the printed `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` (and `DOBOT_Z_MIN` if shown) in `.env` and
+   check one tap at the probed centre:
+   `python scripts/dobot_check.py --tap <cx> <cy> --yes`.
 
-Later runs on the same setup can leave out `--start-z`: it is then the highest saved contact
-plus 5 mm. Measure it again whenever the stylus moves in its holder or the tablet is re-taped.
+Later runs on the same setup can leave out `--start-z`: when `--anchor-file` has `z_above_glass`,
+it starts at `z_above_glass + 5 mm`; otherwise it uses the highest saved contact in
+`results/tablet_level.json` plus 5 mm. Measure again whenever the stylus moves in its holder or
+the tablet is re-taped.
 
 **Manual mode (paper test).** `--manual` steps down only when you press Enter (`f` for a 0.1 mm
-step), shows z, and records the height when you type `t` (the pencil just touches, or the app
-shows the touch, which also ends the step by itself). `q` aborts. The same floor applies.
-`--manual --no-app` works without the app, by eye.
+step; any unrecognised answer re-prompts without moving), shows z, and records the height when you
+type `t` (the pencil just touches, or the app shows the touch, which also ends the step by itself).
+`q` aborts. The same floor applies. `--manual --no-app` works without the app, by eye.
 
 **With the Dobot on the Jetson** (`DOBOT_URL`, PR #46) the same script drives `RemoteDobotArm`.
 The service applies its own floor (its `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM`): it must allow z

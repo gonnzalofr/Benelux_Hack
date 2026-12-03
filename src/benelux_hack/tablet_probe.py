@@ -29,7 +29,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from benelux_hack.bench import Point
-from benelux_hack.dobot import TABLET_Z_RANGE, Pose, Workspace, WorkspaceError
+from benelux_hack.dobot import (
+    DEFAULT_Z_MIN,
+    HARD_Z_MIN_RANGE,
+    TABLET_Z_RANGE,
+    Pose,
+    Workspace,
+    WorkspaceError,
+)
 
 DEFAULT_MAX_TRAVEL_MM = 8.0
 MAX_TRAVEL_CAP_MM = 15.0  # no flag can make the probe travel further than this below the start
@@ -39,10 +46,12 @@ REFINE_FROM_MM = 1.0  # the fine pass starts this far above the coarse contact
 REFINE_SLACK_MM = 0.3  # and may go this far below it before the run aborts (not repeatable)
 DEFAULT_DWELL_S = 0.3  # wait after each step for a touch to reach the app
 DEFAULT_CLEARANCE_MM = 10.0  # sideways moves happen this far above the start height
-GLOBAL_FLOOR_Z = TABLET_Z_RANGE[0]  # the probe never goes below this, whatever the flags say
+GLOBAL_FLOOR_Z = DEFAULT_Z_MIN  # default floor when not overridden by DOBOT_Z_MIN / --floor
 DEFAULT_PLACE_TOLERANCE_MM = 15.0
 DEFAULT_INSET_MM = 25.0
-START_GAP_MM = 5.0  # start height above the highest contact when reusing a saved levelling
+DEFAULT_SPAN_MM = 50.0  # half-width around an anchor: probes (ax, ay) and (ax+-span, ay+-span)
+START_GAP_MM = 5.0  # start height above the highest contact (or anchor z_above_glass)
+ANCHOR_START_GAP_MM = START_GAP_MM
 DEFAULT_PRESS_MM = 0.5  # recommended DOBOT_PRESS_MM once the contact height is probed
 TILT_WARN_DEG = 1.0
 RESIDUAL_WARN_MM = 0.3
@@ -110,10 +119,16 @@ class ProbeSettings:
         if not (math.isfinite(self.place_tolerance_mm) and self.place_tolerance_mm > 0):
             raise ValueError("place tolerance must be a positive finite number")
         if not math.isfinite(self.global_floor_z):
-            raise ValueError(f"floor z {self.global_floor_z} is not a finite number (mm)")
-        if self.global_floor_z < GLOBAL_FLOOR_Z:
+            raise ValueError(f"global floor z {self.global_floor_z} is not a finite number (mm)")
+        if self.global_floor_z < HARD_Z_MIN_RANGE[0]:
             raise ValueError(
-                f"floor z {self.global_floor_z} mm cannot be below {GLOBAL_FLOOR_Z:g} mm"
+                f"global floor z {self.global_floor_z:g} mm is below the hard mechanical floor "
+                f"{HARD_Z_MIN_RANGE[0]:g} mm"
+            )
+        if self.global_floor_z < self.workspace.z[0]:
+            raise ValueError(
+                f"global floor z {self.global_floor_z:g} mm is below the workspace z floor "
+                f"{self.workspace.z[0]:g} mm (set DOBOT_Z_MIN to lower it)"
             )
         if self.start_z <= self.global_floor_z:
             raise ValueError(
@@ -141,6 +156,88 @@ class Contact:
     reported_z: float  # the arm's own pose at that step
     touch: Point  # normalised, from the app (or (nan, nan) for a manual "t")
     touch_mm: Point | None = None  # the touch through the frame, when one is known
+
+
+@dataclass(frozen=True)
+class Anchor:
+    """Recorded tablet centre (arm mm) for probing an arbitrarily placed tablet."""
+
+    x: float
+    y: float
+    z_above_glass: float | None = None
+    r: float | None = None
+    timestamp: str = ""
+
+    @property
+    def xy(self) -> Point:
+        return (self.x, self.y)
+
+
+def anchor_points(centre: Point, span_mm: float = DEFAULT_SPAN_MM) -> list[Point]:
+    """Centre first, then the 4 corners (ax+-span, ay+-span) around `centre` (mm)."""
+    ax, ay = centre
+    if not (math.isfinite(ax) and math.isfinite(ay)):
+        raise ValueError(f"anchor ({ax}, {ay}) must be finite numbers (mm)")
+    if not (math.isfinite(span_mm) and span_mm > 0):
+        raise ValueError(f"span {span_mm} mm must be a positive finite number")
+    return [
+        (round(ax, 4), round(ay, 4)),
+        (round(ax - span_mm, 4), round(ay + span_mm, 4)),
+        (round(ax + span_mm, 4), round(ay + span_mm, 4)),
+        (round(ax + span_mm, 4), round(ay - span_mm, 4)),
+        (round(ax - span_mm, 4), round(ay - span_mm, 4)),
+    ]
+
+
+def save_anchor(path: Path, pose: Pose) -> dict[str, Any]:
+    """Write the read-only tablet anchor pose to `path` (strict JSON) and return it."""
+    if not all(math.isfinite(v) for v in (pose.x, pose.y, pose.z, pose.r)):
+        raise ValueError(f"anchor pose {pose} contains non-finite values")
+    record = {
+        "x": float(pose.x),
+        "y": float(pose.y),
+        "z_above_glass": float(pose.z),
+        "r": float(pose.r),
+        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return record
+
+
+def load_anchor(path: Path) -> Anchor:
+    """Load and validate an anchor file written by `save_anchor`."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read anchor file {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"anchor file {path} must contain a JSON object")
+    try:
+        x = float(data["x"])
+        y = float(data["y"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"anchor file {path} is missing numeric x/y coordinates") from error
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise ValueError(f"anchor file {path} has non-finite x/y coordinates")
+    z_above_glass: float | None = None
+    if data.get("z_above_glass") is not None:
+        try:
+            z_above_glass = float(data["z_above_glass"])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"anchor file {path} has invalid z_above_glass") from error
+        if not math.isfinite(z_above_glass):
+            raise ValueError(f"anchor file {path} has non-finite z_above_glass")
+    r_val: float | None = None
+    if data.get("r") is not None:
+        try:
+            r_val = float(data["r"])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"anchor file {path} has invalid r") from error
+        if not math.isfinite(r_val):
+            raise ValueError(f"anchor file {path} has non-finite r")
+    timestamp = str(data.get("timestamp") or "")
+    return Anchor(x=x, y=y, z_above_glass=z_above_glass, r=r_val, timestamp=timestamp)
 
 
 def check_points(points: Sequence[Point], settings: ProbeSettings) -> None:
@@ -209,6 +306,7 @@ class TabletProber:
     def probe_all(self, points: Sequence[Point]) -> list[Contact]:
         """Probe every point; lift to the travel height between points and at the end."""
         check_points(points, self.s)
+        self.lifted_after_abort = None
         contacts = []
         try:
             for index, (x, y) in enumerate(points, start=1):
@@ -216,7 +314,7 @@ class TabletProber:
         except Exception:
             # Not KeyboardInterrupt: Ctrl+C may land inside the serial driver, so the arm's own
             # stop path (halt, then lift) handles it when the `with` block exits.
-            self._lift_after_abort()
+            self.lifted_after_abort = self._lift_after_abort()
             raise
         self.lift()
         return contacts
@@ -277,26 +375,7 @@ class TabletProber:
                 k += 1
                 next_z = heights[k] if k < len(heights) else -math.inf
             else:
-                # Re-prompt on typos so a mistyped answer (e.g. "touch" or "x") never steps down.
-                while True:
-                    try:
-                        answer = (
-                            self.ask(
-                                f"P{index} z={z:.2f} ({below:.2f} mm below start, floor "
-                                f"{bottom:.2f}). Enter = step down, f = fine step, "
-                                "t = touching now, q = abort: "
-                            )
-                            .strip()
-                            .lower()
-                        )
-                    except EOFError:
-                        raise ProbeAbort(f"P{index}: input closed at z={z:.2f}") from None
-                    if answer in ("", "f", "t", "q"):
-                        break
-                    self.log(
-                        f"Unrecognised answer {answer!r}: press Enter to step down, "
-                        "'f' for a fine step, 't' if touching, or 'q' to abort."
-                    )
+                answer = self._ask_manual(index, z, below, bottom)
                 if answer == "t":
                     self.log(f"P{index} manual z={z:.2f}: touch confirmed by hand")
                     return z, (math.nan, math.nan), reported
@@ -313,6 +392,25 @@ class TabletProber:
                     )
                 next_z = bottom  # one last, shorter step onto the floor
             z = bottom if next_z <= bottom + _EPS else max(round(next_z, 4), bottom)
+
+    def _ask_manual(self, index: int, z: float, below: float, bottom: float) -> str:
+        """Prompt the operator in manual mode; re-prompt on unrecognised input without moving."""
+        assert self.ask is not None
+        prompt = (
+            f"P{index} z={z:.2f} ({below:.2f} mm below start, floor {bottom:.2f}). "
+            "Enter = step down, f = fine step, t = touching now, q = abort: "
+        )
+        while True:
+            try:
+                answer = self.ask(prompt).strip().lower()
+            except EOFError:
+                raise ProbeAbort(f"P{index}: input closed (EOF) at z={z:.2f}") from None
+            if answer in ("", "f", "t", "q"):
+                return answer
+            self.log(
+                f"Unrecognised answer {answer!r}: press Enter (step down), f (fine step), "
+                "t (touching now) or q (abort)."
+            )
 
     def _begin_trial(self, index: int) -> None:
         if self.touches is None:
@@ -371,14 +469,16 @@ class TabletProber:
         self.s.workspace.check(x, y, z, self.s.floor_z)
         return self.arm.move_to(x, y, z)
 
-    def _lift_after_abort(self) -> None:
+    def _lift_after_abort(self) -> bool:
         try:
             self.lift()
-        except Exception as error:  # the arm's stop path still tries to lift to its hover height
-            self.lifted_after_abort = False
-            self.log(f"probe: lift after abort failed ({error!r}); the arm's stop path lifts next")
-        else:
-            self.lifted_after_abort = True
+            return True
+        except Exception as error:  # the arm's stop path still attempts a lift to its hover height
+            self.log(
+                f"probe: lift after abort failed ({error!r}); the arm's stop path lifts next. "
+                "Verify stylus clearance before intervening or retrying"
+            )
+            return False
 
 
 # -- the tablet app as the touch sensor ----------------------------------------------------------
@@ -387,7 +487,8 @@ class TabletProber:
 class AppTouches:
     """`TouchSource` on the tablet app (app/API.md) through `bench_app.AppClient`.
 
-    begin() is POST /api/next (the page shows a target and accepts one touch for that trial).
+    begin() snapshots existing rows before POST /api/next (the page shows a target and accepts one
+    touch for that trial) so an early tap on the new trial is never swallowed into the baseline.
     poll() reads GET /api/taps?since=<trial before this one>, so a late touch for the previous
     trial shows up too (and aborts the probe), and returns only rows it has not seen before.
     """
@@ -398,24 +499,21 @@ class AppTouches:
         self._seen: set[tuple[tuple[str, str], ...]] = set()
 
     def begin(self) -> tuple[int, str]:
-        # Snapshot existing rows BEFORE POST /api/next so a touch arriving right after the trial
-        # opens is never absorbed into `_seen` (the server only accepts one tap per trial).
-        prev_id = int(self.client.current().get("trial_id") or 0)
+        cur = self.client.current()
+        prev_id = _parse_int(cur.get("trial_id"))
         pre_since = max(prev_id - 1, 0)
-        seen = {_row_key(r) for r in self.client.taps(since=pre_since)}
+        pre_seen = {_row_key(r) for r in self.client.taps(since=pre_since)}
         trial = self.client.next_trial()
-        run_id = str(self.client.current().get("run_id") or "")
+        run_id = str(self.client.current().get("run_id") or cur.get("run_id") or "")
         self._since = max(trial.trial_id - 2, 0)
-        if self._since < pre_since:
-            # Server restarted (trial_id reset): baseline older rows without swallowing any tap
-            # already saved for the newly opened (trial_id, run_id).
-            for row in self.client.taps(since=self._since):
-                if int(row.get("trial_id") or 0) == trial.trial_id and (
-                    not run_id or str(row.get("run_id") or "") == run_id
-                ):
-                    continue
-                seen.add(_row_key(row))
-        self._seen = seen
+        if pre_since <= self._since:
+            self._seen = pre_seen
+        else:
+            self._seen = {
+                _row_key(r)
+                for r in self.client.taps(since=self._since)
+                if not _matches_trial(r, trial.trial_id, run_id)
+            }
         return trial.trial_id, run_id
 
     def poll(self) -> list[Touch]:
@@ -427,23 +525,41 @@ class AppTouches:
             self._seen.add(key)
             new.append(
                 Touch(
-                    int(row.get("trial_id") or 0),
-                    (_opt_float(row.get("touch_x")), _opt_float(row.get("touch_y"))),
+                    _parse_int(row.get("trial_id")),
+                    (_parse_float(row.get("touch_x")), _parse_float(row.get("touch_y"))),
                     str(row.get("run_id") or ""),
                 )
             )
         return new
 
 
-def _opt_float(value: Any) -> float:
-    """Convert a CSV/JSON coordinate to float, keeping 0.0 intact and mapping empty/None to nan."""
-    if value is None or value == "":
-        return math.nan
-    return float(value)
-
-
 def _row_key(row: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     return tuple(sorted((str(k), str(v)) for k, v in row.items()))
+
+
+def _parse_int(value: Any) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_float(value: Any) -> float:
+    if value is None or value == "":
+        return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _matches_trial(row: dict[str, Any], trial_id: int, run_id: str) -> bool:
+    if _parse_int(row.get("trial_id")) != trial_id:
+        return False
+    row_run = str(row.get("run_id") or "")
+    return not (run_id and row_run and row_run != run_id)
 
 
 # -- the plane ---------------------------------------------------------------------------------
@@ -508,7 +624,11 @@ class Levelling:
         return round(self.centre_z, 2)
 
 
-def level(contacts: Sequence[Contact], centre: Point | None = None) -> Levelling:
+def level(
+    contacts: Sequence[Contact],
+    centre: Point | None = None,
+    z_min: float = DEFAULT_Z_MIN,
+) -> Levelling:
     """Fit the plane, the glass height at the centre (default: the points' centroid), warnings."""
     pts = [(c.x, c.y, c.z) for c in contacts]
     plane = fit_plane(pts)
@@ -529,17 +649,25 @@ def level(contacts: Sequence[Contact], centre: Point | None = None) -> Levelling
             "under the probe (tablet rocking, case or cable under it, a bad contact). "
             "Fix it and probe again."
         )
-    low, high = TABLET_Z_RANGE
+    low, high = z_min, TABLET_Z_RANGE[1]
     if not low <= centre_z <= high:
         warnings.append(
             f"glass height {centre_z:.2f} mm is outside the range the driver accepts for "
-            f"DOBOT_TABLET_Z [{low:g}, {high:g}]: check the pen holder and end-effector settings."
+            f"DOBOT_TABLET_Z [{low:g}, {high:g}]: check the pen holder and end-effector settings "
+            "(or set DOBOT_Z_MIN)."
         )
     return Levelling(plane, centre, centre_z, residuals, warnings)
 
 
-def env_lines(result: Levelling, press_mm: float = DEFAULT_PRESS_MM) -> list[str]:
-    return [f"DOBOT_TABLET_Z={result.tablet_z:.2f}", f"DOBOT_PRESS_MM={press_mm:g}"]
+def env_lines(
+    result: Levelling,
+    press_mm: float = DEFAULT_PRESS_MM,
+    z_min: float | None = None,
+) -> list[str]:
+    lines = [f"DOBOT_TABLET_Z={result.tablet_z:.2f}", f"DOBOT_PRESS_MM={press_mm:g}"]
+    if z_min is not None and z_min < DEFAULT_Z_MIN:
+        lines.append(f"DOBOT_Z_MIN={z_min:g}")
+    return lines
 
 
 def save(
@@ -550,9 +678,16 @@ def save(
     mode: str,
     stylus: str,
     press_mm: float = DEFAULT_PRESS_MM,
+    anchor: Anchor | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write the levelling to `path` (JSON) and return what was written."""
-    record = {
+    """Write the levelling to `path` (strict JSON) and return what was written."""
+    recommended: dict[str, Any] = {
+        "DOBOT_TABLET_Z": result.tablet_z,
+        "DOBOT_PRESS_MM": press_mm,
+    }
+    if settings.workspace.z[0] < DEFAULT_Z_MIN:
+        recommended["DOBOT_Z_MIN"] = settings.workspace.z[0]
+    record: dict[str, Any] = {
         "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         "mode": mode,
         "stylus": stylus,
@@ -563,15 +698,16 @@ def save(
             "fine_step_mm": settings.fine_step_mm,
             "floor_z": settings.floor_z,
         },
-        "points": [
-            _json_safe(_contact_row(c, r)) for c, r in zip(contacts, result.residuals, strict=True)
-        ],
+        "points": [_contact_row(c, r) for c, r in zip(contacts, result.residuals, strict=True)],
         "plane": {"a": result.plane.a, "b": result.plane.b, "c": result.plane.c},
         "tilt_deg": result.plane.tilt_deg,
         "centre": {"x": result.centre[0], "y": result.centre[1], "z": result.centre_z},
-        "recommended": {"DOBOT_TABLET_Z": result.tablet_z, "DOBOT_PRESS_MM": press_mm},
+        "recommended": recommended,
         "warnings": result.warnings,
     }
+    if anchor is not None:
+        record["anchor"] = asdict(anchor) if isinstance(anchor, Anchor) else dict(anchor)
+    record = _json_safe(record)
     path.parent.mkdir(parents=True, exist_ok=True)
     # allow_nan=False enforces strict RFC 8259 JSON (no non-standard NaN/Infinity literals).
     path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -598,7 +734,7 @@ def _contact_row(contact: Contact, residual: float) -> dict[str, Any]:
         else None
     )
     row["residual"] = residual
-    return row
+    return _json_safe(row)
 
 
 def start_z_from_saved(path: Path) -> float | None:
