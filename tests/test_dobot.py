@@ -249,7 +249,7 @@ def test_port_argument_works_without_dobot_port(monkeypatch):
 
     monkeypatch.setattr(dobot, "_require_port", missing)
     monkeypatch.setenv("DOBOT_PRESS_MM", "10")  # invalid, but unused when a tablet is passed
-    assert DobotArm.from_config(port="COM5", tablet=TABLET).port == "COM5"
+    assert DobotArm.from_config(port="port-from-arg", tablet=TABLET).port == "port-from-arg"
     with pytest.raises(RuntimeError, match="DOBOT_PORT"):
         DobotArm.from_config(tablet=None)
 
