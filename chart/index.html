@@ -44,8 +44,8 @@
     </div>
     <div class="stats">
       <div class="stat"><span class="label">Taps</span><b id="taps">0</b></div>
-      <div class="stat"><span class="label">First 10</span><b id="start">–</b></div>
-      <div class="stat"><span class="label">Last 20</span><b id="recent">–</b></div>
+      <div class="stat"><span class="label">Arm alone</span><b id="raw">–</b></div>
+      <div class="stat"><span class="label">Corrected</span><b id="recent">–</b></div>
       <div class="stat"><span class="label">Improvement</span><b id="better">–</b></div>
     </div>
   </header>
@@ -53,9 +53,10 @@
   <footer>
     <div class="key">
       <span><i style="background:var(--muted)"></i>each tap</span>
-      <span><i style="background:var(--accent)"></i>rolling mean (10 taps)</span>
+      <span><i style="background:var(--accent)"></i>rolling mean (5 taps)</span>
       <span><i style="background:var(--good)"></i>1 mm target</span>
       <span><i style="background:var(--bad)"></i>bump detected</span>
+      <span>Arm alone / corrected: mean of the last 20 taps</span>
     </div>
     <div id="status">Waiting for taps…</div>
   </footer>
@@ -69,37 +70,64 @@ const params = new URLSearchParams(location.search);
 const CSV_URL = params.get("csv") ||
   (location.hostname.endsWith("hf.space") ? DATASET_CSV : "trials.csv");
 const POLL_MS = Number(params.get("poll")) || (CSV_URL === "trials.csv" ? 500 : 15000);
-const ROLL = 10;          // taps in the rolling mean
+const ROLL = 5;            // taps in the rolling mean (short, so the line follows a recovery)
 const TARGET_MM = 1.0;    // the line the arm should get under
 const BUMP_JUMP_MM = 2.0; // a tap this far above the rolling mean marks a bump
+const BUMP_GAP = 10;      // taps before the first bump mark, and between two marks
+const RECENT = 20;        // taps in the "arm alone" and "corrected" means
 
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-let errors = [];
+let errors = []; // error_mm per tap: how far the touch landed from the target, with the correction
+let raw = [];    // per tap: how far it landed from where the arm was sent, i.e. the arm on its own
 
 function parseCsv(text) {
   const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return [];
-  const col = lines[0].split(",").indexOf("error_mm");
-  if (col < 0) throw new Error("no error_mm column");
-  return lines.slice(1).map((l) => Number(l.split(",")[col])).filter(Number.isFinite);
+  if (lines.length < 2) return { errors: [], raw: [] };
+  const head = lines[0].split(",");
+  const err = head.indexOf("error_mm");
+  if (err < 0) throw new Error("no error_mm column");
+  const rows = lines.slice(1).map((l) => l.split(",").map(Number))
+    .filter((c) => Number.isFinite(c[err]));
+  // The command already includes the correction, so touch minus command is the arm's own error.
+  const [tx, ty, cx, cy] = ["touch_x_mm", "touch_y_mm", "command_x_mm", "command_y_mm"]
+    .map((name) => head.indexOf(name));
+  const hasRaw = Math.min(tx, ty, cx, cy) >= 0;
+  return {
+    errors: rows.map((c) => c[err]),
+    raw: hasRaw ? rows.map((c) => Math.hypot(c[tx] - c[cx], c[ty] - c[cy])) : [],
+  };
 }
 
 const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
 const fmt = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
 const tone = (v) => (v < TARGET_MM ? "good" : v < 2 * TARGET_MM ? "warn" : "bad");
 
-function rolling(a) {
-  return a.map((_, i) => mean(a.slice(Math.max(0, i - ROLL + 1), i + 1)));
+// Rolling mean. It restarts after each bump, so the line shows the new pose being learned
+// instead of averaging it with the taps from before the bump.
+function rolling(a, marks = []) {
+  return a.map((_, i) => {
+    const bump = marks.filter((m) => m < i).pop();
+    const from = Math.max(0, i - ROLL + 1, bump === undefined ? 0 : bump + 1);
+    return mean(a.slice(from, i + 1));
+  });
 }
 
 function bumps(a, roll) {
   const marks = [];
-  for (let i = ROLL; i < a.length; i++) {
+  for (let i = BUMP_GAP; i < a.length; i++) {
     const last = marks[marks.length - 1];
-    if (a[i] - roll[i - 1] > BUMP_JUMP_MM && (last === undefined || i - last > ROLL)) marks.push(i);
+    if (a[i] - roll[i - 1] > BUMP_JUMP_MM && (last === undefined || i - last > BUMP_GAP)) {
+      marks.push(i);
+    }
   }
   return marks;
+}
+
+// Taps after the bump at `i` until the rolling mean is under the target line again (null: not yet).
+function recovery(i, roll, end) {
+  for (let j = i + 1; j < end; j++) if (roll[j] < TARGET_MM) return j - i;
+  return null;
 }
 
 function updateStats() {
@@ -109,12 +137,13 @@ function updateStats() {
   const last = errors[n - 1];
   $("last").innerHTML = `${fmt(last)}<small>mm</small>`;
   $("last").className = `big ${tone(last)}`;
-  const start = mean(errors.slice(0, 10));
-  const recent = mean(errors.slice(-20));
-  $("start").textContent = fmt(start);
+  // Same taps with and without the correction: what the learning is worth right now.
+  const recent = mean(errors.slice(-RECENT));
+  const arm = raw.length ? mean(raw.slice(-RECENT)) : NaN;
+  $("raw").textContent = fmt(arm);
   $("recent").textContent = fmt(recent);
   $("recent").className = tone(recent);
-  $("better").textContent = n >= 20 ? `${Math.round((1 - recent / start) * 100)}%` : "–";
+  $("better").textContent = n >= ROLL && arm > 0 ? `${Math.round((1 - recent / arm) * 100)}%` : "–";
 }
 
 function draw() {
@@ -151,14 +180,22 @@ function draw() {
   g.setLineDash([]);
   if (!errors.length) return;
 
-  const roll = rolling(errors);
-  // Bump markers.
-  g.strokeStyle = css("--bad"); g.fillStyle = css("--bad"); g.lineWidth = 2;
-  g.textAlign = "left"; g.textBaseline = "top";
-  for (const i of bumps(errors, roll)) {
+  const marks = bumps(errors, rolling(errors));
+  const roll = rolling(errors, marks);
+  // Bump markers, each with how many taps the arm took to get back under the target line.
+  g.lineWidth = 2; g.textBaseline = "top";
+  marks.forEach((i, k) => {
+    const back = recovery(i, roll, marks[k + 1] ?? errors.length);
+    const right = X(i) > w * 0.7; // near the right edge: write the labels left of the line
+    const tx = right ? X(i) - 6 : X(i) + 6;
+    g.textAlign = right ? "right" : "left";
+    g.strokeStyle = css("--bad"); g.fillStyle = css("--bad");
     g.beginPath(); g.moveTo(X(i), pad.t); g.lineTo(X(i), h - pad.b); g.stroke();
-    g.fillText("bump", X(i) + 6, pad.t + 4);
-  }
+    g.fillText("bump", tx, pad.t + 4);
+    g.fillStyle = css(back === null ? "--warn" : "--good");
+    const note = back === null ? "recovering…" : `back under ${TARGET_MM} mm after ${back} taps`;
+    g.fillText(note, tx, pad.t + 4 + fontPx * 1.4);
+  });
   // Every tap as a dot.
   g.fillStyle = css("--muted");
   const r = Math.max(2, Math.min(4, (w - pad.l - pad.r) / n / 2));
@@ -180,8 +217,9 @@ async function poll() {
       throw new Error(`HTTP ${res.status}`);
     } else {
       const next = parseCsv(await res.text());
-      if (next.length !== errors.length || next[next.length - 1] !== errors[errors.length - 1]) {
-        errors = next;
+      const fresh = next.errors;
+      if (fresh.length !== errors.length || fresh[fresh.length - 1] !== errors[errors.length - 1]) {
+        ({ errors, raw } = next);
         updateStats();
         draw();
       }
