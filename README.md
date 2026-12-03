@@ -22,6 +22,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   bench is put together, before any run.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
 - [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults and tablet calibration.
+- [Dobot on the Jetson](docs/DOBOT_ON_JETSON.md): the arm plugged into the Jetson, driven from the
+  laptop over HTTP (a Wendy app), and how to switch back.
 - [Live chart](docs/LIVE_CHART.md): the demo's accuracy chart and publishing runs to Hugging Face.
 - [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
@@ -31,7 +33,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   has `safe_robot()` (torque off on exit, error or Ctrl+C) and the conservative motion default.
   `arm.py` is the backend-neutral SO-101 interface; `sim.py` implements it in MuJoCo.
   `bench.py` is the tap bench core (tablet frame, correctors, trial log); `bench_sim.py` simulates it.
-  `dobot.py` drives the Dobot Magician for the tap bench (`DobotArm.tap(x_mm, y_mm)`).
+  `dobot.py` drives the Dobot Magician for the tap bench (`DobotArm.tap(x_mm, y_mm)`);
+  `remote_dobot.py` drives it through the Jetson service in `jetson/dobot_service/`.
 - `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
   `--yes`), the simulation demos `sim_pick_place.py` and `sim_tap_bench.py`, and the live chart
   `live_chart.py` and `push_results_hf.py`.

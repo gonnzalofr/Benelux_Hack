@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from benelux_hack import config  # noqa: E402
 from benelux_hack.bench import (  # noqa: E402
     DEFAULT_LOG,
     AffineCorrector,
@@ -41,7 +42,8 @@ from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
-  - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md),
+  - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md), or, for the arm on
+    the Jetson, DOBOT_URL is set and the service runs with them (docs/DOBOT_ON_JETSON.md),
   - since DOBOT_TABLET_Z last changed, `python scripts/dobot_check.py --tap 220 0 --yes`
     has stopped the stylus just above the glass (not touching) and its test tap registered,
   - the tablet sits where the frame guess puts it (centred ~220 mm in front of the base, screen
@@ -50,10 +52,23 @@ DOBOT_WARNING = """\
 Ctrl+C stops the arm and lifts the stylus."""
 
 
+def open_dobot():
+    """The arm on the Jetson's Dobot service if DOBOT_URL is set, else the one on this laptop."""
+    if config.get("DOBOT_URL"):
+        from benelux_hack.remote_dobot import RemoteDobotArm
+
+        arm = RemoteDobotArm.from_config()
+        print(f"Dobot service at {arm.url}")
+        return arm
+    from benelux_hack.dobot import DobotArm  # pydobot only needed here
+
+    return DobotArm.from_config()
+
+
 class DobotTapper:
     """The real arm taps; the page on the tablet POSTs the touch."""
 
-    def __init__(self, arm) -> None:  # a benelux_hack.dobot.DobotArm, already opened
+    def __init__(self, arm) -> None:  # a DobotArm or RemoteDobotArm, already opened
         self.arm = arm
 
     def tap(self, trial_id: int, command_mm: tuple[float, float]) -> None:
