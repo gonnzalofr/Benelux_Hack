@@ -112,6 +112,26 @@ it into the laptop for calibration.
 `WendyCamera.frame_time` is when it reached the laptop; Wendy's stream carries no capture time.
 Not measured on the real Jetson yet (it was offline when this was written): time a first run with `camera_calibrate.py focus --cam wendy:0` and note the fps here.
 
+### Measuring camera latency
+
+End to end, from the light leaving the tablet to the frame in Python, with a clock on the tablet:
+
+1. Close anything else using the cameras (e.g. `camera_view.py`; `netstat -ano | findstr 8092`).
+2. `python scripts/latency_page.py` (port `LATENCY_PORT`, default 8061), then open
+   `http://LAPTOP-IP:8061/` on the iPad, tap once for full screen, and lay it in view of both
+   cameras. The page shows ArUco marker `floor(laptop_ms / 100) % 50` from `DICT_4X4_50` (not the
+   board's dictionary), synced to the laptop's clock over HTTP: the corner shows the sync round
+   trip, and the clock is good to about half of it.
+3. `python scripts/camera_latency.py --cams wendy:0,wendy:1 --seconds 10` (or local indices).
+   All cameras stream at once. Per camera: fps, frames with and without the marker, and median,
+   p90, min, max of `latency` (laptop time right after `read()` minus the marker's time slot
+   midpoint), of `arrival` (the same at `WendyCamera.frame_time`, when the frame reached the
+   laptop; `latency - arrival` is time spent waiting on the laptop) and of `read()` itself.
+
+One frame is good to +-50 ms (a 100 ms slot) plus the iPad's 60 Hz refresh; the median over a
+few hundred frames is much better. The clock wraps every 5 s, so a latency over 5 s reads as a
+short one. Maths and tests: `src/benelux_hack/latency.py`, `tests/test_latency.py`.
+
 ## From the screen to the arm
 
 `python scripts/run_tap_bench.py --tapper dobot --calibrate --yes` taps the 4 corners and fits the
