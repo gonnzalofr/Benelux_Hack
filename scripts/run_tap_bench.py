@@ -2,6 +2,7 @@
 
     python scripts/run_tap_bench.py --tapper sim --trials 60 --bump-at 30   # no hardware
     python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
+    python scripts/run_tap_bench.py --tapper sim --vlm --trials 12 --bump-at 6  # VLM grab points
 
 Each trial: POST /api/next -> target (normalised) -> mm -> corrector -> tap -> touch from the app
 -> mm -> corrector learns -> one row in results/trials.csv (same trial_id as results/taps.csv).
@@ -35,16 +36,25 @@ from benelux_hack.bench import (  # noqa: E402
     real_tablet,
 )
 from benelux_hack.bench_app import (  # noqa: E402
+    DEFAULT_RETRY_DELAY_S,
     AppClient,
     AppError,
     SimTapper,
     Tapper,
+    VLMTargetResolver,
     calibrate_via_app,
     default_url,
-    run_app_trial,
+    run_app_trial_with_retries,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
-from benelux_hack.dobot import DobotError, WorkspaceError  # noqa: E402
+from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
+from benelux_hack.vlm_grab import (  # noqa: E402
+    DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
+)
+from benelux_hack.vlm_grab import (  # noqa: E402
+    VLMError,
+    VLMGrabClient,
+)
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
@@ -59,9 +69,14 @@ DOBOT_WARNING = """\
 Ctrl+C stops the arm and lifts the stylus."""
 
 
-def open_dobot():
+def open_dobot(tablet: TabletSetup | None = None):
     """The arm on the Jetson's Dobot service if DOBOT_URL is set, else the one on this laptop."""
     if config.get("DOBOT_URL"):
+        if tablet is not None:
+            raise DobotError(
+                "--level-file tilted-plane compensation requires a local DobotArm "
+                "(unset DOBOT_URL, or configure DOBOT_TABLET_Z on the Jetson service)"
+            )
         from benelux_hack.remote_dobot import RemoteDobotArm
 
         arm = RemoteDobotArm.from_config()
@@ -69,7 +84,7 @@ def open_dobot():
         return arm
     from benelux_hack.dobot import DobotArm  # pydobot only needed here
 
-    return DobotArm.from_config()
+    return DobotArm.from_config(tablet=tablet) if tablet is not None else DobotArm.from_config()
 
 
 class DobotTapper:
@@ -81,16 +96,25 @@ class DobotTapper:
     def tap(self, trial_id: int, command_mm: tuple[float, float]) -> None:
         self.arm.tap(*command_mm)
 
+    @property
+    def recover(self):
+        """`arm.recover` on the local arm (halt, settle, lift); None on the Jetson service."""
+        return getattr(self.arm, "recover", None)
 
-def frame_guess(tapper: str) -> tuple[TabletFrame, float]:
+
+def frame_guess(
+    tapper: str, centre_mm: tuple[float, float] | None = None
+) -> tuple[TabletFrame, float]:
     """Where the tablet is meant to be, and the calibration corner inset (px) for it.
 
-    `sim` keeps the simulator's 10.1" tablet; `dobot` uses the real iPad (`bench.real_tablet`).
+    `sim` keeps the simulator's 10.1" tablet; `dobot` uses the real iPad (`bench.real_tablet`),
+    optionally shifted to a probed `centre_mm` from `--level-file`.
     """
     if tapper == "sim":
         return nominal_frame(), 100.0
     tablet = real_tablet()
-    return tablet.frame(), tablet.px(CALIBRATION_INSET_MM)
+    frame = tablet.frame(centre_mm) if centre_mm is not None else tablet.frame()
+    return frame, tablet.px(CALIBRATION_INSET_MM)
 
 
 def _load_neural_corrector(
@@ -184,6 +208,9 @@ def run(
     tablet: SimTablet | None,
     frame: TabletFrame | None = None,
     inset_px: float | None = None,
+    vlm_resolver: VLMTargetResolver | None = None,
+    retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
+    stats: dict[str, int] | None = None,
     corrector: Corrector | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
@@ -203,21 +230,59 @@ def run(
             max_outlier_mm=args.max_outlier_mm,
             weights=getattr(args, "weights", None),
         )
+    max_retries = getattr(args, "tap_retries", 0)
     errors: list[float] = []
     last_id = None
+    total_retries = 0
     with TrialLog(args.out) as log:
         for k in range(args.trials):
             if tablet is not None and k == args.bump_at:
                 tablet.bump()
                 print("-- bump --")
             skipped_before = getattr(corrector, "skipped_outliers", 0)
-            trial, error = run_app_trial(client, frame, corrector, tapper, log, args.timeout)
-            if last_id is not None and trial.trial_id != last_id + 1:
+
+            def _warn_retry(attempt: int, limit: int, err: Exception, step: int = k + 1) -> None:
+                print(
+                    f"warning: step {step} transient {type(err).__name__} ({err}); "
+                    f"retry {attempt}/{limit} on a fresh trial"
+                )
+
+            trial, error, retries_used = run_app_trial_with_retries(
+                client,
+                frame,
+                corrector,
+                tapper,
+                log,
+                args.timeout,
+                max_retries=max_retries,
+                retry_delay_s=retry_delay_s,
+                target_resolver=vlm_resolver,
+                recover=getattr(tapper, "recover", None),
+                on_retry=_warn_retry,
+            )
+            total_retries += retries_used
+            expected_id = None if last_id is None else last_id + 1 + retries_used
+            if expected_id is not None and trial.trial_id != expected_id:
                 print(f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'")
                 print("         on in the page, or another client calling /api/next?")
             last_id = trial.trial_id
             errors.append(error)
-            print(f"trial {trial.trial_id:4d}  {trial.object or '':<8} error {error:6.2f} mm")
+            vlm_note = ""
+            if vlm_resolver is not None and vlm_resolver.last_resolution is not None:
+                res = vlm_resolver.last_resolution
+                if res.used_vlm and res.prediction is not None:
+                    tx, ty = res.target
+                    tag = "cached" if res.cached else f"{res.prediction.latency_ms:.0f} ms"
+                    vlm_note = f"  [vlm ({tx:.3f}, {ty:.3f}) {tag}]"
+                else:
+                    reason = (res.fallback_reason or "unknown error").splitlines()[0][:140]
+                    print(
+                        f"warning: trial {trial.trial_id} VLM fallback "
+                        f"({trial.object or 'unknown'}): {reason}; using app target"
+                    )
+                    vlm_note = "  [vlm fallback]"
+            name = trial.object or ""
+            print(f"trial {trial.trial_id:4d}  {name:<8} error {error:6.2f} mm{vlm_note}")
             if getattr(corrector, "skipped_outliers", 0) > skipped_before:
                 print(
                     f"warning: trial {trial.trial_id} touch skipped as outlier "
@@ -226,10 +291,19 @@ def run(
                 )
             if args.delay:
                 time.sleep(args.delay)
+    if stats is not None:
+        stats["retries"] = total_retries
     return errors
 
 
-def summarize(errors: list[float], bump_at: int | None) -> None:
+def summarize(
+    errors: list[float],
+    bump_at: int | None,
+    *,
+    vlm_resolver: VLMTargetResolver | None = None,
+    retries: int = 0,
+    tap_retries: int = 0,
+) -> None:
     split = bump_at if bump_at is not None else len(errors)
     before, after = errors[:split], errors[split:]
     print(
@@ -237,6 +311,19 @@ def summarize(errors: list[float], bump_at: int | None) -> None:
     )
     if after:
         print(f"  bump peak {max(after[:5]):.2f}, last 10 {mean(errors[-10:]):.2f}")
+    if vlm_resolver is not None:
+        lat_str = (
+            f", mean latency {mean(vlm_resolver.latencies_ms):.1f} ms"
+            if vlm_resolver.latencies_ms
+            else ""
+        )
+        print(
+            f"VLM targets: {vlm_resolver.vlm_used}/{vlm_resolver.total} used "
+            f"({vlm_resolver.queries} queries, {vlm_resolver.cache_hits} cached, "
+            f"{vlm_resolver.fallbacks} fallbacks{lat_str})"
+        )
+    if retries > 0 or tap_retries > 0:
+        print(f"Transient tap retries: {retries} (limit {tap_retries}/trial)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,6 +368,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0, help="sim only")
     parser.add_argument("--delay", type=float, default=0.0, help="seconds between trials")
     parser.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for a touch")
+    parser.add_argument(
+        "--tap-retries",
+        type=int,
+        default=0,
+        help=(
+            "retries per trial, each on a fresh trial: a lost touch (no touch in time), or a "
+            "DobotError on the local arm after it halts and lifts (default: 0; a workspace "
+            "error or Ctrl+C is never retried)"
+        ),
+    )
+    parser.add_argument(
+        "--vlm",
+        action="store_true",
+        help="predict object grab points via VLMGrabClient (falls back to app target on error)",
+    )
+    parser.add_argument(
+        "--vlm-url",
+        default=None,
+        help="VLM server URL, implies --vlm (default: VLM_URL or http://127.0.0.1:<VLM_PORT|8090>)",
+    )
+    parser.add_argument(
+        "--vlm-timeout",
+        type=float,
+        default=DEFAULT_VLM_TIMEOUT_S,
+        help=f"HTTP timeout in seconds for VLM requests (default: {DEFAULT_VLM_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--vlm-no-cache",
+        action="store_true",
+        help="query the VLM on every trial instead of caching per object",
+    )
+    parser.add_argument(
+        "--level-file",
+        type=Path,
+        default=None,
+        help="dobot: tablet_level.json from tablet_probe.py (tilted z plane + probed centre)",
+    )
     parser.add_argument("--out", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
@@ -288,15 +412,20 @@ def main(argv: list[str] | None = None) -> int:
         ("--jump-mm", args.jump_mm),
         ("--max-correction-mm", args.max_correction_mm),
         ("--max-outlier-mm", args.max_outlier_mm),
+        ("--vlm-timeout", args.vlm_timeout),
     ):
         if not math.isfinite(value) or value <= 0:
             parser.error(f"{flag} must be a finite number > 0")
+    if args.tap_retries < 0:
+        parser.error("--tap-retries must be >= 0")
     if args.corrector == "neural" and args.weights is None:
         parser.error("--weights is required when --corrector neural is used")
     if args.weights is not None and args.corrector != "neural":
         parser.error("--weights is only valid with --corrector neural")
     if args.tapper == "dobot" and args.bump_at is not None:
         parser.error("--bump-at is for --tapper sim (bump the real table by hand)")
+    if args.tapper == "sim" and args.level_file is not None:
+        parser.error("--level-file is for --tapper dobot")
     if args.bump_at is not None and not 0 < args.bump_at < args.trials:
         parser.error("--bump-at must be between 1 and --trials - 1")
     if args.tapper == "dobot" and not args.yes:
@@ -304,8 +433,26 @@ def main(argv: list[str] | None = None) -> int:
         print("Not moving: re-run with --yes.")
         return 2
 
+    args.vlm = args.vlm or args.vlm_url is not None
+    vlm_client: VLMGrabClient | None = None
+    if args.vlm:
+        try:
+            vlm_client = VLMGrabClient(url=args.vlm_url, timeout_s=args.vlm_timeout)
+        except ValueError as error:
+            print(f"Bad VLM settings: {error}")
+            return 1
+
+    level_tablet: TabletSetup | None = None
+    if args.level_file is not None:
+        try:
+            level_tablet = TabletSetup.from_level_file(args.level_file)
+        except (OSError, ValueError) as error:
+            print(f"Bad level file: {error}")
+            return 1
+
     try:
-        frame, inset_px = frame_guess(args.tapper)
+        centre_mm = level_tablet.centre_mm if level_tablet is not None else None
+        frame, inset_px = frame_guess(args.tapper, centre_mm=centre_mm)
         if args.calibrate:
             frame.corners_px(inset_px)
     except ValueError as error:
@@ -335,6 +482,41 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"Tablet app at {client.url}; logging to {args.out}")
 
+    if level_tablet is not None:
+        centre_str = (
+            f"({level_tablet.centre_mm[0]:.1f}, {level_tablet.centre_mm[1]:.1f}) mm"
+            if level_tablet.centre_mm is not None
+            else "default"
+        )
+        print(
+            f"Tablet level from {args.level_file}: centre={centre_str}, "
+            f"surface_z={level_tablet.surface_z:.2f} mm, tilt={level_tablet.tilt_deg:.2f} deg, "
+            f"press={level_tablet.press_mm:g} mm"
+        )
+
+    vlm_resolver: VLMTargetResolver | None = None
+    if vlm_client is not None:
+        vlm_resolver = VLMTargetResolver(
+            vlm_client,
+            app_url=client.url,
+            cache=not args.vlm_no_cache,
+            require_aspect=args.tapper == "dobot",
+        )
+        try:
+            health = vlm_client.health()
+            cache_state = "off" if args.vlm_no_cache else "on"
+            print(
+                f"VLM grab-point server at {vlm_client.url} "
+                f"(backend={health.get('backend', '?')}, model={health.get('model', '?')}, "
+                f"cache={cache_state})"
+            )
+        except VLMError as error:
+            print(
+                f"warning: VLM server at {vlm_client.url} unreachable ({error}); "
+                "will retry per trial and fall back to app targets."
+            )
+
+    run_stats: dict[str, int] = {}
     try:
         if args.tapper == "sim":
             tablet = SimTablet(seed=args.seed)
@@ -345,11 +527,13 @@ def main(argv: list[str] | None = None) -> int:
                 tablet,
                 frame=frame,
                 inset_px=inset_px,
+                vlm_resolver=vlm_resolver,
+                stats=run_stats,
                 corrector=preloaded_corrector,
             )
         else:
             try:
-                arm = open_dobot()
+                arm = open_dobot(tablet=level_tablet)
                 if args.calibrate:
                     check_calibration_plan(frame, inset_px, arm)
             except (DobotError, RuntimeError, ValueError) as error:
@@ -363,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
                     None,
                     frame=frame,
                     inset_px=inset_px,
+                    vlm_resolver=vlm_resolver,
+                    stats=run_stats,
                     corrector=preloaded_corrector,
                 )
     except KeyboardInterrupt:
@@ -371,7 +557,13 @@ def main(argv: list[str] | None = None) -> int:
     except (AppError, DobotError, TimeoutError, WorkspaceError) as error:
         print(f"Stopped: {error}")
         return 1
-    summarize(errors, args.bump_at)
+    summarize(
+        errors,
+        args.bump_at,
+        vlm_resolver=vlm_resolver,
+        retries=run_stats.get("retries", 0),
+        tap_retries=args.tap_retries,
+    )
     return 0
 
 

@@ -132,6 +132,9 @@ the per-point residuals and the glass height at the centre, which is the recomme
 prints the `.env` lines, with `DOBOT_PRESS_MM=0.5`: the probe found the exact contact, so taps need
 not press deeper. A tilt above 1 deg or a residual above 0.3 mm prints a warning: shim the tablet
 flat and probe again.
+`python scripts/run_tap_bench.py --tapper dobot --level-file results/tablet_level.json --yes`
+then taps along the fitted plane instead of one flat height (local arm only, tilt capped at 5 deg;
+[docs/TAP_BENCH.md](TAP_BENCH.md)).
 
 **Hard limits** (`src/benelux_hack/tablet_probe.py`):
 

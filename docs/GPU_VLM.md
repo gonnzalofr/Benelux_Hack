@@ -58,8 +58,12 @@ python scripts/vlm_server.py --backend hf_auto --model <org/model-name>
 ```
 
 > **Note:** GPU backends decode images with Pillow and require raster formats (`.jpg`, `.png`,
-> `.webp`). The starter placeholder icons in `app/static/images/*.svg` are vector files and work
-> with `--backend mock`.
+> `.webp`). The client (`VLMGrabClient.predict_file`, `run_tap_bench.py --vlm`) rasterises `.svg`
+> pictures such as `app/static/images/*.svg` to an 800 x 500 PNG first, with `cairosvg` if it is
+> installed, else a small built-in Pillow renderer (basic shapes and paths). Neither comes with
+> the editable install, so on the **laptop** run `python -m pip install pillow` before sending SVGs
+> to a GPU backend. Without either (or for an SVG the renderer cannot draw faithfully) the raw SVG
+> is sent, which only `--backend mock` accepts; raster pictures need nothing extra.
 
 ## 2. Secure SSH Tunnel from the Laptop
 
@@ -103,6 +107,20 @@ python scripts/vlm_predict.py --image app/static/images/mug.svg --object mug --a
 
 The mock backend hashes the image bytes and object name to produce a deterministic point inside
 `[0.2, 0.8]` for CI, local integration tests, and offline demos.
+
+## 4. Live in the Tap Bench (`run_tap_bench.py --vlm`)
+
+With the tunnel (or a local mock server) up, the bench aims every trial at the VLM's grab point:
+
+```bash
+python scripts/run_tap_bench.py --tapper sim --vlm --trials 12 --bump-at 6
+python scripts/run_tap_bench.py --tapper dobot --vlm --vlm-timeout 5 --tap-retries 1 --yes
+```
+
+Each object is queried once and cached (`--vlm-no-cache` queries every trial); the point is turned
+by the trial's angle like the app's own target. A timeout or any other VLM error falls back to the
+`app/objects.json` target for that trial, so a dropped tunnel never stops a demo. Flags and details:
+[docs/TAP_BENCH.md](TAP_BENCH.md), "Run against the tablet app".
 
 ## Configuration
 

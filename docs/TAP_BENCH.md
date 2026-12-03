@@ -170,6 +170,33 @@ starting the server for a fresh run — so a join does not mix earlier runs into
   `map`/`affine`/`offset`), `--max-outlier-mm` (default 25.0, ignores stray touches far from the
   command for `map`/`affine`/`offset`, printing a warning when learning skips a touch; `none`
   stays the unchanged baseline).
+- `--vlm` aims at a grab point predicted live by the VLM server ([docs/GPU_VLM.md](GPU_VLM.md))
+  instead of the `app/objects.json` one. The trial's picture is read from `app/static/` (else
+  fetched from the app), SVGs are rasterised to PNG, and the unrotated prediction is turned by the
+  trial's `angle`/`aspect` exactly like `app/server.py:rotate_point`. One query per object, then
+  cached (`--vlm-no-cache` asks every trial). On any VLM, network, image or off-screen error the
+  trial falls back to the app's own target with a warning, so the run never stops for the VLM.
+  `--vlm-url` (implies `--vlm`; default `VLM_URL`, else `http://127.0.0.1:<VLM_PORT or 8090>`),
+  `--vlm-timeout` (seconds per request, default 30; use ~5 on a demo). `trials.csv` logs the
+  target the arm aimed at; `taps.csv` keeps the app's error against its own grab point.
+  With `--tapper dobot`, a trial shown before the page reported its screen shape (`aspect` null)
+  uses the app target: the picture's fit on the iPad is unknown. `--tapper sim` assumes the 16:10
+  photo shape, as the app does. **On the arm, an on-screen VLM point can still be outside the
+  workspace** (the strip nearest the arm, the far corners, see below): `Workspace.check` refuses
+  it and the run stops (it does not fall back), so keep `APP_MAX_ANGLE` modest on hardware.
+- `--tap-retries N` (default 0) retries a failed trial up to N times, each on a fresh
+  `/api/next` trial: a lost touch (no touch within `--timeout`; any other timeout stops the run),
+  or a `DobotError` on the local arm after `DobotArm.recover()` halted the queue, waited for rest
+  and lifted the stylus (not on the Jetson service, nor without a tablet height). A
+  `WorkspaceError` or Ctrl+C is never retried.
+- `--level-file results/tablet_level.json` (`--tapper dobot`, local arm only): taps follow the
+  probed glass plane `z = a + b x + c y` ([docs/DOBOT.md](DOBOT.md), "Level the tablet") instead
+  of one flat `DOBOT_TABLET_Z`, and the frame guess is centred on the file's `centre` (the centroid
+  of the probe points: the default frame guess unless you passed `--points`). The file's
+  `DOBOT_PRESS_MM` applies unless `DOBOT_PRESS_MM` is set in `.env` or the shell environment
+  (likewise `DOBOT_HOVER_MM` and `DOBOT_Z_MIN`); the run prints the press depth it uses. Refused if
+  the tilt is over 5 deg, or the plane leaves `[DOBOT_Z_MIN, 0]` (default `TABLET_Z_RANGE`) at the
+  centre or at any tap; every move still passes `Workspace.check`.
 
 **Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
 y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just

@@ -15,6 +15,7 @@ pydobot is imported only when a real arm is opened, so the rest of the package w
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 import sys
@@ -22,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
 from benelux_hack import config
@@ -47,6 +49,12 @@ HARD_Z_MIN_RANGE = (-140.0, -20.0)
 # A tablet lying on the table sits below z = 0 on the pen holder. A DOBOT_TABLET_Z outside this
 # range is a typo (a lost minus sign, cm instead of mm), not a measurement.
 TABLET_Z_RANGE = (DEFAULT_Z_MIN, 0.0)
+# Safety cap for tilted-plane compensation: a tablet tilted steeper than this should be shimmed.
+MAX_TILT_DEG = 5.0
+_LEVEL_CENTRE_Z_TOL_MM = 0.5
+# Nominal tablet centre (matches bench.TABLET_CENTRE_MM); kept here so dobot.py stays
+# self-contained for jetson/dobot_service/sync_driver.py (which does not vendor bench.py).
+_DEFAULT_TABLET_CENTRE_MM: tuple[float, float] = (220.0, 0.0)
 APPROACH_GAP_MM = 3.0  # the test tap stops this far above the surface for a visual check
 
 # Dobot protocol ids that pydobot has no method for; dobot.py sends these packets itself.
@@ -123,16 +131,23 @@ class Workspace:
 
 @dataclass(frozen=True)
 class TabletSetup:
-    """Tablet height, measured by hand (docs/DOBOT.md). Taps press `press_mm` below the surface."""
+    """Tablet height, measured by hand or probed (`tablet_level.json`, docs/DOBOT.md).
+
+    Taps press `press_mm` below the surface. When `plane = (a, b, c)` is provided, the glass
+    height varies linearly across the workspace as ``z = a + b * x + c * y`` (mm), clamped to
+    `MAX_TILT_DEG` and validated against ``[z_min, 0]`` at every queried `(x, y)`.
+    """
 
     surface_z: float
     press_mm: float = 1.0
     hover_mm: float = 15.0
     z_min: float = DEFAULT_Z_MIN
+    plane: tuple[float, float, float] | None = None
+    centre_mm: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         floor = validate_z_min(self.z_min, source="z_min")
-        if not math.isfinite(self.surface_z):  # nan would pass every comparison below
+        if isinstance(self.surface_z, bool) or not math.isfinite(self.surface_z):
             raise ValueError(f"tablet height {self.surface_z} is not a finite number (mm)")
         low, high = floor, TABLET_Z_RANGE[1]
         if not low <= self.surface_z <= high:
@@ -140,12 +155,44 @@ class TabletSetup:
                 f"tablet surface z {self.surface_z} mm is outside [{low:g}, {high:g}]: "
                 "re-measure DOBOT_TABLET_Z (or set DOBOT_Z_MIN, docs/DOBOT.md)"
             )
-        if not 0.0 <= self.press_mm <= MAX_PRESS_MM:
+        if isinstance(self.press_mm, bool) or not 0.0 <= self.press_mm <= MAX_PRESS_MM:
             raise ValueError(f"press depth {self.press_mm} mm is outside [0, {MAX_PRESS_MM}]")
-        if not MIN_HOVER_MM <= self.hover_mm <= MAX_HOVER_MM:
+        if isinstance(self.hover_mm, bool) or not MIN_HOVER_MM <= self.hover_mm <= MAX_HOVER_MM:
             raise ValueError(
                 f"hover height {self.hover_mm} mm is outside [{MIN_HOVER_MM}, {MAX_HOVER_MM}]"
             )
+        if self.plane is not None:
+            if not isinstance(self.plane, tuple) or len(self.plane) != 3:
+                raise ValueError(f"tablet plane must be a 3-tuple (a, b, c), got {self.plane!r}")
+            a, b, c = (_finite_float(v, f"plane[{i}]") for i, v in enumerate(self.plane))
+            tilt = math.degrees(math.atan(math.hypot(b, c)))
+            if tilt > MAX_TILT_DEG:
+                raise ValueError(
+                    f"tablet plane tilt {tilt:.2f} deg exceeds safety limit {MAX_TILT_DEG:g} deg "
+                    "(shim the tablet flat and re-probe)"
+                )
+            object.__setattr__(self, "plane", (a, b, c))
+        if self.centre_mm is not None:
+            if not isinstance(self.centre_mm, tuple) or len(self.centre_mm) != 2:
+                raise ValueError(
+                    f"tablet centre_mm must be a 2-tuple (x, y), got {self.centre_mm!r}"
+                )
+            cx = _finite_float(self.centre_mm[0], "centre_mm[0]")
+            cy = _finite_float(self.centre_mm[1], "centre_mm[1]")
+            object.__setattr__(self, "centre_mm", (cx, cy))
+            if self.plane is not None:
+                a, b, c = self.plane
+                centre_z = a + b * cx + c * cy
+                if not (math.isfinite(centre_z) and low <= centre_z <= high):
+                    raise ValueError(
+                        f"tablet plane z={centre_z:.2f} mm at centre ({cx:.1f}, {cy:.1f}) is "
+                        f"outside [{low:g}, {high:g}]"
+                    )
+                if abs(self.surface_z - centre_z) > _LEVEL_CENTRE_Z_TOL_MM:
+                    raise ValueError(
+                        f"tablet surface_z={self.surface_z:.2f} mm disagrees with plane "
+                        f"z={centre_z:.2f} mm at centre ({cx:.1f}, {cy:.1f})"
+                    )
 
     @property
     def tap_z(self) -> float:
@@ -154,6 +201,58 @@ class TabletSetup:
     @property
     def hover_z(self) -> float:
         return self.surface_z + self.hover_mm
+
+    @property
+    def tilt_deg(self) -> float:
+        if self.plane is None:
+            return 0.0
+        _, b, c = self.plane
+        return math.degrees(math.atan(math.hypot(b, c)))
+
+    @property
+    def slope_factor(self) -> float:
+        """Max depth below the plane per mm of distance from a point on it: sqrt(1 + b^2 + c^2)."""
+        if self.plane is None:
+            return 1.0
+        _, b, c = self.plane
+        return math.sqrt(1.0 + b * b + c * c)
+
+    def surface_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Tablet surface z (mm) at `(x, y)`, validating against `[self.z_min, 0]`.
+
+        Commanded targets use `slack_mm = 0`. For a pose the arm *reported* (within the arrival
+        tolerance `slack_mm` of a valid target) the range widens by the height the plane can
+        change over that distance, `slack_mm * hypot(b, c)` (<= 0.09 mm per mm at 5 deg), so a
+        lift or the next move from an accepted arrival is not refused.
+        """
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not (math.isfinite(x) and math.isfinite(y))
+        ):
+            raise WorkspaceError(f"tablet target ({x!r}, {y!r}) must be finite numbers (mm)")
+        if isinstance(slack_mm, bool) or not math.isfinite(slack_mm) or slack_mm < 0.0:
+            raise ValueError(f"slack_mm must be a finite number >= 0, got {slack_mm!r}")
+        if self.plane is None:
+            return self.surface_z
+        a, b, c = self.plane
+        z = a + b * x + c * y
+        low, high = self.z_min, TABLET_Z_RANGE[1]
+        margin = slack_mm * math.hypot(b, c)
+        if not (math.isfinite(z) and low - margin <= z <= high + margin):
+            raise WorkspaceError(
+                f"tablet plane surface z={z:.2f} mm at ({x:.1f}, {y:.1f}) is outside "
+                f"[{low:g}, {high:g}]"
+            )
+        return z
+
+    def tap_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Press height (mm) at `(x, y)` (`slack_mm`: see `surface_z_at`)."""
+        return self.surface_z_at(x, y, slack_mm) - self.press_mm
+
+    def hover_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Hover height (mm) at `(x, y)` (`slack_mm`: see `surface_z_at`)."""
+        return self.surface_z_at(x, y, slack_mm) + self.hover_mm
 
     @classmethod
     def from_env(cls, *, z_min: float | None = None) -> TabletSetup | None:
@@ -172,10 +271,111 @@ class TabletSetup:
             z_min=floor,
         )
 
+    @classmethod
+    def from_level_file(
+        cls,
+        path: Path | str,
+        *,
+        press_mm: float | None = None,
+        hover_mm: float | None = None,
+        z_min: float | None = None,
+    ) -> TabletSetup:
+        """Load a fitted tilted plane and probed centre from `tablet_level.json`.
+
+        Precedence for press depth: explicit ``press_mm`` > ``DOBOT_PRESS_MM`` env >
+        ``recommended.DOBOT_PRESS_MM`` in the level file > default (1.0 mm).
+        Precedence for hover height: explicit ``hover_mm`` > ``DOBOT_HOVER_MM`` env > default.
+        The z floor comes from explicit ``z_min`` > ``DOBOT_Z_MIN`` env > default (-80 mm).
+        """
+        level_path = Path(path)
+        try:
+            data = json.loads(level_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid JSON in level file {level_path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"level file {level_path} must contain a JSON object")
+
+        raw_plane = data.get("plane")
+        if not isinstance(raw_plane, dict):
+            raise ValueError(f"level file {level_path} is missing a 'plane' object {{a, b, c}}")
+        missing = [k for k in ("a", "b", "c") if k not in raw_plane]
+        if missing:
+            raise ValueError(
+                f"level file {level_path} plane is missing key(s): {', '.join(missing)}"
+            )
+        a = _finite_float(raw_plane["a"], "plane.a")
+        b = _finite_float(raw_plane["b"], "plane.b")
+        c = _finite_float(raw_plane["c"], "plane.c")
+        plane = (a, b, c)
+
+        centre_mm: tuple[float, float] | None = None
+        raw_centre = data.get("centre")
+        if raw_centre is not None:
+            if not isinstance(raw_centre, dict) or "x" not in raw_centre or "y" not in raw_centre:
+                raise ValueError(
+                    f"level file {level_path} 'centre' must be an object with 'x' and 'y'"
+                )
+            cx = _finite_float(raw_centre["x"], "centre.x")
+            cy = _finite_float(raw_centre["y"], "centre.y")
+            centre_mm = (cx, cy)
+            surface_z = a + b * cx + c * cy
+            if "z" in raw_centre and raw_centre["z"] is not None:
+                recorded_z = _finite_float(raw_centre["z"], "centre.z")
+                if abs(recorded_z - surface_z) > _LEVEL_CENTRE_Z_TOL_MM:
+                    raise ValueError(
+                        f"level file {level_path} centre.z={recorded_z:.2f} disagrees with "
+                        f"plane({cx:.1f}, {cy:.1f})={surface_z:.2f}"
+                    )
+        else:
+            cx, cy = _DEFAULT_TABLET_CENTRE_MM
+            surface_z = a + b * cx + c * cy
+
+        rec_press: float | None = None
+        raw_rec = data.get("recommended")
+        if raw_rec is not None:
+            if not isinstance(raw_rec, dict):
+                raise ValueError(f"level file {level_path} 'recommended' must be a JSON object")
+            if raw_rec.get("DOBOT_TABLET_Z") is not None:
+                recorded_z = _finite_float(raw_rec["DOBOT_TABLET_Z"], "recommended.DOBOT_TABLET_Z")
+                if abs(recorded_z - surface_z) > _LEVEL_CENTRE_Z_TOL_MM:
+                    ref_x, ref_y = centre_mm if centre_mm is not None else _DEFAULT_TABLET_CENTRE_MM
+                    raise ValueError(
+                        f"level file {level_path} recommended.DOBOT_TABLET_Z={recorded_z:.2f} "
+                        f"disagrees with plane({ref_x:.1f}, {ref_y:.1f})={surface_z:.2f}"
+                    )
+            if raw_rec.get("DOBOT_PRESS_MM") is not None:
+                rec_press = _finite_float(raw_rec["DOBOT_PRESS_MM"], "recommended.DOBOT_PRESS_MM")
+
+        resolved_press = (
+            press_mm
+            if press_mm is not None
+            else (
+                env_press
+                if (env_press := _env_float("DOBOT_PRESS_MM")) is not None
+                else (rec_press if rec_press is not None else 1.0)
+            )
+        )
+        resolved_hover = (
+            hover_mm
+            if hover_mm is not None
+            else (env_hover if (env_hover := _env_float("DOBOT_HOVER_MM")) is not None else 15.0)
+        )
+        floor = dobot_z_min() if z_min is None else validate_z_min(z_min)
+        return cls(
+            surface_z=surface_z,
+            press_mm=resolved_press,
+            hover_mm=resolved_hover,
+            z_min=floor,
+            plane=plane,
+            centre_mm=centre_mm,
+        )
+
 
 def tap_waypoints(x: float, y: float, tablet: TabletSetup) -> list[tuple[float, float, float]]:
     """The three moves of one tap: hover above the point, press, lift back to hover."""
-    return [(x, y, tablet.hover_z), (x, y, tablet.tap_z), (x, y, tablet.hover_z)]
+    hover_z = tablet.hover_z_at(x, y)
+    tap_z = tablet.tap_z_at(x, y)
+    return [(x, y, hover_z), (x, y, tap_z), (x, y, hover_z)]
 
 
 class Device(Protocol):
@@ -316,9 +516,16 @@ class DobotArm:
     def z_floor(self) -> float:
         return self.tablet.tap_z if self.tablet else UNCALIBRATED_Z_FLOOR
 
+    def z_floor_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Lowest allowed z (mm) at `(x, y)` (follows the tilted tablet plane when configured).
+
+        `slack_mm` > 0 only for (x, y) the arm reported, never for a commanded target.
+        """
+        return self.tablet.tap_z_at(x, y, slack_mm) if self.tablet else UNCALIBRATED_Z_FLOOR
+
     def check(self, x: float, y: float, z: float) -> None:
         """Raise WorkspaceError if (x, y, z) mm is not an allowed target."""
-        self.workspace.check(x, y, z, self.z_floor)
+        self.workspace.check(x, y, z, self.z_floor_at(x, y))
 
     # -- motion -----------------------------------------------------------------------------
 
@@ -343,6 +550,28 @@ class DobotArm:
         self.sleep(self.press_s)
         self.move_to(*lift)
 
+    def recover(self) -> Pose:
+        """After a failed move: clear queued motion, wait until the arm is at rest, lift to hover.
+
+        The port stays open, so a caller may try again (`run_tap_bench.py --tap-retries`). Raises
+        DobotError if the arm does not settle, cannot lift, or rests outside the workspace: then
+        stop, do not retry.
+        """
+        if self.tablet is None:
+            raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
+        device = self._connected()
+        device.halt()
+        self._wait_until_still(self.move_timeout_s, "arm did not come to rest", self.settle_s)
+        try:
+            self._lift_to_hover()
+        except DobotError:
+            try:
+                device.halt()  # clear a timed-out recovery lift so it cannot run later
+            except Exception:
+                pass
+            raise
+        return self._start_pose()
+
     def approach(self, x: float, y: float, gap_mm: float = APPROACH_GAP_MM) -> Pose:
         """Stop `gap_mm` above the measured surface at (x, y), so a person can check DOBOT_TABLET_Z.
 
@@ -353,11 +582,13 @@ class DobotArm:
             raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
         if not 0.0 < gap_mm < self.tablet.hover_mm:
             raise ValueError(f"gap {gap_mm} mm must be in (0, {self.tablet.hover_mm})")
-        above = (x, y, self.tablet.surface_z + gap_mm)
-        for point in ((x, y, self.tablet.hover_z), above):
+        surface_z = self.tablet.surface_z_at(x, y)
+        hover_z = self.tablet.hover_z_at(x, y)
+        above = (x, y, surface_z + gap_mm)
+        for point in ((x, y, hover_z), above):
             self.check(*point)
         self._lift_to_hover()
-        self.move_to(x, y, self.tablet.hover_z)
+        self.move_to(x, y, hover_z)
         return self.move_to(*above)
 
     def home(self) -> Pose:
@@ -383,11 +614,15 @@ class DobotArm:
         """The current pose, if it is inside the workspace (else a move could cut through it).
 
         The box is strict. Only the z floor allows the arrival tolerance: a tap presses to exactly
-        the floor, and the arm may report a hair below it before the lift.
+        the floor, and the arm may report a hair below it before the lift. On a tilted plane a pose
+        within `tolerance_mm` of the press point can sit up to `tolerance_mm * slope_factor` below
+        the floor at its own (x, y), so the allowance scales with the slope (at most +0.4 %).
         """
         start = self.pose()
         try:
-            self.workspace.check(start.x, start.y, start.z, self.z_floor - self.tolerance_mm)
+            floor = self.z_floor_at(start.x, start.y, self.tolerance_mm)
+            slope = self.tablet.slope_factor if self.tablet else 1.0
+            self.workspace.check(start.x, start.y, start.z, floor - self.tolerance_mm * slope)
         except WorkspaceError as error:
             raise DobotError(
                 f"start pose {_fmt(start)} is outside the workspace ({error}). Home the arm "
@@ -405,11 +640,14 @@ class DobotArm:
         if self.tablet is None:
             return
         now = self.pose()
-        if now.z >= self.tablet.hover_z - self.tolerance_mm:
+        # (now.x, now.y) is a reported pose, so the plane gets the arrival tolerance as slack.
+        hover_z = self.tablet.hover_z_at(now.x, now.y, self.tolerance_mm)
+        if now.z >= hover_z - self.tolerance_mm:
             return
-        self.check(now.x, now.y, self.tablet.hover_z)
-        self._send_move(now.x, now.y, self.tablet.hover_z)
-        self._wait_until_at((now.x, now.y, self.tablet.hover_z), self.move_timeout_s)
+        floor = self.z_floor_at(now.x, now.y, self.tolerance_mm)
+        self.workspace.check(now.x, now.y, hover_z, floor)
+        self._send_move(now.x, now.y, hover_z)
+        self._wait_until_at((now.x, now.y, hover_z), self.move_timeout_s)
 
     def _send_move(self, x: float, y: float, z: float) -> None:
         self._sent_motion = True  # before sending: Ctrl+C mid-send may still have queued it
@@ -535,6 +773,15 @@ def _queue_index(response: Any) -> int:
 
 def _require_port() -> str:
     return config.require("DOBOT_PORT", "(the Dobot's COM port, see docs/DOBOT.md)")
+
+
+def _finite_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return num
 
 
 def _env_float(name: str) -> float | None:

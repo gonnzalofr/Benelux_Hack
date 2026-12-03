@@ -13,16 +13,46 @@ back from GET /api/taps. Standard library only (urllib + json).
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from benelux_hack import config
 from benelux_hack.bench import Corrector, Point, TabletFrame, TrialLog, calibrate, run_trial
 from benelux_hack.bench_sim import SimTablet
+from benelux_hack.dobot import DobotError, WorkspaceError
+from benelux_hack.vlm_grab import (
+    GrabPrediction,
+    VLMError,
+    VLMGrabClient,
+    infer_mime,
+    prepare_image_bytes,
+)
+
+DEFAULT_RETRY_DELAY_S = 0.5
+MAX_IMAGE_FETCH_BYTES = 10_000_000
+APP_STATIC_DIR = config.REPO_ROOT / "app" / "static"
+# All object SVGs use viewBox="0 0 1600 1000" (16:10), fitted uniformly (object-fit: contain).
+# Keep in sync with `app/server.py:PHOTO_ASPECT`.
+PHOTO_ASPECT = 1.6
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects when fetching trial images from the tablet app server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if fp is not None:
+            fp.close()
+        raise VLMError(f"refused HTTP {code} redirect while fetching app image")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def default_url() -> str:
@@ -53,7 +83,45 @@ def mm_to_norm(frame: TabletFrame, p: Point) -> Point:
     return px_to_norm(frame.to_px(p), frame.size_px)
 
 
+def rotate_norm_point(
+    point: Point,
+    angle_deg: float,
+    aspect: float | None = None,
+    photo_aspect: float = PHOTO_ASPECT,
+) -> Point:
+    """Map an unrotated photo point `(x, y)` onto the screen after uniform fit and rotation.
+
+    Matches `app/server.py:rotate_point` (`object-fit: contain` of a `photo_aspect` picture on a
+    screen of shape `aspect = w / h`, then clockwise rotation by `angle_deg` around `(0.5, 0.5)`).
+    """
+    x, y = point
+    if (
+        isinstance(x, bool)
+        or isinstance(y, bool)
+        or isinstance(angle_deg, bool)
+        or not (math.isfinite(x) and math.isfinite(y) and math.isfinite(angle_deg))
+    ):
+        raise ValueError(f"point and angle_deg must be finite, got {point!r}, {angle_deg!r}")
+    if isinstance(aspect, bool) or isinstance(photo_aspect, bool):
+        raise ValueError(f"aspect must be finite and > 0, got {aspect!r}")
+    if not (math.isfinite(photo_aspect) and photo_aspect > 0.0):
+        raise ValueError(f"photo_aspect must be finite and > 0, got {photo_aspect!r}")
+    eff_aspect = photo_aspect if aspect is None else float(aspect)
+    if not (math.isfinite(eff_aspect) and eff_aspect > 0.0):
+        raise ValueError(f"aspect must be finite and > 0, got {aspect!r}")
+    rad = math.radians(angle_deg)
+    scale = min(eff_aspect / photo_aspect, 1.0)
+    px, py = (x - 0.5) * photo_aspect * scale, (y - 0.5) * scale
+    rx = px * math.cos(rad) - py * math.sin(rad)
+    ry = px * math.sin(rad) + py * math.cos(rad)
+    return (round(0.5 + rx / eff_aspect, 5), round(0.5 + ry, 5))
+
+
 # -- the app client --------------------------------------------------------------------------
+
+
+class TouchTimeout(TimeoutError):
+    """No touch arrived for a trial in time (the tap itself finished): safe to retry."""
 
 
 class AppError(RuntimeError):
@@ -66,6 +134,9 @@ class Trial:
     target: Point  # normalised
     object: str | None = None
     stale: int = 0  # taps already saved under this trial_id (an earlier server run), to skip
+    image: str | None = None
+    angle: float = 0.0
+    aspect: float | None = None
 
 
 class AppClient:
@@ -117,7 +188,34 @@ class AppClient:
         trial_id = int(reply["trial_id"])
         # trial_id restarts at 1 when the server restarts but results/taps.csv keeps old rows.
         stale = len(self._taps_of(trial_id))
-        return Trial(trial_id, (target["x"], target["y"]), reply.get("object"), stale)
+        raw_image = reply.get("image")
+        image = raw_image if isinstance(raw_image, str) and raw_image.strip() else None
+        raw_angle = reply.get("angle")
+        angle = (
+            float(raw_angle)
+            if isinstance(raw_angle, (int, float))
+            and not isinstance(raw_angle, bool)
+            and math.isfinite(raw_angle)
+            else 0.0
+        )
+        raw_aspect = reply.get("aspect")
+        aspect = (
+            float(raw_aspect)
+            if isinstance(raw_aspect, (int, float))
+            and not isinstance(raw_aspect, bool)
+            and math.isfinite(raw_aspect)
+            and raw_aspect > 0.0
+            else None
+        )
+        return Trial(
+            trial_id,
+            (float(target["x"]), float(target["y"])),
+            reply.get("object"),
+            stale,
+            image=image,
+            angle=angle,
+            aspect=aspect,
+        )
 
     def wait_for_tap(self, trial_id: int, timeout: float = 30.0, skip: int = 0) -> Point:
         """Poll GET /api/taps until a tap for `trial_id` arrives; returns its normalised touch.
@@ -131,7 +229,7 @@ class AppClient:
             if len(rows) > skip:
                 return (float(rows[skip]["touch_x"]), float(rows[skip]["touch_y"]))
             if self.clock() > deadline:
-                raise TimeoutError(
+                raise TouchTimeout(
                     f"no tap for trial {trial_id} after {timeout:.0f} s. Is the page open on the "
                     "tablet, with 'finger mode' off, and did the stylus touch the screen?"
                 )
@@ -182,6 +280,166 @@ def tap_and_read(
     return client.wait_for_tap(trial.trial_id, timeout, skip=trial.stale)
 
 
+# -- VLM grab-point target resolution --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VLMResolution:
+    """Outcome of resolving one trial's target through `VLMTargetResolver`."""
+
+    target: Point  # final normalised target (VLM rotated, or trial.target on fallback)
+    used_vlm: bool
+    cached: bool = False
+    prediction: GrabPrediction | None = None
+    fallback_reason: str | None = None
+
+
+class VLMTargetResolver:
+    """Resolve trial grab points via `VLMGrabClient` with per-object caching and safe fallback.
+
+    Loads the trial's image from local `app/static/` when available (else fetches it from the app
+    server), converts SVGs to PNG when Pillow/cairosvg is installed, rotates the unrotated VLM
+    prediction by `trial.angle` / `trial.aspect` using `rotate_norm_point`, and falls back to
+    `trial.target` on any error (VLM, network, image, out-of-screen point) so a live demo keeps
+    going; the reason is kept in `last_resolution.fallback_reason`. Ctrl+C is not caught.
+
+    With `require_aspect` (the real tablet), a trial whose screen shape the page has not reported
+    yet (`aspect` null) also falls back: the picture's fit on the real viewport is unknown, so a
+    VLM point could land elsewhere. Without it (headless sim) the 16:10 photo shape is assumed,
+    like the app does.
+    """
+
+    def __init__(
+        self,
+        vlm_client: VLMGrabClient,
+        *,
+        app_url: str | None = None,
+        static_dir: Path | None = None,
+        cache: bool = True,
+        http_timeout_s: float = 5.0,
+        require_aspect: bool = False,
+    ) -> None:
+        self.vlm_client = vlm_client
+        self.require_aspect = require_aspect
+        self.app_url = app_url.rstrip("/") if app_url else None
+        self.static_dir = (static_dir or APP_STATIC_DIR).resolve()
+        self.cache = cache
+        self.http_timeout_s = http_timeout_s
+        self._cache: dict[tuple[str, str], GrabPrediction] = {}
+        self.total = 0
+        self.vlm_used = 0
+        self.queries = 0
+        self.cache_hits = 0
+        self.fallbacks = 0
+        self.latencies_ms: list[float] = []
+        self.last_resolution: VLMResolution | None = None
+
+    def _load_image(self, image_ref: str) -> tuple[bytes, str]:
+        ref_parts = urlsplit(image_ref)
+        if ref_parts.scheme or ref_parts.netloc:
+            raise ValueError(f"trial image must be a relative path, got {image_ref!r}")
+        ref_path = ref_parts.path
+        if ref_path.startswith("/static/"):
+            rel = ref_path.removeprefix("/static/")
+            candidate = (self.static_dir / rel).resolve()
+            if candidate.is_relative_to(self.static_dir) and candidate.is_file():
+                size = candidate.stat().st_size
+                if size > MAX_IMAGE_FETCH_BYTES:
+                    raise VLMError(
+                        f"local image {candidate.name} ({size} bytes) exceeds limit "
+                        f"of {MAX_IMAGE_FETCH_BYTES} bytes"
+                    )
+                return candidate.read_bytes(), infer_mime(candidate)
+
+        if self.app_url and image_ref.startswith("/") and not image_ref.startswith("//"):
+            parts = urlsplit(self.app_url)
+            if parts.scheme in ("http", "https") and parts.hostname:
+                url = self.app_url + image_ref
+                with _NO_REDIRECT_OPENER.open(url, timeout=self.http_timeout_s) as reply:
+                    raw = reply.read(MAX_IMAGE_FETCH_BYTES + 1)
+                    header_mime = (reply.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+                if len(raw) > MAX_IMAGE_FETCH_BYTES:
+                    raise VLMError(
+                        f"app image {image_ref} exceeds limit of {MAX_IMAGE_FETCH_BYTES} bytes"
+                    )
+                mime = header_mime if header_mime.startswith("image/") else infer_mime(ref_path)
+                return raw, mime
+
+        raise FileNotFoundError(f"trial image not found: {image_ref}")
+
+    def resolve(self, trial: Trial) -> VLMResolution:
+        """Predict and rotate the grab point for `trial`, falling back to `trial.target`."""
+        self.total += 1
+        if not trial.image:
+            res = VLMResolution(
+                target=trial.target,
+                used_vlm=False,
+                fallback_reason="trial has no image",
+            )
+            self.fallbacks += 1
+            self.last_resolution = res
+            return res
+
+        cache_key = (trial.object or "", trial.image)
+        try:
+            if self.require_aspect and trial.aspect is None:
+                raise ValueError(
+                    "the tablet page has not reported its screen shape yet (aspect unknown)"
+                )
+            if self.cache and cache_key in self._cache:
+                pred = self._cache[cache_key]
+                was_cached = True
+                self.cache_hits += 1
+            else:
+                raw_bytes, raw_mime = self._load_image(trial.image)
+                img_bytes, img_mime = prepare_image_bytes(raw_bytes, raw_mime)
+                was_cached = False
+                self.queries += 1  # a request sent, even if it then fails
+                pred = self.vlm_client.predict_image_bytes(
+                    img_bytes,
+                    object_name=trial.object or "object",
+                    mime=img_mime,
+                )
+                self.latencies_ms.append(pred.latency_ms)
+                if self.cache:
+                    self._cache[cache_key] = pred
+
+            if (
+                isinstance(pred.x, bool)
+                or isinstance(pred.y, bool)
+                or not (0.0 <= pred.x <= 1.0 and 0.0 <= pred.y <= 1.0)
+            ):
+                raise ValueError(f"VLM target ({pred.x!r}, {pred.y!r}) is outside [0, 1]")
+            rotated = rotate_norm_point((pred.x, pred.y), trial.angle, trial.aspect)
+            if not (0.0 <= rotated[0] <= 1.0 and 0.0 <= rotated[1] <= 1.0):
+                raise ValueError(
+                    f"rotated VLM target ({rotated[0]:.3f}, {rotated[1]:.3f}) is outside [0, 1]"
+                )
+        except Exception as error:  # the demo must go on: the app's own target is always valid
+            res = VLMResolution(
+                target=trial.target,
+                used_vlm=False,
+                fallback_reason=f"{type(error).__name__}: {error}",
+            )
+            self.fallbacks += 1
+            self.last_resolution = res
+            return res
+
+        self.vlm_used += 1
+
+        res = VLMResolution(
+            target=rotated,
+            used_vlm=True,
+            cached=was_cached,
+            prediction=pred,
+        )
+        self.last_resolution = res
+        return res
+
+    def __call__(self, trial: Trial) -> Point:
+        return self.resolve(trial).target
+
+
 def run_app_trial(
     client: AppClient,
     frame: TabletFrame,
@@ -189,15 +447,76 @@ def run_app_trial(
     tapper: Tapper,
     log: TrialLog | None = None,
     timeout: float = 30.0,
+    target_resolver: Callable[[Trial], Point] | None = None,
 ) -> tuple[Trial, float]:
     """One trial through the app: next target, command, tap, read the touch, learn, log."""
     trial = client.next_trial()
+    if target_resolver is not None:
+        resolved = target_resolver(trial)
+        if resolved != trial.target:
+            trial = replace(trial, target=resolved)
 
     def tap(command_mm: Point) -> Point:
         return norm_to_mm(frame, tap_and_read(client, tapper, trial, command_mm, timeout))
 
     error = run_trial(trial.trial_id, norm_to_mm(frame, trial.target), corrector, tap, log)
     return trial, error
+
+
+def run_app_trial_with_retries(
+    client: AppClient,
+    frame: TabletFrame,
+    corrector: Corrector,
+    tapper: Tapper,
+    log: TrialLog | None = None,
+    timeout: float = 30.0,
+    *,
+    max_retries: int = 0,
+    retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
+    target_resolver: Callable[[Trial], Point] | None = None,
+    recover: Callable[[], object] | None = None,
+    on_retry: Callable[[int, int, Exception], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[Trial, float, int]:
+    """Run one app trial, retrying transient failures on a fresh `/api/next` trial.
+
+    A `TouchTimeout` (no touch arrived; the tap itself finished and lifted) is retried; any other
+    `TimeoutError` (e.g. writing the log) ends the run, so a finished tap is never repeated. A
+    `DobotError` (e.g. a move that timed out) is retried only when `recover` is given: it must
+    leave the arm at rest at hover height, and if it raises, that error ends the run. Safety
+    violations (`WorkspaceError`) and `KeyboardInterrupt` are never retried.
+    Returns `(trial, error_mm, retries_used)`.
+    """
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+    if isinstance(retry_delay_s, bool) or not math.isfinite(retry_delay_s) or retry_delay_s < 0.0:
+        raise ValueError(f"retry_delay_s must be a finite number >= 0, got {retry_delay_s!r}")
+
+    attempt = 0
+    while True:
+        try:
+            trial, error = run_app_trial(
+                client,
+                frame,
+                corrector,
+                tapper,
+                log,
+                timeout,
+                target_resolver=target_resolver,
+            )
+            return trial, error, attempt
+        except WorkspaceError:
+            raise
+        except (TouchTimeout, DobotError) as error:
+            if attempt >= max_retries or (isinstance(error, DobotError) and recover is None):
+                raise
+            attempt += 1
+            if on_retry is not None:
+                on_retry(attempt, max_retries, error)
+            if isinstance(error, DobotError):
+                recover()
+            if retry_delay_s > 0.0:
+                sleep(retry_delay_s)
 
 
 def calibrate_via_app(
