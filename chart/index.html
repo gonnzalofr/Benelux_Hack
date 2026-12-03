@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tap Bench Accuracy</title>
+<style>
+  /* One dark, high-contrast look for a projector: readable from 3 m, no external assets. */
+  :root {
+    --bg: #0b0f14; --panel: #121821; --line: #233041; --fg: #e8eef5; --muted: #8a98a8;
+    --good: #3ddc97; --warn: #ffc857; --bad: #ff6b6b; --accent: #5ab0ff;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+  main { display: grid; grid-template-rows: auto 1fr auto; gap: 16px; height: 100%;
+    padding: 20px max(16px, 2.5vw); }
+  header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px 40px; }
+  .now { display: flex; flex-direction: column; min-width: 0; }
+  .label { font-size: clamp(12px, 1.2vw, 18px); letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); }
+  .big { font-size: clamp(64px, 11vw, 180px); font-weight: 700; line-height: .95;
+    font-variant-numeric: tabular-nums; }
+  .big small { font-size: .35em; font-weight: 600; color: var(--muted); margin-left: .15em; }
+  .stats { display: flex; flex-wrap: wrap; gap: 12px 36px; margin-left: auto; }
+  .stat b { display: block; font-size: clamp(28px, 3.6vw, 56px); font-variant-numeric: tabular-nums; }
+  .chart { position: relative; min-height: 0; background: var(--panel); border-radius: 10px;
+    border: 1px solid var(--line); }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+    color: var(--muted); font-size: clamp(12px, 1.1vw, 16px); }
+  .key span { margin-right: 18px; white-space: nowrap; }
+  .key i { display: inline-block; width: 14px; height: 4px; margin-right: 6px; vertical-align: middle; }
+  .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="now">
+      <span class="label">Last tap error</span>
+      <span class="big" id="last">–<small>mm</small></span>
+    </div>
+    <div class="stats">
+      <div class="stat"><span class="label">Taps</span><b id="taps">0</b></div>
+      <div class="stat"><span class="label">First 10</span><b id="start">–</b></div>
+      <div class="stat"><span class="label">Last 20</span><b id="recent">–</b></div>
+      <div class="stat"><span class="label">Improvement</span><b id="better">–</b></div>
+    </div>
+  </header>
+  <div class="chart"><canvas id="plot" aria-label="Error per tap in millimetres"></canvas></div>
+  <footer>
+    <div class="key">
+      <span><i style="background:var(--muted)"></i>each tap</span>
+      <span><i style="background:var(--accent)"></i>rolling mean (10 taps)</span>
+      <span><i style="background:var(--good)"></i>1 mm target</span>
+      <span><i style="background:var(--bad)"></i>bump detected</span>
+    </div>
+    <div id="status">Waiting for taps…</div>
+  </footer>
+</main>
+<script>
+// Data source: ?csv=<url> wins; on a Hugging Face Space, the public results dataset; else the
+// local chart server's /trials.csv (scripts/live_chart.py).
+const DATASET_CSV =
+  "https://huggingface.co/datasets/VitruvianHackathon/tap-bench-results/resolve/main/trials.csv";
+const params = new URLSearchParams(location.search);
+const CSV_URL = params.get("csv") ||
+  (location.hostname.endsWith("hf.space") ? DATASET_CSV : "trials.csv");
+const POLL_MS = Number(params.get("poll")) || (CSV_URL === "trials.csv" ? 500 : 15000);
+const ROLL = 10;          // taps in the rolling mean
+const TARGET_MM = 1.0;    // the line the arm should get under
+const BUMP_JUMP_MM = 2.0; // a tap this far above the rolling mean marks a bump
+
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+let errors = [];
+
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) return [];
+  const col = lines[0].split(",").indexOf("error_mm");
+  if (col < 0) throw new Error("no error_mm column");
+  return lines.slice(1).map((l) => Number(l.split(",")[col])).filter(Number.isFinite);
+}
+
+const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+const fmt = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
+const tone = (v) => (v < TARGET_MM ? "good" : v < 2 * TARGET_MM ? "warn" : "bad");
+
+function rolling(a) {
+  return a.map((_, i) => mean(a.slice(Math.max(0, i - ROLL + 1), i + 1)));
+}
+
+function bumps(a, roll) {
+  const marks = [];
+  for (let i = ROLL; i < a.length; i++) {
+    const last = marks[marks.length - 1];
+    if (a[i] - roll[i - 1] > BUMP_JUMP_MM && (last === undefined || i - last > ROLL)) marks.push(i);
+  }
+  return marks;
+}
+
+function updateStats() {
+  const n = errors.length;
+  $("taps").textContent = n;
+  if (!n) return;
+  const last = errors[n - 1];
+  $("last").innerHTML = `${fmt(last)}<small>mm</small>`;
+  $("last").className = `big ${tone(last)}`;
+  const start = mean(errors.slice(0, 10));
+  const recent = mean(errors.slice(-20));
+  $("start").textContent = fmt(start);
+  $("recent").textContent = fmt(recent);
+  $("recent").className = tone(recent);
+  $("better").textContent = n >= 20 ? `${Math.round((1 - recent / start) * 100)}%` : "–";
+}
+
+function draw() {
+  const canvas = $("plot");
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const pad = { l: 56, r: 20, t: 20, b: 36 };
+  const n = Math.max(errors.length, 20);
+  const yMax = Math.max(3, Math.ceil(Math.max(...errors, 0) + 0.5));
+  const X = (i) => pad.l + (i / Math.max(n - 1, 1)) * (w - pad.l - pad.r);
+  const Y = (v) => h - pad.b - (Math.min(v, yMax) / yMax) * (h - pad.t - pad.b);
+  const fontPx = Math.max(12, Math.min(18, w / 70));
+  g.font = `${fontPx}px Segoe UI, system-ui, sans-serif`;
+
+  // Grid and axis labels.
+  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.lineWidth = 1;
+  g.textAlign = "right"; g.textBaseline = "middle";
+  for (let v = 0; v <= yMax; v += yMax > 6 ? 2 : 1) {
+    g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke();
+    g.fillText(`${v} mm`, pad.l - 8, Y(v));
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  const step = Math.max(10, Math.ceil(n / 8 / 10) * 10);
+  for (let i = 0; i < n; i += step) g.fillText(String(i), X(i), h - pad.b + 8);
+
+  // 1 mm target line.
+  g.strokeStyle = css("--good"); g.setLineDash([8, 6]); g.lineWidth = 2;
+  g.beginPath(); g.moveTo(pad.l, Y(TARGET_MM)); g.lineTo(w - pad.r, Y(TARGET_MM)); g.stroke();
+  g.setLineDash([]);
+  if (!errors.length) return;
+
+  const roll = rolling(errors);
+  // Bump markers.
+  g.strokeStyle = css("--bad"); g.fillStyle = css("--bad"); g.lineWidth = 2;
+  g.textAlign = "left"; g.textBaseline = "top";
+  for (const i of bumps(errors, roll)) {
+    g.beginPath(); g.moveTo(X(i), pad.t); g.lineTo(X(i), h - pad.b); g.stroke();
+    g.fillText("bump", X(i) + 6, pad.t + 4);
+  }
+  // Every tap as a dot.
+  g.fillStyle = css("--muted");
+  const r = Math.max(2, Math.min(4, (w - pad.l - pad.r) / n / 2));
+  errors.forEach((v, i) => { g.beginPath(); g.arc(X(i), Y(v), r, 0, 2 * Math.PI); g.fill(); });
+  // Rolling mean.
+  g.strokeStyle = css("--accent"); g.lineWidth = 4; g.lineJoin = "round";
+  g.beginPath();
+  roll.forEach((v, i) => (i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v))));
+  g.stroke();
+}
+
+async function poll() {
+  try {
+    const sep = CSV_URL.includes("?") ? "&" : "?";
+    const res = await fetch(`${CSV_URL}${sep}t=${Date.now()}`, { cache: "no-store" });
+    if (res.status === 404) {
+      $("status").textContent = "Waiting for the first tap (no trials.csv yet)…";
+    } else if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    } else {
+      const next = parseCsv(await res.text());
+      if (next.length !== errors.length || next[next.length - 1] !== errors[errors.length - 1]) {
+        errors = next;
+        updateStats();
+        draw();
+      }
+      $("status").textContent = `Live · ${errors.length} taps · updated ${new Date().toLocaleTimeString()}`;
+    }
+  } catch (err) {
+    $("status").textContent = `Can't read the tap log (${err.message}); retrying…`;
+  }
+  setTimeout(poll, POLL_MS);
+}
+
+window.addEventListener("resize", draw);
+draw();
+poll();
+</script>
+</body>
+</html>
