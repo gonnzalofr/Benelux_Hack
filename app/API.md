@@ -8,8 +8,9 @@ same PR and tell the other person.
 
 - All target and touch positions are **normalised screen coordinates**: `x` and `y` from `0.0` to
   `1.0`, measured from the **top-left** corner of the tablet screen. `x` goes right, `y` goes down.
-- The page shows each photo stretched to fill the whole screen (`object-fit: fill`), so a grab point
-  in the photo and a point on the screen are the same thing.
+- The page shows each 16:10 photo fitted uniformly (`object-fit: contain`), so objects keep their
+  true proportions on every tablet (portrait or landscape) and circles never stretch into ovals.
+  The server maps the photo's grab point to the same uniform fit and rotation.
 - Pixels are only sent for debugging (`touch_px`, `screen_px`). Millimetres are Task A/C's job.
 - "Screen" means the page's **viewport** (`innerWidth` x `innerHeight` CSS px). It changes when
   Safari's address bar shows or hides, so run the page **full screen**, like the calibration board
@@ -40,13 +41,15 @@ same PR and tell the other person.
 ## Endpoints (server on the laptop, port 5000 by default)
 
 ### `GET /`
-Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
+Serves `app/static/index.html` (with `app/static/screen.js`). Open `http://LAPTOP-IP:5000/` on the
+tablet: it is the only URL the tablet needs (see "Screen mode" below).
 
 ### `GET /api/current`
 The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
-{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00"}
+{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00",
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
@@ -56,9 +59,40 @@ server restarts, so compare `run_id` too: a new `run_id` means a restart (the pa
 robot loop should ignore rows of other runs). Treat it as an opaque string.
 
 ### `POST /api/next`
-Starts a new trial: picks an object from `app/objects.json` and returns it in the same shape as
-`GET /api/current`. Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to
-choose the rotation instead of a random one (a number of degrees; anything else is HTTP 400).
+Starts a new trial: picks a random object from `app/objects.json` (never repeating the same object
+twice in a row when picking randomly) and returns it in the same shape as `GET /api/current`.
+Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead
+of a random one (a number of degrees; anything else is HTTP 400).
+
+### Scene: background and light
+Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
+```json
+"scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}
+```
+- `bg`: the table top the page draws behind the object. One of `plain`, `white`, `black`, `green`,
+  `wood`, `metal`, `cloth`, `concrete` (CSS in `index.html`, list in `BACKGROUNDS` in `server.py`).
+- `light_deg`: where the light comes from, clockwise from the top of the screen (0 = top,
+  90 = right, 180 = bottom, 270 = left), 0 to 360. The shadow falls on the opposite side.
+- `light`: light strength, 0 (dim, soft shadow) to 1 (bright, dark sharp shadow).
+
+The server picks a random scene for every `POST /api/next`. Set `APP_RANDOM_SCENE=0` in `.env`
+for a fixed scene (`plain`, light from 315°, strength 0.6). The `POST /api/next` body can choose
+any part: `{"bg": "metal", "light_deg": 90, "light": 1}`. A bad value answers HTTP 400 with a
+message. The target is never moved by the scene: only the look changes.
+
+### `GET /api/settings` and `POST /api/settings`: manual or random
+Settings say what every new trial uses. `null` (or `""`) means **random**; a value means **fixed**.
+```json
+{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0},
+ "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."]}
+```
+`POST` changes only the settings it names, e.g. `{"bg": "wood"}`, or `{"bg": null}` to make it
+random again; it answers like `GET`. A bad name or value answers HTTP 400 and changes nothing.
+They live on the server (reset when it restarts) and every `POST /api/next` uses them, so the robot
+loop needs no change. A value in the `POST /api/next` body still wins over the settings.
+
+On the page: the ⚙ button opens a panel to set them. In the address: `/?bg=wood&object=mug&light=0.8`
+sets those (others stay as it is); `/?random=1` puts everything back to random.
 
 ### Rotation
 The page turns the photo **clockwise by `angle` degrees around the screen centre** (CSS
@@ -68,10 +102,12 @@ default 180; set `APP_MAX_ANGLE=0` to turn rotation off; a value that is not a n
 `POST /api/next` answer HTTP 500 with a message). It is `0` when the object has no photo or
 before the page has sent its screen size.
 
-`aspect` is the screen width / height the target was turned for (`null` when `angle` is 0). If the
-page's screen later has another shape (reloaded, resized, address bar shown), the page squeezes the
-turned photo so its grab point still sits on `target`. `target` never changes during a trial, so
-the robot loop and the page always agree on it.
+`aspect` is the screen width / height the target was computed for (`null` before the page has sent
+its screen size). If the page's screen later has another shape (reloaded, resized, address bar
+shown), the page scales the photo around the turn so its grab point still sits on `target`. When a
+trial starts before the page has sent its screen size (`aspect` is `null` and `angle` is `0`), the
+page shifts the uniformly-fitted photo without stretching it so its grab point still sits on
+`target`. `target` never changes during a trial, so the robot loop and the page always agree on it.
 
 ### `POST /api/tap`
 Sent by the page on every touch.
@@ -107,19 +143,76 @@ sends the `run_id` of the trial it tapped.
 reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
 The page also ignores touches until the next target.
 
+**Not in app mode:** while the screen mode (below) is `board`, `latency` or `blank`, every tap is
+refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}` and
+nothing is saved or marked as tapped (the page doesn't send them either).
+
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
 Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for `?since=-1`.
+
+## Screen mode: one URL for everything on the tablet
+
+The tablet opens `http://LAPTOP-IP:5000/` **once** and is tapped once for full screen. After that,
+scripts switch what that same page shows, without a reload (so full screen is kept):
+
+| mode | the page shows | taps |
+|---|---|---|
+| `app` (default) | the tap app above | sent as trial taps |
+| `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
+| `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
+| `blank` | black | ignored |
+
+The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
+The board, clock and blank views live in `app/static/screen.js`, as a layer over the app. A
+`calibration` mode (the 4-corner one proposed below) may be added later.
+Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`)
+or from Python with `benelux_hack.screen.set_screen("board")`.
+
+### `GET /api/screen`
+```json
+{"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
+ "modes": ["app", "board", "latency", "blank"],
+ "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
+```
+The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
+the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
+tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
+view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
+`standalone` or `browser` as in "Full screen" above.
+
+### `POST /api/screen`
+Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
+`version` goes up by one on every POST, even for the same mode (e.g. to redraw the board). An
+unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not saved: a server
+restart starts in `app`.
+
+### `GET /board.png?w=&h=`
+The board image for a viewport of `w` x `h` **physical** pixels (`200..8192` per side, up to
+36M pixels total, square >= 10 px), white around a board
+centred on it; pixel pitch from `TABLET_PPI` (`.env`, default 264). Header `X-Square-Mm`: the
+square size. With `save=1` plus `css_w`, `css_h`, `dpr` and `display` it also writes
+`results/board.json` exactly like `scripts/board_server.py` (`screen_px`, `mm_per_px`, `squares`,
+`margin_px`, `marker_ratio`, `square_mm`, `css_px`, `device_pixel_ratio`, `display`, `fullscreen`,
+`client`, `saved_at`). The page sends `save=1` only after it was tapped (it is the tablet), so a
+laptop tab showing the board saves nothing. Needs OpenCV (HTTP 500 with a message without it).
+
+### `GET /time` and `GET /api/latency_markers`
+`/time` is the laptop clock, `{"ms": 1796308701048.08}` (ms since the epoch); the clock view syncs
+to it over several requests and keeps the one with the shortest round trip.
+`/api/latency_markers` is `{"slot_ms": 100, "n": 50, "bits": [...]}`: each id's `DICT_4X4_50`
+marker as rows of 0/1 with its border, 1 = white (`src/benelux_hack/latency.py`).
 
 ## `results/taps.csv` (gitignored)
 
 One row per tap, columns in this order:
 
-`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, run_id`
+`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, run_id, bg, light_deg, light`
 
 `angle_deg` is the photo rotation of that trial. `run_id` is the tap's server run (the `run_id`
 sent with the tap, or this server's `run_id` when omitted; see `GET /api/current`), so rows with
-the same `trial_id` from different runs can be told apart.
+the same `trial_id` from different runs can be told apart. `bg`, `light_deg` and `light` are its
+scene (see "Scene" above; empty for trial 0 or unknown trials).
 New columns are only ever added at the end. If `taps.csv` has other columns (written by an
 older server), the server renames it to `taps-old-<date>-<time>.csv` (before the next trial or tap)
 and starts a new file.

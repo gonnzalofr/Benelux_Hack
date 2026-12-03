@@ -1,0 +1,25 @@
+{
+  "$schema": "https://wendy.dev/schemas/wendy.json",
+  "appId": "dobot-service",
+  "platform": "linux/arm64",
+  "version": "0.1.0",
+  "language": "python",
+  "entitlements": [
+    { "type": "network", "mode": "host" },
+    { "type": "http", "port": 8070 },
+    { "type": "serial", "device": "ttyACM0" }
+  ],
+  "readiness": {
+    "tcpSocket": { "port": 8070 },
+    "timeoutSeconds": 30
+  },
+  "env": {
+    "DOBOT_PORT": "/dev/ttyACM0",
+    "DOBOT_SERVICE_HOST": "${DOBOT_SERVICE_HOST}",
+    "DOBOT_SERVICE_PORT": "8070",
+    "DOBOT_API_TOKEN": "${DOBOT_API_TOKEN}",
+    "DOBOT_TABLET_Z": "${DOBOT_TABLET_Z}",
+    "DOBOT_PRESS_MM": "${DOBOT_PRESS_MM}",
+    "DOBOT_HOVER_MM": "${DOBOT_HOVER_MM}"
+  }
+}

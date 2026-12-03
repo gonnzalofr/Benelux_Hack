@@ -71,13 +71,38 @@
   .screen { position: relative; flex: 1 1 0; min-height: 90px; max-width: 100%; align-self: center;
     aspect-ratio: 1.6; overflow: hidden; border-radius: 10px;
     background: #0b0c0e; border: 1px solid var(--border-strong); }
-  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+  /* Tablet table-top backgrounds from app/static/index.html (shown when taps.csv logs bg). */
+  .screen.bg-plain    { background: radial-gradient(circle at 50% 45%, #f4f1ec 0%, #dcd6cc 100%); }
+  .screen.bg-white    { background: #fafafa; }
+  .screen.bg-black    { background: #161616; }
+  .screen.bg-green    { background: #2f7a4f; }
+  .screen.bg-wood     { background:
+    repeating-linear-gradient(91deg, rgba(60, 30, 10, .10) 0 1px, transparent 1px 7px),
+    repeating-linear-gradient(89deg, #b5814c 0 22px, #a8733f 22px 36px, #bf8b55 36px 60px); }
+  .screen.bg-metal    { background:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, .10) 0 1px, rgba(0, 0, 0, .05) 1px 3px),
+    linear-gradient(135deg, #9aa0a6, #d9dcdf 45%, #8b9096); }
+  .screen.bg-cloth    { background:
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, .13) 0 2px, transparent 2px 6px),
+    repeating-linear-gradient(-45deg, rgba(0, 0, 0, .14) 0 2px, transparent 2px 6px),
+    #3d5d8f; }
+  .screen.bg-concrete { background:
+    radial-gradient(rgba(0, 0, 0, .13) 1px, transparent 1.6px) 0 0 / 7px 7px,
+    radial-gradient(rgba(255, 255, 255, .18) 1px, transparent 1.6px) 3px 4px / 11px 11px,
+    linear-gradient(160deg, #b0ada8, #96938e); }
+  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
     transform-origin: 50% 50%; }
+  .screen .light { position: absolute; inset: 0; pointer-events: none; }
   .mark { position: absolute; border-radius: 50%; transform: translate(-50%, -50%);
     pointer-events: none; }
   .mark.ring { width: 16px; height: 16px; border: 2px solid var(--good);
     box-shadow: 0 0 10px rgba(64, 181, 127, .7); }
   .mark.hit { width: 8px; height: 8px; background: var(--bad); box-shadow: 0 0 0 2px #0b0c0e; }
+  /* Crisp edge on textured/light/green table tops so target and tap stay readable on any scene. */
+  .screen.has-bg .mark.ring { border-color: #00c853;
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .92), inset 0 0 0 1px rgba(255, 255, 255, .7),
+      0 0 8px rgba(0, 0, 0, .45); }
+  .screen.has-bg .mark.hit { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .92); }
   .object-key { display: flex; gap: 12px; color: var(--text-3); font-size: clamp(11px, .9vw, 13px); }
   .object-key span { display: inline-flex; align-items: center; gap: 6px; }
   .object-key .mark { position: static; transform: none; display: inline-block; }
@@ -198,6 +223,7 @@
       <div class="object-name"><b id="objName">–</b><span id="objMeta"></span></div>
       <div class="screen" id="screen" role="img" aria-label="The last target and tap on the tablet">
         <img id="objImg" alt="" hidden>
+        <div class="light" id="objLight" aria-hidden="true"></div>
         <i class="mark ring" id="ringMark"></i><i class="mark hit" id="hitMark"></i>
       </div>
     </article>
@@ -299,6 +325,11 @@ function parseCsv(text) {
   };
 }
 
+// Known tablet backgrounds (app/server.py BACKGROUNDS); anything else falls back to dark.
+const BACKGROUNDS = new Set([
+  "plain", "white", "black", "green", "wood", "metal", "cloth", "concrete",
+]);
+
 // The tablet app's log: one row per saved touch. The app appends across runs and a restarted app
 // counts trial_id from 1 again, so we keep every row per trial_id and match by timestamp.
 function parseTaps(text) {
@@ -312,14 +343,19 @@ function parseTaps(text) {
     const c = line.split(",");
     const id = num(at(c, "trial_id"));
     if (c.length < head.length || !(id > 0) || !at(c, "object")) continue;
+    const bg = (at(c, "bg") || "").trim();
+    const rawAngle = num(at(c, "angle_deg"));
     const rows = byTrial.get(id) ?? [];
     rows.push({
       object: at(c, "object"),
-      angle: num(at(c, "angle_deg")) || 0,
+      angle: Number.isFinite(rawAngle) ? rawAngle : 0,
       target: [num(at(c, "target_x")), num(at(c, "target_y"))],
       touch: [num(at(c, "touch_x")), num(at(c, "touch_y"))],
       aspect: num(at(c, "screen_w")) / num(at(c, "screen_h")),
       at: Date.parse(at(c, "server_time")) / 1000, // NaN if missing
+      bg: BACKGROUNDS.has(bg) ? bg : null,
+      lightDeg: num(at(c, "light_deg")),
+      light: num(at(c, "light")),
     });
     byTrial.set(id, rows);
   }
@@ -359,13 +395,39 @@ function updateReplay() {
   $("replay").hidden = !tap;
   if (!tap) return;
   $("objName").textContent = tap.object;
-  $("objMeta").textContent = tap.angle ? `turned ${Math.round(tap.angle)}°` : "";
-  $("screen").style.aspectRatio = Number.isFinite(tap.aspect) && tap.aspect > 0 ? tap.aspect : 1.6;
+  const meta = [];
+  if (tap.angle) meta.push(`turned ${Math.round(tap.angle)}°`);
+  if (tap.bg) meta.push(tap.bg);
+  $("objMeta").textContent = meta.join(" · ");
+  const screen = $("screen");
+  screen.className = tap.bg ? `screen has-bg bg-${tap.bg}` : "screen";
+  screen.style.aspectRatio = Number.isFinite(tap.aspect) && tap.aspect > 0 ? tap.aspect : 1.6;
   const file = pictures[tap.object];
   const img = $("objImg");
   img.hidden = !file;
   if (file && img.getAttribute("src") !== `images/${file}`) img.src = `images/${file}`;
   img.style.transform = `scale(${ZOOM}) rotate(${tap.angle}deg)`;
+  if (Number.isFinite(tap.lightDeg) && Number.isFinite(tap.light)) {
+    const a = (tap.lightDeg * Math.PI) / 180;
+    const strength = Math.min(1, Math.max(0, tap.light));
+    const lampX = 50 + 60 * Math.sin(a), lampY = 50 - 60 * Math.cos(a);
+    $("objLight").style.background =
+      `radial-gradient(circle at ${lampX.toFixed(1)}% ${lampY.toFixed(1)}%, `
+      + `rgba(255,250,235,${(0.35 * strength).toFixed(2)}) 0%, `
+      + `rgba(0,0,0,0) 45%, `
+      + `rgba(0,0,0,${(0.45 * (1 - strength) + 0.1).toFixed(2)}) 110%)`;
+    // Shadow falls opposite the lamp; turn it back by tap.angle because CSS applies filter before
+    // transform (matching app/static/index.html), scaled down for this thumbnail.
+    const s = a - (tap.angle * Math.PI) / 180;
+    const dx = -Math.sin(s) * 5, dy = Math.cos(s) * 5;
+    const blur = 5 - 2.5 * strength;
+    const darkness = 0.15 + 0.45 * strength;
+    img.style.filter = `drop-shadow(${dx.toFixed(1)}px ${dy.toFixed(1)}px `
+      + `${blur.toFixed(1)}px rgba(0,0,0,${darkness.toFixed(2)}))`;
+  } else {
+    $("objLight").style.background = "";
+    img.style.filter = "";
+  }
   for (const [id, [x, y]] of [["ringMark", tap.target], ["hitMark", tap.touch]]) {
     $(id).hidden = !(Number.isFinite(x) && Number.isFinite(y));
     $(id).style.left = `${zoomed(x)}%`;

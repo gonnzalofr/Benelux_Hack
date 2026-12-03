@@ -13,29 +13,78 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>Grasp test bench</title>
   <style>
-    html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #eee;
+    html, body { margin: 0; height: 100%; overflow: hidden; color: #333;
                  font-family: sans-serif; touch-action: none; user-select: none; }
+    /* Backgrounds ("table tops"). The server picks one per trial (scene.bg) and the page puts
+       the class bg-<name> on <body>. Textures are drawn with CSS gradients: no image files. */
+    .bg-plain    { background: radial-gradient(circle at 50% 45%, #f4f1ec 0%, #dcd6cc 100%); }
+    .bg-white    { background: #fafafa; }
+    .bg-black    { background: #161616; }
+    .bg-green    { background: #2f7a4f; }  /* like a cutting mat */
+    .bg-wood     { background:
+                     repeating-linear-gradient(91deg, rgba(60,30,10,.10) 0 2px, transparent 2px 17px),
+                     repeating-linear-gradient(89deg, #b5814c 0 60px, #a8733f 60px 95px, #bf8b55 95px 160px); }
+    .bg-metal    { background:
+                     repeating-linear-gradient(0deg, rgba(255,255,255,.10) 0 1px, rgba(0,0,0,.05) 1px 3px),
+                     linear-gradient(135deg, #9aa0a6, #d9dcdf 45%, #8b9096); }
+    .bg-cloth    { background:
+                     repeating-linear-gradient(45deg, rgba(255,255,255,.13) 0 2px, transparent 2px 6px),
+                     repeating-linear-gradient(-45deg, rgba(0,0,0,.14) 0 2px, transparent 2px 6px),
+                     #3d5d8f; }  /* blue denim */
+    .bg-concrete { background:
+                     radial-gradient(rgba(0,0,0,.13) 1px, transparent 1.6px) 0 0 / 7px 7px,
+                     radial-gradient(rgba(255,255,255,.18) 1px, transparent 1.6px) 3px 4px / 11px 11px,
+                     linear-gradient(160deg, #b0ada8, #96938e); }
     /* The stage fills the whole screen. Photo, target and touch dots sit on top of it. */
     #stage { position: fixed; inset: 0; }
-    /* object-fit: fill stretches the photo to the screen, so photo coords = screen coords.
-       The server may turn the photo by an angle; it turns around the screen centre. */
-    #photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+    /* object-fit: contain keeps the 16:10 SVG's true proportions on every tablet (portrait or
+       landscape), never stretching circles into ovals; turns around the screen centre. */
+    #photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
              transform-origin: 50% 50%; }
+    /* The light: brighter near the lamp, darker far away. Drawn over the photo, under the ring.
+       pointer-events: none lets touches go through it. */
+    #light { position: absolute; inset: 0; pointer-events: none; }
     #label { position: absolute; top: 40%; width: 100%; text-align: center; font-size: 6vw; opacity: .4; }
     .dot { position: absolute; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
-    #target { width: 40px; height: 40px; border: 4px solid #0f0; box-sizing: border-box; }
+    /* Green ring with a thin white edge, easy to see on light and dark objects. */
+    #target { width: 40px; height: 40px; border: 4px solid #00c853; box-sizing: border-box;
+              box-shadow: 0 0 0 2px #fff, inset 0 0 0 2px #fff; }
     .touch { width: 14px; height: 14px; background: #f33; }
-    #status { position: absolute; left: 8px; bottom: 8px; font-size: 14px; opacity: .8; }
-    #controls { position: absolute; right: 8px; top: 8px; font-size: 14px; }
-    /* Small grey line: viewport size, pixel ratio, full screen or not. Compare it with the
+    /* Small white pills so the text is readable on every background. */
+    #status, #controls { position: absolute; font-size: 14px; padding: 3px 8px; border-radius: 8px;
+                         background: rgba(255,255,255,.75); color: #222; }
+    #status { left: 8px; bottom: 8px; }
+    #controls { right: 8px; top: 8px; }
+    #gear { margin-left: 8px; font-size: 18px; border: none; background: none; cursor: pointer; }
+    /* Settings panel: opened with the gear button. Each setting is "random" or a chosen value. */
+    #panel { position: absolute; right: 8px; top: 44px; width: 290px; padding: 12px 14px;
+             border-radius: 12px; background: rgba(255,255,255,.95); color: #222; font-size: 14px;
+             box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+    #panel h3 { margin: 0 0 8px; font-size: 16px; }
+    #panel .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    #panel .row > span { width: 92px; }
+    #panel select, #panel input[type=range] { flex: 1; }
+    #panel output { width: 40px; text-align: right; }
+    #panel .buttons { display: flex; gap: 8px; margin-top: 12px; }
+    #panel button { flex: 1; padding: 6px; border-radius: 8px; border: 1px solid #999; background: #f4f4f4; }
+    #panel .note { font-size: 12px; color: #666; margin-top: 8px; }
+    /* Small pill: viewport size, pixel ratio, full screen or not. Compare it with the
        calibration board page: both must show the same numbers. */
-    #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #888;
+    #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #333;
+                background: rgba(255,255,255,.65); padding: 2px 6px; border-radius: 6px;
                 pointer-events: none; }
+    /* Screen modes (screen.js): board, latency clock or blank cover the whole app. */
+    #screenLayer { position: fixed; inset: 0; z-index: 10; background: #fff; overflow: hidden; }
+    #screenLayer.blank { background: #000; }
+    #boardImg, #clock { position: fixed; left: 0; top: 0; image-rendering: pixelated; }
+    #boardHint, #clockInfo { position: fixed; bottom: 4px; left: 8px; font: 13px system-ui;
+                             color: #555; background: #fff; }
   </style>
 </head>
-<body>
-  <div id="stage">
+<body class="bg-plain">
+  <div id="stage" class="bg-plain">
     <img id="photo" alt="" hidden>
+    <div id="light"></div>
     <div id="label"></div>
     <div id="target" class="dot" hidden></div>
   </div>
@@ -45,6 +94,39 @@
     <!-- Finger mode: the page asks for targets itself (testing without the robot).
          Off by default so it never steals the robot loop's trials. Open /?finger=1 to start with it on. -->
     <label><input type="checkbox" id="fingerMode"> finger mode</label>
+    <button id="gear" title="Settings">⚙</button>
+  </div>
+
+  <!-- Settings: choose the object, background and light yourself, or leave them on "random".
+       Saved on the server, so the robot loop uses them too. Same as POST /api/settings (API.md). -->
+  <div id="panel" hidden>
+    <h3>Settings</h3>
+    <div class="row"><span>Object</span><select id="setObject"></select></div>
+    <div class="row"><span>Background</span><select id="setBg"></select></div>
+    <!-- Sliders: tick "random" to let the server choose, untick to use the slider. -->
+    <div class="row"><span>Light from</span>
+      <label><input type="checkbox" id="rndLightDeg" checked> random</label></div>
+    <div class="row"><input type="range" id="setLightDeg" min="0" max="360" value="315">
+      <output id="outLightDeg">315°</output></div>
+    <div class="row"><span>Light strength</span>
+      <label><input type="checkbox" id="rndLight" checked> random</label></div>
+    <div class="row"><input type="range" id="setLight" min="0" max="100" value="60">
+      <output id="outLight">60%</output></div>
+    <div class="row"><span>Turn object</span>
+      <label><input type="checkbox" id="rndAngle" checked> random</label></div>
+    <div class="row"><input type="range" id="setAngle" min="-180" max="180" value="0">
+      <output id="outAngle">0°</output></div>
+    <div class="buttons">
+      <button id="allRandom">All random</button>
+      <button id="apply"><b>Apply</b></button>
+    </div>
+    <div class="note">Used from the next target. In finger mode, Apply shows a new target right away.</div>
+  </div>
+  <!-- Screen mode layer: scripts switch the tablet to the calibration board, the latency clock
+       or a blank screen (POST /api/screen, see app/API.md). Hidden in "app" mode. -->
+  <div id="screenLayer" hidden>
+    <div id="boardView" hidden><img id="boardImg" alt="ChArUco board"><div id="boardHint"></div></div>
+    <div id="clockView" hidden><canvas id="clock"></canvas><div id="clockInfo">syncing</div></div>
   </div>
 
   <script>
@@ -102,15 +184,75 @@
       }
     }
 
-    // Turn the photo clockwise by the server's angle; the server turned the grab point the same way,
-    // for the screen shape in trial.aspect. If this screen now has another shape (page reloaded or
-    // resized), squeeze sideways by k around the turn so the grab point still lands on the target:
-    // the photo looks a little skewed, but the green ring stays on its grab point.
+    const PHOTO_ASPECT = 1.6;  // all object SVGs use viewBox="0 0 1600 1000" (16:10)
+    const BACKGROUNDS = new Set([
+      "plain", "white", "black", "green", "wood", "metal", "cloth", "concrete",
+    ]);
+
+    // Turn the uniformly-fitted photo clockwise by the server's angle around the screen centre.
+    // On the screen shape in trial.aspect this is a pure unstretched rotation (k = r = 1). If the
+    // viewport changed mid-trial (resized or rotated), scale around the turn so the grab point
+    // still stays under the green ring. If the trial started before the page reported its screen
+    // size (trial.aspect is null, angle is 0), shift the uniformly-fitted photo without stretching
+    // it so the grab point still lands on trial.target.
     function placePhoto() {
-      const angle = trial.angle || 0;
-      const k = trial.aspect ? (window.innerWidth / window.innerHeight) / trial.aspect : 1;
+      if (!window.innerWidth || !window.innerHeight) return;
+      const angle = Number.isFinite(Number(trial.angle)) ? Number(trial.angle) : 0;
+      const now = window.innerWidth / window.innerHeight;
+      if (!trial.aspect) {
+        if (!trial.target) {
+          $("photo").style.transform = "";
+          return;
+        }
+        const scale = Math.min(now / PHOTO_ASPECT, 1);
+        const fitW = (PHOTO_ASPECT * scale) / now;
+        const fitH = scale;
+        const dx = (trial.target.x - 0.5) * (1 - fitW) * 100;
+        const dy = (trial.target.y - 0.5) * (1 - fitH) * 100;
+        $("photo").style.transform =
+          "translate(" + dx.toFixed(4) + "%, " + dy.toFixed(4) + "%)";
+        return;
+      }
+      const made = trial.aspect;
+      const k = now / made;
+      const r = Math.min(made / PHOTO_ASPECT, 1) / Math.min(now / PHOTO_ASPECT, 1);
       $("photo").style.transform =
-        "scale(" + k + ", 1) rotate(" + angle + "deg) scale(" + 1 / k + ", 1)";
+        "scale(" + (k * r).toFixed(5) + ", " + r.toFixed(5) + ") rotate(" + angle + "deg)";
+    }
+
+    // Draw the scene: background texture, light glow and the object's shadow.
+    // light_deg = where the light comes from, clockwise from the top of the screen
+    // (0 = top, 90 = right, 180 = bottom, 270 = left). light = strength from 0 (dim) to 1 (bright).
+    function drawScene() {
+      const scene = trial.scene || { bg: "plain", light_deg: 315, light: 0.6 };
+      const bg = BACKGROUNDS.has(scene.bg) ? scene.bg : "plain";
+      document.body.className = "bg-" + bg;
+      $("stage").className = "bg-" + bg;
+
+      const lightDeg = Number.isFinite(Number(scene.light_deg)) ? Number(scene.light_deg) : 315;
+      const a = lightDeg * Math.PI / 180;
+      const strength = Number.isFinite(Number(scene.light))
+        ? Math.min(1, Math.max(0, Number(scene.light))) : 0.6;
+
+      // Glow: centred on the lamp's side of the screen, fading to shade on the far side.
+      const lampX = 50 + 60 * Math.sin(a), lampY = 50 - 60 * Math.cos(a);  // in % of the screen
+      $("light").style.background = "radial-gradient(circle at "
+        + lampX.toFixed(1) + "% " + lampY.toFixed(1) + "%, "
+        + "rgba(255,250,235," + (0.35 * strength).toFixed(2) + ") 0%, "
+        + "rgba(0,0,0,0) 45%, "
+        + "rgba(0,0,0," + (0.45 * (1 - strength) + 0.1).toFixed(2) + ") 110%)";
+
+      // Shadow: falls on the side away from the lamp. A brighter light gives a darker, sharper
+      // shadow. The photo is turned by trial.angle and CSS draws its shadow before turning it,
+      // so we turn the shadow direction back by the same angle to keep it fixed on the screen.
+      const angle = Number.isFinite(Number(trial.angle)) ? Number(trial.angle) : 0;
+      const s = a - angle * Math.PI / 180;
+      const length = 28;  // px
+      const dx = -Math.sin(s) * length, dy = Math.cos(s) * length;
+      const blur = 18 - 10 * strength;
+      const darkness = 0.15 + 0.45 * strength;
+      $("photo").style.filter = "drop-shadow(" + dx.toFixed(1) + "px " + dy.toFixed(1) + "px "
+        + blur.toFixed(1) + "px rgba(0,0,0," + darkness.toFixed(2) + "))";
     }
 
     // Draw the current trial: photo (or the object name) and the green target ring.
@@ -118,6 +260,7 @@
       $("photo").hidden = !trial.image;
       if (trial.image) $("photo").src = trial.image;
       placePhoto();
+      drawScene();
       $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
       $("target").hidden = !trial.target;
       if (trial.target) {
@@ -144,7 +287,9 @@
         // A new trial, or the server restarted (new run_id: its trial ids start again at 1).
         if (data.trial_id !== trial.trial_id || data.run_id !== trial.run_id) { trial = data; draw(); }
         $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "")
-          + (trial.angle ? " · " + Math.round(trial.angle) + "°" : "");
+          + (trial.angle ? " · " + Math.round(trial.angle) + "°" : "")
+          + (trial.scene ? " · " + trial.scene.bg + " · light " + Math.round(trial.scene.light_deg)
+             + "° " + Math.round(trial.scene.light * 100) + "%" : "");
       } catch (e) {
         $("status").textContent = "server not reachable";
       } finally {
@@ -156,6 +301,8 @@
     async function onTouch(ev) {
       // Not full screen yet: this first tap only goes full screen (enterFullscreen, on "click").
       if (!fullscreenAsked && displayMode() === "browser") return;
+      // The board, latency clock or blank screen is showing: not a trial tap (screen.js).
+      if (window.currentScreenMode && window.currentScreenMode() !== "app") return;
       // One tap per trial (see API.md): skip double taps and taps before a target is shown.
       if (tapped || !trial.target) return;
       tapped = true;
@@ -217,6 +364,142 @@
       }
     }
 
+    // ---------- Settings panel ----------
+
+    // Last settings returned by the server, plus which settings the user has edited in the panel.
+    // Sending only edited settings on Apply keeps untouched server values (such as a fixed angle
+    // outside the slider's -180..180 range, e.g. /?angle=270) from being silently replaced.
+    let savedSettings = { object: null, bg: null, light_deg: null, light: null, angle: null };
+    const dirtySettings = new Set();
+    const CONTROL_TO_SETTING = {
+      setObject: "object",
+      setBg: "bg",
+      rndLightDeg: "light_deg",
+      setLightDeg: "light_deg",
+      rndLight: "light",
+      setLight: "light",
+      rndAngle: "angle",
+      setAngle: "angle",
+    };
+
+    // Map any angle in degrees onto the slider's -180..180 range (same rotation on screen).
+    function wrapAngle(deg) {
+      const wrapped = ((deg + 180) % 360 + 360) % 360 - 180;
+      return wrapped === -180 && deg > 0 ? 180 : wrapped;
+    }
+
+    // Show the server's settings in the panel. `reply` is what /api/settings sends back.
+    function showSettings(reply) {
+      const fill = (select, names, value) => {
+        const opts = [Object.assign(document.createElement("option"), { value: "", textContent: "random" })];
+        for (const n of names) {
+          opts.push(Object.assign(document.createElement("option"), { value: n, textContent: n }));
+        }
+        select.replaceChildren(...opts);
+        select.value = value || "";
+      };
+      const set = reply.settings;
+      savedSettings = Object.assign({}, set);
+      dirtySettings.clear();
+      fill($("setObject"), reply.objects, set.object);
+      fill($("setBg"), reply.backgrounds, set.bg);
+      // For each slider: ticked "random" when the setting is empty, else move the slider to it.
+      const slider = (key, box, range, scale, normalize) => {
+        $(box).checked = set[key] === null;
+        if (set[key] !== null) {
+          const val = normalize ? normalize(set[key]) : set[key];
+          $(range).value = Math.round(val * scale);
+        }
+      };
+      slider("light_deg", "rndLightDeg", "setLightDeg", 1);
+      slider("light", "rndLight", "setLight", 100);
+      slider("angle", "rndAngle", "setAngle", 1, wrapAngle);
+      updateSliderLabels();
+    }
+
+    // The little numbers next to the sliders, and grey out sliders that are on "random".
+    function updateSliderLabels() {
+      const shown = (key, box, range, scale) => {
+        if (!$(box).checked && !dirtySettings.has(key) && savedSettings[key] !== null) {
+          return scale === 1 ? savedSettings[key] : Math.round(savedSettings[key] * scale);
+        }
+        return $(range).value;
+      };
+      $("outLightDeg").textContent = shown("light_deg", "rndLightDeg", "setLightDeg", 1) + "°";
+      $("outLight").textContent = shown("light", "rndLight", "setLight", 100) + "%";
+      $("outAngle").textContent = shown("angle", "rndAngle", "setAngle", 1) + "°";
+      $("setLightDeg").disabled = $("rndLightDeg").checked;
+      $("setLight").disabled = $("rndLight").checked;
+      $("setAngle").disabled = $("rndAngle").checked;
+    }
+
+    // Remember which setting the user edited in the panel, then refresh the slider readouts.
+    function onPanelEdit(ev) {
+      const key = ev && ev.target && CONTROL_TO_SETTING[ev.target.id];
+      if (key) dirtySettings.add(key);
+      updateSliderLabels();
+    }
+
+    // Send settings to the server. null = random. Returns true when saved.
+    async function saveSettings(values, startNow = true) {
+      try {
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(values),
+        });
+        const reply = await res.json();
+        if (!res.ok) { $("status").textContent = "settings not saved: " + reply.message; return false; }
+        showSettings(reply);
+        if (startNow && $("fingerMode").checked) { await startTrial(); poll(); }  // show right away
+        return true;
+      } catch (e) {
+        $("status").textContent = "settings not saved: server not reachable";
+        return false;
+      }
+    }
+
+    // Only the settings the user edited in the panel (untouched server values stay as they are).
+    function panelValues() {
+      const all = {
+        object: $("setObject").value || null,
+        bg: $("setBg").value || null,
+        light_deg: $("rndLightDeg").checked ? null : Number($("setLightDeg").value),
+        light: $("rndLight").checked ? null : Number($("setLight").value) / 100,
+        angle: $("rndAngle").checked ? null : Number($("setAngle").value),
+      };
+      const changed = {};
+      for (const key of dirtySettings) changed[key] = all[key];
+      return changed;
+    }
+
+    $("gear").addEventListener("click", () => { $("panel").hidden = !$("panel").hidden; });
+    $("panel").addEventListener("input", onPanelEdit);
+    $("panel").addEventListener("change", onPanelEdit);
+    $("apply").addEventListener("click", () => saveSettings(panelValues()));
+    $("allRandom").addEventListener("click", () =>
+      saveSettings({ object: null, bg: null, light_deg: null, light: null, angle: null }));
+
+    // Settings can also come from the address, for scripted runs, e.g.
+    //   /?bg=wood&object=mug&light_deg=90&light=0.8&angle=0     (anything not named stays as it is)
+    //   /?random=1                                               (everything back to random)
+    async function loadSettings() {
+      const params = new URLSearchParams(location.search);
+      const fromUrl = {};
+      if (params.get("random") === "1") {
+        Object.assign(fromUrl, { object: null, bg: null, light_deg: null, light: null, angle: null });
+      }
+      for (const key of ["object", "bg", "light_deg", "light", "angle"]) {
+        if (params.has(key)) fromUrl[key] = params.get(key);
+      }
+      try {
+        if (Object.keys(fromUrl).length) return await saveSettings(fromUrl, false);
+        const res = await fetch("/api/settings");
+        if (res.ok) showSettings(await res.json());
+      } catch (e) { /* server not up yet: the panel stays empty until reload */ }
+      return false;
+    }
+
     $("stage").addEventListener("pointerdown", onTouch);
     $("stage").addEventListener("click", enterFullscreen);
     const onViewportChange = () => { placePhoto(); showViewport(); };
@@ -224,9 +507,19 @@
     document.addEventListener("fullscreenchange", onViewportChange);
     document.addEventListener("webkitfullscreenchange", onViewportChange);
     showViewport();
-    setInterval(poll, 300);
-    poll();
+    // Apply URL settings before the first poll so finger mode reports screen size and uses them.
+    (async () => {
+      const urlSaved = await loadSettings();
+      await poll();
+      if (urlSaved && $("fingerMode").checked && trial.trial_id > 0) {
+        await startTrial();
+        await poll();
+      }
+      setInterval(poll, 300);
+    })();
     // TODO (Tuana): bigger photos, a nicer target marker.
   </script>
+  <!-- Screen modes (board / latency / blank), switched by the server: see screen.js. -->
+  <script src="/static/screen.js"></script>
 </body>
 </html>

@@ -1,4 +1,9 @@
 import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -169,3 +174,84 @@ def test_log_without_error_column_exits_clearly(push, tmp_path):
     path.write_bytes(b"trial_id,x\n0,1\n")
     with pytest.raises(SystemExit, match="no error_mm column"):
         push.run_stats(path)
+
+
+def test_chart_parse_taps_handles_scenes_legacy_logs_and_bad_values():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (SCRIPTS.parent / "chart" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert match, "no inline <script> found in chart/index.html"
+    chart_script = match.group(1)
+
+    runner = r"""
+const vm = require("vm");
+const makeEl = () => ({
+  hidden: false, textContent: "", className: "", style: {}, firstChild: { textContent: "" },
+  clientWidth: 800, clientHeight: 400, width: 800, height: 400,
+  addEventListener() {}, replaceChildren() {}, getAttribute: () => null,
+  getContext: () => ({
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillText() {}, setLineDash() {}, arc() {}, fill() {}, save() {}, restore() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }),
+});
+const els = {};
+const ctx = vm.createContext({
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: {
+    documentElement: {},
+    getElementById: (id) => (els[id] ||= makeEl()),
+    createElement: makeEl,
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  location: { search: "", hostname: "127.0.0.1" },
+  URLSearchParams,
+  fetch: async () => ({ ok: false, status: 404 }),
+  setTimeout: () => 0,
+  clearTimeout: () => 0,
+  AbortController,
+  Number, Math, Set, Map, Date, Object, Array, JSON, Error,
+});
+vm.runInContext(process.env.CHART_SCRIPT, ctx);
+const res = vm.runInContext(`(() => {
+  const withScene = [
+    "trial_id,object,target_x,target_y,touch_x,touch_y,dx,dy,dist,touch_px_x,touch_px_y,screen_w,screen_h,server_time,angle_deg,run_id,bg,light_deg,light",
+    "1,mug,0.5,0.5,0.51,0.49,0.01,-0.01,0.014,600,400,1180,820,2026-12-03T15:00:00Z,35.5,r1,wood,120.5,0.74",
+    "2,key,0.5,0.5,0.5,0.5,0,0,0,600,400,1180,820,2026-12-03T15:00:01Z,Infinity,r1,bad_bg,90,0.5",
+  ].join("\\n");
+  const m1 = parseTaps(withScene);
+  const legacy = [
+    "trial_id,object,target_x,target_y,touch_x,touch_y,dx,dy,dist,touch_px_x,touch_px_y,screen_w,screen_h,server_time,angle_deg,run_id",
+    "1,pen,0.44,0.54,0.44,0.54,0,0,0,500,440,1180,820,2026-12-03T15:00:00Z,15,r1",
+  ].join("\\n");
+  const m2 = parseTaps(legacy);
+  return {
+    row1: m1.get(1)[0],
+    row2: m1.get(2)[0],
+    legacy: m2.get(1)[0],
+    legacyLightNaN: Number.isNaN(m2.get(1)[0].light) && Number.isNaN(m2.get(1)[0].lightDeg),
+  };
+})()`, ctx);
+process.stdout.write(JSON.stringify(res));
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "CHART_SCRIPT": chart_script},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    data = json.loads(proc.stdout)
+    assert data["row1"]["bg"] == "wood"
+    assert data["row1"]["lightDeg"] == pytest.approx(120.5)
+    assert data["row1"]["light"] == pytest.approx(0.74)
+    assert data["row1"]["angle"] == pytest.approx(35.5)
+    # Unknown bg is rejected by allowlist, and non-finite angle_deg falls back to 0.
+    assert data["row2"]["bg"] is None
+    assert data["row2"]["angle"] == 0
+    # Legacy CSV without scene columns parses cleanly with null bg and NaN lighting.
+    assert data["legacy"]["bg"] is None
+    assert data["legacyLightNaN"] is True

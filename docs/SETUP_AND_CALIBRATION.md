@@ -44,20 +44,27 @@ Done now, while the iPad can still show the board: switching the iPad's page lat
 the app's viewport after calibrating. Intrinsics are done once per camera (they only change with
 focus or resolution); the pose is re-run **every setup**, with the iPad in its final spot:
 
+**Open `http://LAPTOP-IP:5000/` once on the iPad** and tap it once for full screen. That is the
+only URL the iPad ever needs: from then on the laptop switches what it shows (the tap app, the
+calibration board, the latency clock or blank) with `python scripts/ipad_screen.py MODE`, and the
+calibration scripts do it themselves, so the viewport (and full screen) never changes between the
+board and the app.
+
 ```bash
-python scripts/board_server.py                          # iPad opens http://LAPTOP-IP:8060/, tap once
-python scripts/camera_calibrate.py pose --cam 1
+python app/server.py                                    # leave it running; iPad: http://LAPTOP-IP:5000/, tap once
+python scripts/camera_calibrate.py pose --cam 1         # shows the board on the iPad, back to the app after
 python scripts/camera_calibrate.py pose --cam 2
 python scripts/camera_calibrate.py locate --cams 1,2    # check: marker 90 at a known spot
 ```
 
 Good: reprojection error < 0.5 px per camera, and a marker placed on a known spot reads back within
-a few mm. Stop `board_server.py`.
+a few mm. (Without the app server, `python scripts/board_server.py` on port 8060 still works.)
 
 ## 3. Tablet app
 
 ```bash
-python app/server.py          # on the laptop; the iPad opens http://LAPTOP-IP:5000/
+python app/server.py          # already running from step 2; the iPad shows http://LAPTOP-IP:5000/
+python scripts/ipad_screen.py app   # if a script left it on another screen
 ```
 
 - **Finger mode off** (the default; never open `/?finger=1` for a robot run).
@@ -68,18 +75,30 @@ python app/server.py          # on the laptop; the iPad opens http://LAPTOP-IP:5
 Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) adds a row to
 `results/taps.csv`. Turn finger mode off again and reload nothing after this point.
 
-## 4. Tablet height and one tap check
+## 4. Tablet height (probe) and one tap check
 
-With the page open (it shows each touch), measure `DOBOT_TABLET_Z` by hand-guiding the stylus onto
-the glass at the four corners ([DOBOT.md](DOBOT.md), "Measure the tablet height"), put the highest z
-in `.env`, and check one tap:
+The arm finds the glass height itself with the probe ([DOBOT.md](DOBOT.md), "Level the tablet
+(probe)"); the page stays open with finger mode off. Measure only the start height by hand: hold
+the unlock button, lower the stylus over the centre of the screen to about **5 mm above** the glass
+(not touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on
+the arm's power switch:
+
+```bash
+python scripts/tablet_probe.py --start-z <z>                        # plan only; nothing moves
+python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes   # first run: short travel
+```
+
+Put the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, and check one tap:
 
 ```bash
 python scripts/dobot_check.py --tap 220 0 --yes   # stops 3 mm above the glass, asks before tapping
 ```
 
-Good: the four corner z values agree within about 1 mm, the stylus stops just above the glass
-without touching, and the one slow tap registers on the page.
+Good: no tilt or residual warning (tilt under 1 deg, residuals under 0.3 mm), the stylus stops just
+above the glass without touching, and the one slow tap registers on the page. If the probe aborts
+with "no touch", check the stylus registers (grounding, Pencil paired) before raising
+`--max-travel`. Without the app, `--manual` is the paper test by eye; the old hand measurement at
+the four corners is still in [DOBOT.md](DOBOT.md).
 
 ## 5. Tablet-to-Dobot calibration and a short verification
 
@@ -130,7 +149,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 
 | Result | Where |
 |---|---|
-| Tablet height | `DOBOT_TABLET_Z` in `.env` |
+| Tablet height | `DOBOT_TABLET_Z` in `.env`; the probe's points and plane in `results/tablet_level.json` |
 | Tablet-to-Dobot frame | Today: in memory for that run only, never saved; the corner taps sit in `results/taps.csv` as ordinary trials. Proposed: `results/calibration.csv` (app/API.md) |
 | Camera board | `results/board.json` (PR #32) |
 | Camera intrinsics and poses | `results/cameras/cam<N>_intrinsics.json`, `cam<N>_pose.json` (PR #32) |
