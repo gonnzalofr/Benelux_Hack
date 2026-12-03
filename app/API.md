@@ -30,7 +30,7 @@ Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
 The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
-{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5}
+{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
@@ -38,14 +38,20 @@ Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
 ### `POST /api/next`
 Starts a new trial: picks an object from `app/objects.json` and returns it in the same shape as
 `GET /api/current`. Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to
-choose the rotation instead of a random one.
+choose the rotation instead of a random one (a number of degrees; anything else is HTTP 400).
 
 ### Rotation
 The page turns the photo **clockwise by `angle` degrees around the screen centre** (CSS
 `rotate`). The server turns the grab point the same way, so `target` is always where the grab point
 is on screen now. The angle is random between `-APP_MAX_ANGLE` and `+APP_MAX_ANGLE` (`.env`,
-default 180; set `APP_MAX_ANGLE=0` to turn rotation off). It is `0` when the object has no photo or
+default 180; set `APP_MAX_ANGLE=0` to turn rotation off; a value that is not a number >= 0 makes
+`POST /api/next` answer HTTP 500 with a message). It is `0` when the object has no photo or
 before the page has sent its screen size.
+
+`aspect` is the screen width / height the target was turned for (`null` when `angle` is 0). If the
+page's screen later has another shape (reloaded, resized, address bar shown), the page squeezes the
+turned photo so its grab point still sits on `target`. `target` never changes during a trial, so
+the robot loop and the page always agree on it.
 
 ### `POST /api/tap`
 Sent by the page on every touch.
@@ -78,8 +84,8 @@ One row per tap, columns in this order:
 
 `trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg`
 
-`angle_deg` is the photo rotation of that trial. If you have an old `taps.csv` without this
-column, delete it (it is just test data). `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
+`angle_deg` is the photo rotation of that trial. If `taps.csv` has other columns (written by an
+older server), the server renames it to `taps-old-<date>-<time>.csv` and starts a new file. `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
 
 ## `app/objects.json`
 

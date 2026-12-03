@@ -52,7 +52,9 @@ from benelux_hack import config  # noqa: E402  (needs the src/ path above)
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 
 # The trial shown right now. trial_id 0 means "nothing shown yet".
-current = {"trial_id": 0, "object": None, "image": None, "target": None, "angle": 0}
+# `aspect` is the screen width / height the target was turned for: the page draws the photo for
+# that shape, so the grab point stays on the target even if the page is resized later.
+current = {"trial_id": 0, "object": None, "image": None, "target": None, "angle": 0, "aspect": None}
 
 # Width / height of the tablet screen. The page tells us when it polls /api/current.
 # We need it to rotate the grab point exactly like the page rotates the picture.
@@ -73,7 +75,14 @@ def load_objects() -> list[dict]:
 
 def max_angle() -> float:
     """Largest random rotation in degrees (APP_MAX_ANGLE in .env, default 180; 0 turns it off)."""
-    return float(config.get("APP_MAX_ANGLE") or 180)
+    raw = config.get("APP_MAX_ANGLE") or "180"
+    try:
+        limit = float(raw)
+    except ValueError:
+        limit = math.nan
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError(f"APP_MAX_ANGLE={raw!r} in .env must be a number of degrees >= 0")
+    return limit
 
 
 def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
@@ -90,6 +99,14 @@ def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
 def save_tap(row: dict) -> None:
     """Append one tap to results/taps.csv, writing the header the first time."""
     TAPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if TAPS_FILE.exists():
+        with TAPS_FILE.open(newline="", encoding="utf-8") as f:
+            header = next(csv.reader(f), None)
+        if header != CSV_COLUMNS:
+            # Written by an older server with other columns: appending would misalign every row.
+            # Keep it under a new name and start a fresh file.
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            TAPS_FILE.rename(TAPS_FILE.with_name(f"taps-old-{stamp}.csv"))
     new_file = not TAPS_FILE.exists()
     with TAPS_FILE.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
@@ -109,9 +126,9 @@ def get_current():
     """The trial being shown now (the page polls this, sending its screen size as ?w=..&h=..)."""
     global screen_aspect
     w, h = request.args.get("w", type=float), request.args.get("h", type=float)
-    if w and h:
-        screen_aspect = w / h
     with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
+        if w and h and w > 0 and h > 0:
+            screen_aspect = w / h
         return jsonify(current)
 
 
@@ -127,11 +144,26 @@ def next_trial():
     obj = random.choice(choices)
     # Turn the picture by a random angle so the grab point lands somewhere new each time.
     # Only when there is a picture and we know the screen shape (else the target would be wrong).
+    with lock:
+        aspect = screen_aspect
     angle = 0.0
-    if obj.get("image") and screen_aspect:
-        limit = max_angle()
-        angle = float(body.get("angle", round(random.uniform(-limit, limit), 1)))
-    target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, screen_aspect or 1.0)
+    if obj.get("image") and aspect:
+        try:
+            limit = max_angle()
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 500
+        if "angle" in body:
+            try:
+                angle = float(body["angle"])
+            except (TypeError, ValueError):
+                angle = math.nan
+            if not math.isfinite(angle):
+                return jsonify(
+                    {"ok": False, "message": f"angle {body['angle']!r} is not a number"}
+                ), 400
+        else:
+            angle = round(random.uniform(-limit, limit), 1)
+    target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or 1.0)
     with lock:
         current.update(
             trial_id=current["trial_id"] + 1,
@@ -139,6 +171,7 @@ def next_trial():
             image=f"/static/images/{obj['image']}" if obj.get("image") else None,
             target=target,
             angle=angle,
+            aspect=aspect if angle else None,
         )
         return jsonify(current)
 

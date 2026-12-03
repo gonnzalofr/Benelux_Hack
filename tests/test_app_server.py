@@ -104,3 +104,33 @@ def test_random_angle_keeps_target_on_screen(server):
     for _ in range(200):
         t = client.post("/api/next").get_json()["target"]
         assert 0.05 < t["x"] < 0.95 and 0.05 < t["y"] < 0.95
+
+
+def test_trial_records_the_screen_shape_it_was_turned_for(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    trial = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    assert trial["aspect"] == pytest.approx(1.6)
+    client.get("/api/current?w=1200&h=900")  # the page reloads at another shape
+    assert client.get("/api/current").get_json()["target"] == trial["target"]  # target kept
+
+
+def test_bad_angles_are_clear_errors(server, monkeypatch):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    reply = client.post("/api/next", json={"object": "mug", "angle": "x"})
+    assert reply.status_code == 400 and "angle" in reply.get_json()["message"]
+    monkeypatch.setenv("APP_MAX_ANGLE", "lots")
+    reply = client.post("/api/next", json={"object": "mug"})
+    assert reply.status_code == 500 and "APP_MAX_ANGLE" in reply.get_json()["message"]
+
+
+def test_old_taps_file_is_kept_aside_not_appended_to(server):
+    old_header = ",".join(server.CSV_COLUMNS[:-1])  # the 14 columns before angle_deg
+    server.TAPS_FILE.write_text(old_header + "\n1,mug" + ",0" * 13 + "\n", encoding="utf-8")
+    client = server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    assert client.post("/api/tap", json=tap).status_code == 200
+    assert client.get("/api/taps").status_code == 200
+    assert len(list(server.TAPS_FILE.parent.glob("taps-old-*.csv"))) == 1
