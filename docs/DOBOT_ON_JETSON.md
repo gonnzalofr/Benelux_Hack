@@ -58,8 +58,13 @@ Once a build host exists:
    ```powershell
    python jetson/dobot_service/sync_driver.py
    cd jetson/dobot_service
-   wendy run --build-host <build-host> --device wendyos-hackathon-device-5.local
+   wendy run --build-host <build-host> --device wendyos-hackathon-device-5.local --detach --yes
+   curl http://169.254.213.32:8070/health
    ```
+
+   `--wait-ready` is refused together with `--build-host` (wendy CLI: "not supported for remote
+   builds yet"), so check `/health` yourself after a detached deploy. Without `--detach` the run
+   streams the app's logs and waits for port 8070 on its own.
 
    `<build-host>` is whichever device builds images for us (see JETSON.md). Wendy builds and
    copies only this folder: `sync_driver.py` copies `src/benelux_hack/{__init__,config,dobot}.py`
@@ -68,7 +73,10 @@ Once a build host exists:
 `wendy.json` asks for host networking, the HTTP port 8070, and the serial port
 `{ "type": "serial", "device": "ttyACM0" }`. If the arm shows up on the Jetson as `ttyUSB0`
 instead, change both that entitlement and `DOBOT_PORT` in `env`. Our arm's CH9102 chip
-(`1A86:55D4`) normally shows up as `ttyACM0` on Linux, but nobody has checked yet.
+(`1A86:55D4`, "USB Single Serial") does show up as `ttyACM0` on the Jetson (kernel log:
+`cdc_acm 1-2.4:1.0: ttyACM0: USB ACM device`). To check it is there before deploying, look for
+that line, and no `USB disconnect` after it, in
+`wendy device os-logs --follow=false --device wendyos-hackathon-device-5.local`.
 
 ## Reach it from the laptop
 
