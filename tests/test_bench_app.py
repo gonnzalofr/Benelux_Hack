@@ -214,3 +214,16 @@ def test_dobot_refuses_without_yes(capsys):
     spec.loader.exec_module(script)
     assert script.main(["--tapper", "dobot", "--server", "http://unused"]) == 2
     assert "MOVES A REAL ARM" in capsys.readouterr().out
+
+
+def test_dobot_guess_is_the_ipad_and_sim_keeps_its_tablet(monkeypatch):
+    spec = importlib.util.spec_from_file_location("run_tap_bench", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    assert frame.size_px == (2360, 1640)
+    assert inset_px * 25.4 / 264 == pytest.approx(19.0)
+    frame, inset_px = script.frame_guess("sim")
+    assert frame == nominal_frame()
+    assert inset_px == 100.0

@@ -14,13 +14,15 @@ from __future__ import annotations
 import math
 import random
 
-from benelux_hack.bench import Affine, Point, TabletFrame
+from benelux_hack.bench import TABLET_CENTRE_MM, Point, TabletFrame, TabletGeometry
 
-# A 10.1" 1920 x 1200 tablet: 0.1135 mm per pixel, so the screen is about 218 x 136 mm.
+# A 10.1" 1920 x 1200 tablet: 0.1135 mm per pixel, so the screen is about 218 x 136 mm. The real
+# bench uses the iPad instead (`bench.IPAD_11`); the sim keeps this one so its numbers stay put.
 SIZE_PX = (1920, 1200)
 MM_PER_PX = 0.1135
+SIM_TABLET = TabletGeometry(SIZE_PX, MM_PER_PX)
 # Tablet centre in the arm frame (x forward, y left, mm): inside the Dobot's reach of ~320 mm.
-CENTRE_MM: Point = (220.0, 0.0)
+CENTRE_MM: Point = TABLET_CENTRE_MM
 # Arm error field: the radial error repeats every RADIAL_PERIOD_MM of reach (elbow/link-length
 # errors), the sideways one BASE_HARMONIC times per base turn (base gear eccentricity). Both are
 # about one period across the screen: smooth, but not something an affine map can follow.
@@ -29,11 +31,8 @@ BASE_HARMONIC = 6
 
 
 def nominal_frame() -> TabletFrame:
-    """Where the tablet was meant to be: screen right is arm -y, screen down is arm -x."""
-    cx, cy = SIZE_PX[0] / 2, SIZE_PX[1] / 2
-    p = MM_PER_PX
-    px_to_mm = Affine(0.0, -p, CENTRE_MM[0] + p * cy, -p, 0.0, CENTRE_MM[1] + p * cx)
-    return TabletFrame(px_to_mm, SIZE_PX)
+    """Where the simulated tablet was meant to be: screen right is arm -y, screen down is arm -x."""
+    return SIM_TABLET.frame(CENTRE_MM)
 
 
 class SimTablet:

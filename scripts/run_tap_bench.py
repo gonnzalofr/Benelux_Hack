@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.bench import (  # noqa: E402
+    CALIBRATION_INSET_MM,
     DEFAULT_LOG,
     AffineCorrector,
     Corrector,
@@ -27,6 +28,7 @@ from benelux_hack.bench import (  # noqa: E402
     ResidualMap,
     TabletFrame,
     TrialLog,
+    real_tablet,
 )
 from benelux_hack.bench_app import (  # noqa: E402
     AppClient,
@@ -44,8 +46,9 @@ DOBOT_WARNING = """\
   - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md),
   - since DOBOT_TABLET_Z last changed, `python scripts/dobot_check.py --tap 220 0 --yes`
     has stopped the stylus just above the glass (not touching) and its test tap registered,
-  - the tablet sits where the frame guess puts it (centred ~220 mm in front of the base, screen
-    top away from the arm) or use --calibrate, and the area is clear of hands and cables,
+  - the tablet sits where the frame guess puts it (an iPad 11", 264 ppi or TABLET_PPI, landscape,
+    centred ~220 mm in front of the base, screen top away from the arm), then --calibrate,
+  - the area is clear of hands and cables,
   - the page is open full screen on the tablet with 'finger mode' OFF.
 Ctrl+C stops the arm and lifts the stylus."""
 
@@ -58,6 +61,17 @@ class DobotTapper:
 
     def tap(self, trial_id: int, command_mm: tuple[float, float]) -> None:
         self.arm.tap(*command_mm)
+
+
+def frame_guess(tapper: str) -> tuple[TabletFrame, float]:
+    """Where the tablet is meant to be, and the calibration corner inset (px) for it.
+
+    `sim` keeps the simulator's 10.1" tablet; `dobot` uses the real iPad (`bench.real_tablet`).
+    """
+    if tapper == "sim":
+        return nominal_frame(), 100.0
+    tablet = real_tablet()
+    return tablet.frame(), tablet.px(CALIBRATION_INSET_MM)
 
 
 def make_corrector(name: str, frame: TabletFrame) -> Corrector:
@@ -80,9 +94,9 @@ def run(
     args: argparse.Namespace, client: AppClient, tapper: Tapper, tablet: SimTablet | None
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
-    frame = nominal_frame()  # the guess: where the tablet is meant to be
+    frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
     if args.calibrate:
-        frame = calibrate_via_app(client, tapper, frame, args.timeout)
+        frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
         print("Calibrated the tablet frame from 4 corner taps.")
     corrector = make_corrector(args.corrector, frame)
     errors: list[float] = []

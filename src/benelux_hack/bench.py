@@ -140,6 +140,65 @@ class TabletFrame:
         return (min(xs), min(ys)), (max(xs), max(ys))
 
 
+# Where the tablet sits: flat, landscape, centred this far in front of the arm base (x forward,
+# y left, mm), screen top away from the arm.
+TABLET_CENTRE_MM: Point = (220.0, 0.0)
+# Calibration taps this far in from each screen edge. On the iPad the near edge is at x = 141 mm,
+# inside the Dobot's x >= 150 limit, so the corners must be inset; 19 mm keeps all four inside the
+# workspace box and reach with margin (tests/test_bench.py checks it).
+CALIBRATION_INSET_MM = 19.0
+
+
+@dataclass(frozen=True)
+class TabletGeometry:
+    """A screen's pixel grid and pixel pitch, enough to guess its `TabletFrame`.
+
+    The app reports normalised touches, so `size_px` is only a unit shared with the frame; the
+    millimetre size (`size_px * mm_per_px`) is what must be right, for the guess and for the
+    calibration corners to stay inside the arm's reach.
+    """
+
+    size_px: tuple[int, int]
+    mm_per_px: float
+
+    @classmethod
+    def from_ppi(cls, size_px: tuple[int, int], ppi: float) -> TabletGeometry:
+        if not (math.isfinite(ppi) and ppi > 0):
+            raise ValueError(f"pixel density {ppi} ppi must be a positive number")
+        return cls(size_px, 25.4 / ppi)
+
+    @property
+    def size_mm(self) -> Point:
+        return (self.size_px[0] * self.mm_per_px, self.size_px[1] * self.mm_per_px)
+
+    def px(self, mm: float) -> float:
+        """A length on the screen, mm -> px."""
+        return mm / self.mm_per_px
+
+    def frame(self, centre_mm: Point = TABLET_CENTRE_MM) -> TabletFrame:
+        """The guess for this screen centred at `centre_mm`: screen right is arm -y, down is -x."""
+        cx, cy = self.size_px[0] / 2, self.size_px[1] / 2
+        p = self.mm_per_px
+        px_to_mm = Affine(0.0, -p, centre_mm[0] + p * cy, -p, 0.0, centre_mm[1] + p * cx)
+        return TabletFrame(px_to_mm, self.size_px)
+
+
+# The demo tablet: iPad (A16) 11-inch, 2360 x 1640 px at 264 ppi, a 227.1 x 157.8 mm screen.
+IPAD_11 = TabletGeometry.from_ppi((2360, 1640), 264.0)
+
+
+def real_tablet() -> TabletGeometry:
+    """The tablet on the real bench: `IPAD_11`, with its pixel density from TABLET_PPI if set."""
+    raw = config.get("TABLET_PPI")
+    if raw is None:
+        return IPAD_11
+    try:
+        ppi = float(raw)
+    except ValueError as error:
+        raise ValueError(f"TABLET_PPI={raw!r} is not a number (pixels per inch)") from error
+    return TabletGeometry.from_ppi(IPAD_11.size_px, ppi)
+
+
 def calibrate(
     tap_px: Callable[[Point], Point], guess: TabletFrame, inset_px: float = 100.0
 ) -> TabletFrame:

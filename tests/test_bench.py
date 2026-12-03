@@ -4,6 +4,8 @@ import random
 import pytest
 
 from benelux_hack.bench import (
+    CALIBRATION_INSET_MM,
+    IPAD_11,
     LOG_COLUMNS,
     Affine,
     AffineCorrector,
@@ -14,9 +16,11 @@ from benelux_hack.bench import (
     TrialLog,
     calibrate,
     distance,
+    real_tablet,
     run_trial,
 )
 from benelux_hack.bench_sim import CENTRE_MM, SimTablet, nominal_frame
+from benelux_hack.dobot import Workspace, WorkspaceError
 
 RECOVERY_TAPS = 5  # the affine corrector is back under 1 mm this many taps after a bump
 
@@ -154,3 +158,38 @@ def test_residual_map_rejects_a_memory_shorter_than_one_tap():
     grid = ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(1, 1), memory=1.0)
     grid.update((5.0, 5.0), (1.0, 0.0))
     assert grid.value((5.0, 5.0)) == pytest.approx((1.0, 0.0))  # no overshoot
+
+
+def test_ipad_geometry():
+    assert IPAD_11.mm_per_px == pytest.approx(25.4 / 264)
+    assert IPAD_11.size_mm == pytest.approx((227.1, 157.8), abs=0.05)
+    frame = IPAD_11.frame()
+    w, h = frame.size_px
+    assert frame.to_mm((w / 2, h / 2)) == pytest.approx((220.0, 0.0))
+    # Screen top (y px = 0) is away from the arm, screen right is arm -y.
+    assert frame.to_mm((0.0, 0.0)) == pytest.approx((220.0 + 157.8 / 2, 227.1 / 2), abs=0.05)
+
+
+def test_ipad_calibration_corners_are_inside_the_dobot_workspace():
+    frame = IPAD_11.frame()
+    workspace = Workspace()
+    corners = [frame.to_mm(p) for p in frame.corners_px(IPAD_11.px(CALIBRATION_INSET_MM))]
+    for x, y in corners:
+        workspace.check(x, y, 0.0, z_floor=-80.0)
+    # Without the inset the near edge (x = 141 mm) is outside the box: the inset is load-bearing.
+    with pytest.raises(WorkspaceError):
+        for x, y in (frame.to_mm(p) for p in frame.corners_px()):
+            workspace.check(x, y, 0.0, z_floor=-80.0)
+
+
+def test_real_tablet_reads_tablet_ppi(monkeypatch):
+    monkeypatch.setenv("TABLET_PPI", "132")
+    tablet = real_tablet()
+    assert tablet.size_px == IPAD_11.size_px
+    assert tablet.mm_per_px == pytest.approx(25.4 / 132)
+    monkeypatch.setenv("TABLET_PPI", "lots")
+    with pytest.raises(ValueError, match="TABLET_PPI"):
+        real_tablet()
+    monkeypatch.setenv("TABLET_PPI", "-1")
+    with pytest.raises(ValueError, match="ppi"):
+        real_tablet()
