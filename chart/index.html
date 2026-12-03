@@ -56,7 +56,33 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, .6fr); }
   .top .card { padding: clamp(16px, 1.6vw, 26px); }
 
-  /* Hero: the last tap */
+  /* With the tablet app's log there is a fourth card: the object of the last tap */
+  .top:has(.object:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, .7fr) minmax(0, .95fr) minmax(0, .62fr); }
+  .object { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .object[hidden] { display: none; }
+  .object-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .object-name { display: flex; align-items: baseline; gap: 10px; color: var(--text-2);
+    font-size: clamp(12px, 1vw, 15px); }
+  .object-name b { color: var(--text); font-size: clamp(20px, 1.9vw, 30px); font-weight: 600;
+    letter-spacing: -.02em; text-transform: capitalize; }
+  /* A copy of the tablet screen, zoomed on its middle; its shape is the tablet's, as tall as the
+     card allows */
+  .screen { position: relative; flex: 1 1 0; min-height: 90px; max-width: 100%; align-self: center;
+    aspect-ratio: 1.6; overflow: hidden; border-radius: 10px;
+    background: #0b0c0e; border: 1px solid var(--border-strong); }
+  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+    transform-origin: 50% 50%; }
+  .mark { position: absolute; border-radius: 50%; transform: translate(-50%, -50%);
+    pointer-events: none; }
+  .mark.ring { width: 16px; height: 16px; border: 2px solid var(--good);
+    box-shadow: 0 0 10px rgba(64, 181, 127, .7); }
+  .mark.hit { width: 8px; height: 8px; background: var(--bad); box-shadow: 0 0 0 2px #0b0c0e; }
+  .object-key { display: flex; gap: 12px; color: var(--text-3); font-size: clamp(11px, .9vw, 13px); }
+  .object-key span { display: inline-flex; align-items: center; gap: 6px; }
+  .object-key .mark { position: static; transform: none; display: inline-block; }
+  .object-key .mark.ring { width: 10px; height: 10px; box-shadow: none; }
+  .object-key .mark.hit { width: 7px; height: 7px; box-shadow: none; }
   .hero-row { display: flex; align-items: baseline; gap: .2em; margin-top: 6px; }
   .big { font-size: clamp(72px, 9.5vw, 168px); font-weight: 600; line-height: .9;
     letter-spacing: -.045em;
@@ -133,10 +159,13 @@
 
   @media (max-width: 900px) {
     main { height: auto; grid-template-rows: auto auto 460px; }
-    .top { grid-template-columns: 1fr 1fr; }
+    .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr 1fr; }
     .top .hero { grid-column: 1 / -1; }
+    .screen { flex: none; width: 100%; } /* the page scrolls here: the screen sets its own height */
   }
-  @media (max-width: 520px) { .top { grid-template-columns: 1fr; } }
+  @media (max-width: 520px) {
+    .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr; }
+  }
   @media (prefers-reduced-motion: reduce) {
     .live.on .pulse, .big.fresh { animation: none; }
     .fill { transition: none; }
@@ -157,6 +186,20 @@
       <div class="label">Last tap error</div>
       <div class="hero-row"><span class="big" id="last">–</span><span class="unit">mm</span></div>
       <div class="chip" id="chip"><i aria-hidden="true"></i><span id="chipText">Waiting for the first tap</span></div>
+    </article>
+
+    <!-- The object of the last tap, as the tablet showed it: the picture, its target and where the
+         tap landed. Hidden without the tablet app's log (e.g. a simulator run). -->
+    <article class="card object" id="replay" hidden>
+      <div class="object-head">
+        <div class="label">Object</div>
+        <div class="object-key"><span><i class="mark ring"></i>target</span><span><i class="mark hit"></i>tap</span></div>
+      </div>
+      <div class="object-name"><b id="objName">–</b><span id="objMeta"></span></div>
+      <div class="screen" id="screen" role="img" aria-label="The last target and tap on the tablet">
+        <img id="objImg" alt="" hidden>
+        <i class="mark ring" id="ringMark"></i><i class="mark hit" id="hitMark"></i>
+      </div>
     </article>
 
     <article class="card compare">
@@ -205,6 +248,9 @@ const params = new URLSearchParams(location.search);
 const CSV_URL = params.get("csv") ||
   (location.hostname.endsWith("hf.space") ? DATASET_CSV : "trials.csv");
 const POLL_MS = Number(params.get("poll")) || (CSV_URL === "trials.csv" ? 500 : 15000);
+// The tablet app's own log (results/taps.csv, served by scripts/live_chart.py) names the object of
+// each trial; it shares trial_id with trials.csv. Only next to the local chart server, or ?taps=.
+const TAPS_URL = params.get("taps") || (CSV_URL === "trials.csv" ? "taps.csv" : null);
 const ROLL = 5;            // taps in the rolling mean (short, so the line follows a recovery)
 const TARGET_MM = 1.0;    // the line the arm should get under
 // A tap this far above the rolling mean marks a bump. 2 mm was tuned on the simulator: check it
@@ -220,10 +266,15 @@ let raw = [];    // per tap: how far it landed from the command sent, i.e. the u
 let hover = null; // tap index under the pointer, for the readout
 let layout = null; // the plot's x mapping from the last draw, so hover can invert it
 let csvText = null; // the tap log as last read, to redraw only when it changed
+let ids = [];    // trial_id per tap, to look each one up in the tablet app's log
+let times = [];  // when each tap was logged (Unix seconds), to check that lookup
+let tapsText = null; // the tablet app's log as last read
+let tablet = new Map(); // trial_id -> {object, angle, target, touch, aspect} from the tablet app
+let pictures = {}; // object name -> picture file name, from the app's objects.json
 
 function parseCsv(text) {
   const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return { errors: [], raw: [] };
+  if (lines.length < 2) return { errors: [], raw: [], ids: [], times: [] };
   const head = lines[0].split(",");
   const err = head.indexOf("error_mm");
   if (err < 0) throw new Error("no error_mm column");
@@ -238,10 +289,86 @@ function parseCsv(text) {
   const [tx, ty, cx, cy] = ["touch_x_mm", "touch_y_mm", "command_x_mm", "command_y_mm"]
     .map((name) => head.indexOf(name));
   const hasRaw = Math.min(tx, ty, cx, cy) >= 0;
+  const id = head.indexOf("trial_id");
+  const time = head.indexOf("time");
   return {
     errors: rows.map((c) => c[err]),
     raw: hasRaw ? rows.map((c) => Math.hypot(c[tx] - c[cx], c[ty] - c[cy])) : [],
+    ids: rows.map((c) => (id >= 0 ? c[id] : NaN)),
+    times: rows.map((c) => (time >= 0 ? c[time] : NaN)),
   };
+}
+
+// The tablet app's log: one row per saved touch. The app appends across runs and a restarted app
+// counts trial_id from 1 again, so a later row for the same trial_id wins (it is the newest run).
+function parseTaps(text) {
+  const byTrial = new Map();
+  const lines = (text || "").trim().split(/\r?\n/);
+  if (lines.length < 2) return byTrial;
+  const head = lines[0].split(",");
+  const at = (cells, name) => cells[head.indexOf(name)];
+  const num = (s) => (s === undefined || s.trim() === "" ? NaN : Number(s));
+  for (const line of lines.slice(1)) {
+    const c = line.split(",");
+    const id = num(at(c, "trial_id"));
+    if (c.length < head.length || !(id > 0) || !at(c, "object")) continue;
+    byTrial.set(id, {
+      object: at(c, "object"),
+      angle: num(at(c, "angle_deg")) || 0,
+      target: [num(at(c, "target_x")), num(at(c, "target_y"))],
+      touch: [num(at(c, "touch_x")), num(at(c, "touch_y"))],
+      aspect: num(at(c, "screen_w")) / num(at(c, "screen_h")),
+      at: Date.parse(at(c, "server_time")) / 1000, // NaN if missing
+    });
+  }
+  return byTrial;
+}
+
+// The tablet app's row for tap i. Both logs stamp the same tap within a fraction of a second, so
+// a row far off in time is an older run with the same trial_id (or a simulator run): no object.
+const SAME_TAP_S = 30;
+function objectOf(i) {
+  const tap = tablet.get(ids[i]);
+  const apart = Math.abs(times[i] - tap?.at);
+  return tap && !(apart > SAME_TAP_S) ? tap : undefined; // NaN (a log without times) passes
+}
+
+// The last tap on a small copy of the tablet: the picture turned like it was on screen, the green
+// ring on the target and a red dot where the tap landed (all in the app's 0..1 screen units).
+// The copy is zoomed on the screen's middle, where the objects and their targets are; the marks
+// keep their size, and a tap that lands outside the zoomed view sits on its edge.
+const ZOOM = 1.6;
+const zoomed = (v) => Math.min(98, Math.max(2, 50 + ZOOM * (v * 100 - 50)));
+
+function updateReplay() {
+  const tap = errors.length ? objectOf(errors.length - 1) : undefined;
+  $("replay").hidden = !tap;
+  if (!tap) return;
+  $("objName").textContent = tap.object;
+  $("objMeta").textContent = tap.angle ? `turned ${Math.round(tap.angle)}°` : "";
+  $("screen").style.aspectRatio = Number.isFinite(tap.aspect) && tap.aspect > 0 ? tap.aspect : 1.6;
+  const file = pictures[tap.object];
+  const img = $("objImg");
+  img.hidden = !file;
+  if (file && img.getAttribute("src") !== `images/${file}`) img.src = `images/${file}`;
+  img.style.transform = `scale(${ZOOM}) rotate(${tap.angle}deg)`;
+  for (const [id, [x, y]] of [["ringMark", tap.target], ["hitMark", tap.touch]]) {
+    $(id).hidden = !(Number.isFinite(x) && Number.isFinite(y));
+    $(id).style.left = `${zoomed(x)}%`;
+    $(id).style.top = `${zoomed(y)}%`;
+  }
+}
+
+async function loadPictures() {
+  try {
+    const res = await fetch("objects.json", { cache: "no-store" });
+    if (res.ok) {
+      for (const o of await res.json()) if (o.object && o.image) pictures[o.object] = o.image;
+    }
+  } catch {
+    // No picture list: the replay still shows the object name, the target and the tap.
+  }
+  updateReplay();
 }
 
 const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
@@ -335,7 +462,9 @@ function draw() {
   // Grid: solid hairlines, labels on the left.
   g.strokeStyle = css("--grid"); g.fillStyle = css("--text-3"); g.lineWidth = 1;
   g.textAlign = "right"; g.textBaseline = "middle";
-  for (let v = 0; v <= yMax; v += yMax > 6 ? 2 : 1) {
+  // At most about 6 gridlines, even when one wild tap (a miss of tens of mm) sets the scale.
+  const yStep = [1, 2, 5, 10, 20, 50, 100].find((s) => yMax / s <= 6) ?? Math.ceil(yMax / 6);
+  for (let v = 0; v <= yMax; v += yStep) {
     const y = Math.round(Y(v)) + 0.5;
     g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
     g.fillText(`${v} mm`, pad.l - 10, y);
@@ -419,7 +548,8 @@ function draw() {
   g.fillStyle = css("--text");
   g.beginPath(); g.arc(X(hover), Y(errors[hover]), 4, 0, 2 * Math.PI); g.fill();
   const head = document.createElement("div");
-  head.textContent = `Tap ${hover}`;
+  const obj = objectOf(hover);
+  head.textContent = obj ? `Tap ${hover} · ${obj.object}` : `Tap ${hover}`;
   const value = document.createElement("div");
   value.className = "v"; value.textContent = `${fmt(errors[hover])} mm`;
   const row = document.createElement("div");
@@ -453,22 +583,35 @@ function setStatus(text, state) {
   $("live").className = `live ${state}`;
 }
 
+// A file's text, or null while it does not exist yet (404).
+async function fetchText(url) {
+  const sep = url.includes("?") ? "&" : "?";
+  const res = await fetch(`${url}${sep}t=${Date.now()}`, { cache: "no-store" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
 async function poll() {
   try {
-    const sep = CSV_URL.includes("?") ? "&" : "?";
-    const res = await fetch(`${CSV_URL}${sep}t=${Date.now()}`, { cache: "no-store" });
-    if (res.status === 404) {
+    const text = await fetchText(CSV_URL);
+    // The tablet app's log only adds object names: if it can't be read, the chart still works.
+    const taps = TAPS_URL ? await fetchText(TAPS_URL).catch(() => null) : null;
+    if (text === null) {
       setStatus("Waiting for the first tap", "");
-    } else if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
     } else {
-      const text = await res.text();
-      if (text !== csvText) { // any change to the log, not just a new last row, redraws
-        csvText = text;
-        const next = parseCsv(text);
-        const grew = next.errors.length > errors.length;
-        ({ errors, raw } = next);
+      if (text !== csvText || taps !== tapsText) { // any change to either log redraws
+        let grew = false;
+        if (text !== csvText) {
+          csvText = text;
+          const next = parseCsv(text);
+          grew = next.errors.length > errors.length;
+          ({ errors, raw, ids, times } = next);
+        }
+        tapsText = taps;
+        tablet = parseTaps(taps);
         updateStats(grew);
+        updateReplay();
         draw();
       }
       setStatus(`Live · ${errors.length} taps · ${new Date().toLocaleTimeString()}`, "on");
@@ -481,6 +624,7 @@ async function poll() {
 
 window.addEventListener("resize", draw);
 draw();
+if (TAPS_URL) loadPictures();
 poll();
 </script>
 </body>
