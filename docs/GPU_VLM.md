@@ -28,13 +28,16 @@ SSH into `sim-l4` (Ubuntu 22.04, CUDA 12.9) and verify the GPU:
 nvidia-smi
 ```
 
-Create a Python environment (Python 3.12 recommended) and install the GPU inference dependencies:
+Create a **Python 3.12+** environment (required by `pyproject.toml`; on Ubuntu 22.04 install
+`python3.12` or use `conda create -y -n vlm python=3.12`), install this package, and install the GPU
+inference dependencies:
 
 ```bash
-python3 -m venv .venv-vlm
+python3.12 -m venv .venv-vlm
 source .venv-vlm/bin/activate
-pip install --upgrade pip
-pip install torch transformers accelerate pillow qwen-vl-utils
+python -m pip install --upgrade pip
+python -m pip install -e .
+python -m pip install torch transformers accelerate pillow qwen-vl-utils
 ```
 
 Start the server bound to loopback (`127.0.0.1:8090` by default — no firewall rules needed):
@@ -47,7 +50,8 @@ python scripts/vlm_server.py --backend qwen2_vl --model Qwen/Qwen2.5-VL-3B-Instr
 python scripts/vlm_server.py --backend qwen2_vl --model Qwen/Qwen2.5-VL-7B-Instruct
 ```
 
-To try another Hugging Face vision-language model:
+To try another instruction-tuned Hugging Face vision-language model (the processor must define a
+`chat_template`; template-free models such as BLIP-2 are rejected at startup):
 
 ```bash
 python scripts/vlm_server.py --backend hf_auto --model <org/model-name>
@@ -115,10 +119,13 @@ lookup delays (~2 s per request).
 ## HTTP API & Python Client
 
 - `GET /health` → `{"ok": true, "backend": "...", "model": "...", "device": "...", "cuda_available": true}`
-- `POST /predict` (max body 10 MB) → request `{"image_b64": "...", "mime": "image/jpeg", "object": "mug", "prompt": null}` →
+- `POST /predict` (max body 10 MB, max 16 MP decoded image on GPU backends, bounded concurrent
+  requests via `--max-in-flight` returning HTTP 503 when saturated, per-request socket timeout via
+  `--request-timeout`) → request `{"image_b64": "...", "mime": "image/jpeg", "object": "mug", "prompt": null}` →
   response `{"ok": true, "x": 0.42, "y": 0.61, "label": "mug", "reasoning": "...", "latency_ms": 185.4, "model": "..."}`
 
-From Python:
+From Python (in a Python 3.12+ environment after installing this repo with `python -m pip install -e .`
+from the repo root):
 
 ```python
 from benelux_hack.vlm_grab import VLMGrabClient

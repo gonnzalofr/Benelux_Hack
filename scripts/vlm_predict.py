@@ -20,7 +20,6 @@ from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S,
     VLMError,
     VLMGrabClient,
-    default_vlm_url,
 )
 
 
@@ -56,8 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    client = VLMGrabClient(url=args.url or default_vlm_url(), timeout_s=args.timeout)
     try:
+        client = VLMGrabClient(url=args.url, timeout_s=args.timeout)
         pred = client.predict_file(args.image, object_name=args.object_name, prompt=args.prompt)
     except (FileNotFoundError, OSError, ValueError, VLMError) as error:
         print(f"Error: {error}", file=sys.stderr)

@@ -14,14 +14,18 @@ import mimetypes
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from benelux_hack import config
 
 DEFAULT_VLM_PORT = 8090
 DEFAULT_TIMEOUT_S = 30.0
+MAX_RESPONSE_BYTES = 1_000_000
+_MAX_ERROR_BODY_BYTES = 4096
 
 SYSTEM_PROMPT = (
     "You are a robotic manipulation vision system. Given a top-down image of an object, "
@@ -66,6 +70,28 @@ class GrabPrediction:
     model: str
 
 
+def _validate_http_url(raw_url: str) -> str:
+    """Validate that a base URL uses http(s) with a host and no query or fragment."""
+    cleaned = raw_url.strip().rstrip("/")
+    parts = urlsplit(cleaned)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"VLM URL must use http:// or https:// with a host, got {raw_url!r}")
+    if parts.query or parts.fragment:
+        raise ValueError(f"VLM base URL must not include a query or fragment, got {raw_url!r}")
+    return cleaned
+
+
+def _validate_timeout(timeout_s: float) -> float:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+    return float(timeout_s)
+
+
 def default_vlm_url() -> str:
     """Return `VLM_URL` from env/.env, else `http://127.0.0.1:<VLM_PORT or 8090>`.
 
@@ -73,7 +99,7 @@ def default_vlm_url() -> str:
     """
     explicit = config.get("VLM_URL")
     if explicit:
-        return explicit.rstrip("/")
+        return _validate_http_url(explicit)
     raw_port = config.get("VLM_PORT")
     if raw_port is None:
         port = DEFAULT_VLM_PORT
@@ -173,7 +199,8 @@ def _candidate_from_json(data: Any) -> tuple[Any, Any, str] | None:
     return None
 
 
-def _scan_json_candidates(snippet: str) -> tuple[Any, Any, str] | None:
+def _iter_json_candidates(snippet: str) -> Iterator[tuple[Any, Any, str]]:
+    """Yield every JSON coordinate candidate found in `snippet`, in order."""
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(snippet):
         if ch not in "{[":
@@ -184,8 +211,7 @@ def _scan_json_candidates(snippet: str) -> tuple[Any, Any, str] | None:
             continue
         candidate = _candidate_from_json(obj)
         if candidate is not None:
-            return candidate
-    return None
+            yield candidate
 
 
 def parse_grab_point(text: str) -> tuple[float, float, str]:
@@ -196,7 +222,8 @@ def parse_grab_point(text: str) -> tuple[float, float, str]:
     - 0..1000 integer coordinates (Qwen2.5-VL convention, scaled by 1000 when integer and > 1.0)
     - 2D point arrays ``[x, y]`` or tuples ``(x, y)``
 
-    Raises ``ValueError`` if no valid finite coordinates in ``[0.0, 1.0]`` are found.
+    Skips invalid or out-of-range candidates and raises ``ValueError`` only when no valid
+    finite coordinates in ``[0.0, 1.0]`` are found anywhere in the output.
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("VLM response is empty")
@@ -204,21 +231,29 @@ def parse_grab_point(text: str) -> tuple[float, float, str]:
     # Prefer fenced blocks first, then fall back to the full response.
     snippets = [m.group(1) for m in _FENCE_RE.finditer(text)]
     snippets.append(text)
+    last_error: ValueError | None = None
 
     for snippet in snippets:
-        candidate = _scan_json_candidates(snippet)
-        if candidate is not None:
-            raw_x, raw_y, reasoning = candidate
-            x, y = _normalize_coords(raw_x, raw_y)
-            return x, y, reasoning
+        for raw_x, raw_y, reasoning in _iter_json_candidates(snippet):
+            try:
+                x, y = _normalize_coords(raw_x, raw_y)
+                return x, y, reasoning
+            except ValueError as error:
+                last_error = error
 
     for snippet in snippets:
-        match = _PAIR_RE.search(snippet)
-        if match is not None:
-            x, y = _normalize_coords(match.group(1), match.group(2))
-            return x, y, ""
+        for match in _PAIR_RE.finditer(snippet):
+            try:
+                x, y = _normalize_coords(match.group(1), match.group(2))
+                return x, y, ""
+            except ValueError as error:
+                last_error = error
 
     preview = text.strip().replace("\n", " ")[:160]
+    if last_error is not None:
+        raise ValueError(
+            f"Could not parse valid grab point from VLM output ({last_error}): {preview!r}"
+        ) from last_error
     raise ValueError(f"Could not parse grab point from VLM output: {preview!r}")
 
 
@@ -226,8 +261,8 @@ class VLMGrabClient:
     """HTTP client for `scripts/vlm_server.py` (standard library only)."""
 
     def __init__(self, url: str | None = None, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
-        self.url = (url or default_vlm_url()).rstrip("/")
-        self.timeout_s = timeout_s
+        self.url = _validate_http_url(url) if url is not None else default_vlm_url()
+        self.timeout_s = _validate_timeout(timeout_s)
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -236,9 +271,12 @@ class VLMGrabClient:
             request.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as reply:
-                raw = reply.read()
+                raw = reply.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
-            detail = error.read()[:400]
+            try:
+                detail = error.read(_MAX_ERROR_BODY_BYTES)
+            finally:
+                error.close()
             message = detail.decode("utf-8", errors="replace")
             try:
                 parsed_err = json.loads(message)
@@ -246,7 +284,7 @@ class VLMGrabClient:
                     message = str(parsed_err["error"])
             except json.JSONDecodeError:
                 pass
-            raise VLMError(f"{method} {path}: HTTP {error.code}: {message}") from error
+            raise VLMError(f"{method} {path}: HTTP {error.code}: {message[:400]}") from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise VLMError(
                 f"Cannot reach VLM server at {self.url} ({error}). "
@@ -254,6 +292,10 @@ class VLMGrabClient:
                 "(`ssh -L 8090:127.0.0.1:8090 ...`), or set VLM_URL in .env."
             ) from error
 
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise VLMError(
+                f"{method} {path}: server response exceeds limit of {MAX_RESPONSE_BYTES} bytes"
+            )
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:

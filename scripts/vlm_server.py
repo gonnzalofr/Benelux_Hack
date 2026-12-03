@@ -17,6 +17,7 @@ import binascii
 import hashlib
 import io
 import json
+import math
 import sys
 import threading
 import time
@@ -38,6 +39,9 @@ from benelux_hack.vlm_grab import (  # noqa: E402
 DEFAULT_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 DEFAULT_MAX_NEW_TOKENS = 128
 MAX_BODY_BYTES = 10_000_000
+MAX_IMAGE_PIXELS = 16_000_000
+DEFAULT_MAX_IN_FLIGHT = 4
+DEFAULT_REQUEST_TIMEOUT_S = 30.0
 
 
 class BadInputError(ValueError):
@@ -95,6 +99,16 @@ def _from_pretrained_dtype_key(transformers: Any) -> str:
     return "dtype" if (major, minor) >= (4, 56) else "torch_dtype"
 
 
+def _has_chat_template(processor: Any) -> bool:
+    """Return True if an HF processor defines a chat template for `apply_chat_template`."""
+    if not callable(getattr(processor, "apply_chat_template", None)):
+        return False
+    if getattr(processor, "chat_template", None):
+        return True
+    tokenizer = getattr(processor, "tokenizer", None)
+    return bool(getattr(tokenizer, "chat_template", None))
+
+
 class _HFVisionBackend:
     """Shared Hugging Face vision-language inference backend (lazy GPU imports)."""
 
@@ -145,6 +159,12 @@ class _HFVisionBackend:
             explicit_move = device
 
         self._processor = transformers.AutoProcessor.from_pretrained(model_name)
+        if not _has_chat_template(self._processor):
+            raise RuntimeError(
+                f"Model {model_name!r} processor has no chat template (`chat_template` is unset). "
+                "Use an instruction-tuned chat VLM (such as "
+                f"{DEFAULT_MODEL!r})."
+            )
         self._model = model_cls.from_pretrained(model_name, **load_kwargs)
         if explicit_move is not None:
             self._model = self._model.to(explicit_move)
@@ -163,12 +183,31 @@ class _HFVisionBackend:
     ) -> tuple[float, float, str]:
         del mime
         try:
-            image = self._pil_image.open(io.BytesIO(image_bytes)).convert("RGB")
+            opened = self._pil_image.open(io.BytesIO(image_bytes))
         except Exception as error:
             raise BadInputError(
                 f"Could not decode image bytes ({error}). "
                 "GPU backends require raster images (JPEG, PNG, or WebP)."
             ) from error
+        try:
+            pixels = int(opened.width) * int(opened.height)
+            if pixels <= 0 or pixels > MAX_IMAGE_PIXELS:
+                raise BadInputError(
+                    f"Image resolution {opened.width}x{opened.height} ({pixels} pixels) exceeds "
+                    f"limit of {MAX_IMAGE_PIXELS} pixels"
+                )
+            image = opened.convert("RGB")
+        except BadInputError:
+            raise
+        except Exception as error:
+            raise BadInputError(
+                f"Could not decode image bytes ({error}). "
+                "GPU backends require raster images (JPEG, PNG, or WebP)."
+            ) from error
+        finally:
+            close = getattr(opened, "close", None)
+            if callable(close):
+                close()
 
         user_prompt = build_grasp_prompt(object_name, prompt)
         messages = [
@@ -195,9 +234,14 @@ class _HFVisionBackend:
                     ],
                 }
             ]
-            chat_text = self._processor.apply_chat_template(
-                fallback_messages, tokenize=False, add_generation_prompt=True
-            )
+            try:
+                chat_text = self._processor.apply_chat_template(
+                    fallback_messages, tokenize=False, add_generation_prompt=True
+                )
+            except Exception as error:
+                raise RuntimeError(
+                    f"Model {self.model_name!r} failed to format chat prompt: {error}"
+                ) from error
 
         with self._lock:
             inputs = self._processor(
@@ -217,8 +261,11 @@ class _HFVisionBackend:
                     max_new_tokens=self._max_new_tokens,
                     do_sample=False,
                 )
-            prompt_len = inputs["input_ids"].shape[1]
-            trimmed = generated_ids[:, prompt_len:]
+            if getattr(getattr(self._model, "config", None), "is_encoder_decoder", False):
+                trimmed = generated_ids
+            else:
+                prompt_len = inputs["input_ids"].shape[1]
+                trimmed = generated_ids[:, prompt_len:]
             output_text = self._processor.batch_decode(
                 trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )[0]
@@ -294,18 +341,39 @@ def make_server(
     backend: GrabBackend,
     *,
     quiet: bool = False,
+    max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
 ) -> ThreadingHTTPServer:
     """Build a threaded HTTP server exposing ``GET /health`` and ``POST /predict``."""
+    if isinstance(max_in_flight, bool) or max_in_flight < 1:
+        raise ValueError(f"max_in_flight must be >= 1, got {max_in_flight!r}")
+    if (
+        isinstance(request_timeout_s, bool)
+        or not math.isfinite(request_timeout_s)
+        or request_timeout_s <= 0
+    ):
+        raise ValueError(
+            f"request_timeout_s must be positive and finite, got {request_timeout_s!r}"
+        )
+
+    # Bound concurrent /predict requests so stalled callers cannot exhaust RAM or GPU queue.
+    in_flight = threading.BoundedSemaphore(max_in_flight)
 
     class Handler(BaseHTTPRequestHandler):
+        # Socket timeout bounds slow/stalled clients while reading bodies or writing responses.
+        timeout = float(request_timeout_s)
+
         def _send_json(self, status: HTTPStatus | int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                return
 
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             path = urlsplit(self.path).path
@@ -360,7 +428,36 @@ def make_server(
                 )
                 return
 
-            raw_body = self.rfile.read(content_length)
+            if not in_flight.acquire(blocking=False):
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": "Server busy: too many concurrent prediction requests"},
+                )
+                return
+
+            try:
+                self._handle_predict(content_length)
+            finally:
+                in_flight.release()
+
+        def _handle_predict(self, content_length: int) -> None:
+            try:
+                raw_body = self.rfile.read(content_length)
+            except TimeoutError:
+                self._send_json(
+                    HTTPStatus.REQUEST_TIMEOUT,
+                    {"ok": False, "error": "Timed out while reading request body"},
+                )
+                return
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            if len(raw_body) != content_length:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "Incomplete request body"},
+                )
+                return
+
             try:
                 body = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -491,20 +588,48 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_NEW_TOKENS,
         help=f"maximum generated tokens for VLM output (default: {DEFAULT_MAX_NEW_TOKENS})",
     )
+    parser.add_argument(
+        "--max-in-flight",
+        type=int,
+        default=DEFAULT_MAX_IN_FLIGHT,
+        help=(
+            f"maximum concurrent /predict requests before HTTP 503 "
+            f"(default: {DEFAULT_MAX_IN_FLIGHT})"
+        ),
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=DEFAULT_REQUEST_TIMEOUT_S,
+        help=f"socket I/O timeout per request in seconds (default: {DEFAULT_REQUEST_TIMEOUT_S})",
+    )
     parser.add_argument("--quiet", action="store_true", help="suppress per-request HTTP logs")
     args = parser.parse_args(argv)
 
     if args.max_new_tokens < 1:
         raise SystemExit("--max-new-tokens must be >= 1")
+    if args.max_in_flight < 1:
+        raise SystemExit("--max-in-flight must be >= 1")
+    if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
+        raise SystemExit("--request-timeout must be a positive finite number")
 
     port = args.port if args.port is not None else default_port()
+    if not (0 <= port <= 65535):
+        raise SystemExit(f"--port must be between 0 and 65535, got {port}")
     backend = create_backend(
         args.backend,
         model_name=args.model,
         device=args.device,
         max_new_tokens=args.max_new_tokens,
     )
-    server = make_server(args.host, port, backend, quiet=args.quiet)
+    server = make_server(
+        args.host,
+        port,
+        backend,
+        quiet=args.quiet,
+        max_in_flight=args.max_in_flight,
+        request_timeout_s=args.request_timeout,
+    )
     actual_port = server.server_address[1]
     print(
         f"VLM grab-point server: http://{args.host}:{actual_port}  "
