@@ -158,9 +158,14 @@ app's log, in normalised units) row for row.
 - `--tapper dobot`: `DobotArm.from_config()` taps and the page on the tablet POSTs the touch.
   Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
   Ctrl+C (or any error) halts it and lifts the stylus.
-- `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
+- `--server` (default: `APP_URL` from env or `.env`, else `http://127.0.0.1:<APP_PORT or 5000>`),
   `--corrector map|affine|offset|none` (default map), `--calibrate` (4 corner taps, each one app
   trial, before the run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+- `--jump-mm` (default 2.0, bump-reset threshold for `affine`/`map`; raise if the stylus is
+  noisier than ~0.3 mm), `--max-correction-mm` (default 15.0, caps `|command - target|` for
+  `map`/`affine`/`offset`), `--max-outlier-mm` (default 25.0, ignores stray touches far from the
+  command for `map`/`affine`/`offset`, printing a warning when learning skips a touch; `none`
+  stays the unchanged baseline).
 
 **Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
 y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just

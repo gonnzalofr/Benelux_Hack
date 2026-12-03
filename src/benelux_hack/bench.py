@@ -48,6 +48,34 @@ def _dot(u: Sequence[float], v: Sequence[float]) -> float:
     return sum(a * b for a, b in zip(u, v, strict=True))
 
 
+# Safety limits shared by the learning correctors (MeanOffset, Affine, Map).
+DEFAULT_MAX_CORRECTION_MM = 15.0
+DEFAULT_MAX_OUTLIER_MM = 25.0
+
+
+def _validate_guard_limits(max_correction_mm: float | None, max_outlier_mm: float | None) -> None:
+    for name, value in (
+        ("max_correction_mm", max_correction_mm),
+        ("max_outlier_mm", max_outlier_mm),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"{name} must be finite and > 0 (or None), got {value!r}")
+
+
+def _clamp_correction(target: Point, command: Point, max_mm: float | None) -> Point:
+    """Cap |command - target| to `max_mm` (preserving direction) to prevent runaway jumps."""
+    if max_mm is None:
+        return command
+    dx, dy = command[0] - target[0], command[1] - target[1]
+    length = math.hypot(dx, dy)
+    if not math.isfinite(length):
+        return target
+    if length <= max_mm:
+        return command
+    scale = max_mm / length
+    return (target[0] + dx * scale, target[1] + dy * scale)
+
+
 def _solve3(m: list[list[float]], r: list[float]) -> list[float]:
     """Solve the 3x3 system m @ x = r (Cramer's rule)."""
 
@@ -241,14 +269,32 @@ class NoCorrection:
 class MeanOffsetCorrector:
     """Learns one constant offset (touch - command) as an exponential moving average."""
 
-    def __init__(self, alpha: float = 0.3) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.3,
+        max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+        max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+    ) -> None:
+        _validate_guard_limits(max_correction_mm, max_outlier_mm)
         self.alpha = alpha
+        self.max_correction_mm = max_correction_mm
+        self.max_outlier_mm = max_outlier_mm
         self.offset: Point = (0.0, 0.0)
+        self.skipped_outliers = 0
 
     def command(self, target: Point) -> Point:
-        return _sub(target, self.offset)
+        cmd = _sub(target, self.offset)
+        if not (math.isfinite(cmd[0]) and math.isfinite(cmd[1])):
+            return target
+        return _clamp_correction(target, cmd, self.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
+        err = distance(command, touch)
+        if not math.isfinite(err) or (
+            self.max_outlier_mm is not None and err > self.max_outlier_mm
+        ):
+            self.skipped_outliers += 1
+            return
         (ox, oy), (mx, my) = self.offset, _sub(touch, command)
         self.offset = (ox + self.alpha * (mx - ox), oy + self.alpha * (my - oy))
 
@@ -262,7 +308,9 @@ class AffineCorrector:
     taps down so the model follows slow drift (0.95 is a memory of about 20 taps). A tap that misses
     the prediction by more than `jump_mm` means the setup moved (a bump): the covariance is reset
     so the next few taps re-learn quickly instead of being averaged against stale ones.
-    The command is the inverse of the model: the point that lands on the target.
+    The command is the inverse of the model: the point that lands on the target. Corrections are
+    clamped to `max_correction_mm` (falling back to the target if the model is near-singular), and
+    touches farther than `max_outlier_mm` from the command are ignored as outliers.
     """
 
     def __init__(
@@ -272,16 +320,24 @@ class AffineCorrector:
         forgetting: float = 0.95,
         jump_mm: float = 2.0,
         prior: float = 100.0,  # initial RLS covariance: how far the first taps move the model
+        max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+        max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
     ) -> None:
+        if not (math.isfinite(jump_mm) and jump_mm > 0):
+            raise ValueError(f"jump_mm must be finite and > 0, got {jump_mm!r}")
+        _validate_guard_limits(max_correction_mm, max_outlier_mm)
         self.centre = centre
         self.scale = scale_mm
         self.forgetting = forgetting
         self.jump_mm = jump_mm
         self.prior = prior
+        self.max_correction_mm = max_correction_mm
+        self.max_outlier_mm = max_outlier_mm
         self.theta_x = [0.0, 0.0, 0.0]  # error_x = theta_x . (u, v, 1)
         self.theta_y = [0.0, 0.0, 0.0]
         self.cov = self._prior_cov()
         self.taps_since_reset = 0  # 0 = just started or just bumped; the model is still settling
+        self.skipped_outliers = 0
 
     def _prior_cov(self) -> list[list[float]]:
         return [[self.prior if i == j else 0.0 for j in range(3)] for i in range(3)]
@@ -299,14 +355,25 @@ class AffineCorrector:
         gx, gy, s = self.theta_x, self.theta_y, self.scale
         m11, m12 = 1 + gx[0] / s, gx[1] / s
         m21, m22 = gy[0] / s, 1 + gy[1] / s
+        det = m11 * m22 - m12 * m21
+        if not math.isfinite(det) or abs(det) < 1e-6:
+            return target
         rx = target[0] - self.centre[0] - gx[2]
         ry = target[1] - self.centre[1] - gy[2]
-        det = m11 * m22 - m12 * m21
         dx = (m22 * rx - m12 * ry) / det
         dy = (m11 * ry - m21 * rx) / det
-        return (self.centre[0] + dx, self.centre[1] + dy)
+        cmd = (self.centre[0] + dx, self.centre[1] + dy)
+        if not (math.isfinite(cmd[0]) and math.isfinite(cmd[1])):
+            return target
+        return _clamp_correction(target, cmd, self.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
+        err = distance(command, touch)
+        if not math.isfinite(err) or (
+            self.max_outlier_mm is not None and err > self.max_outlier_mm
+        ):
+            self.skipped_outliers += 1
+            return
         if distance(self.predict(command), touch) > self.jump_mm:
             self.cov = self._prior_cov()
             self.taps_since_reset = 0
@@ -420,6 +487,7 @@ class MapCorrector:
         self.map = residual_map
         self.settle_taps = settle_taps
         self.iterations = iterations
+        self.skipped_outliers = 0
 
     def predict(self, command: Point) -> Point:
         (bx, by), (mx, my) = self.base.predict(command), self.map.value(command)
@@ -428,12 +496,33 @@ class MapCorrector:
     def command(self, target: Point) -> Point:
         command = self.base.command(target)
         for _ in range(self.iterations):
-            command = self.base.command(_sub(target, self.map.value(command)))
-        return command
+            shifted = _sub(target, self.map.value(command))
+            if not (math.isfinite(shifted[0]) and math.isfinite(shifted[1])):
+                return target
+            command = _clamp_correction(
+                target,
+                self.base.command(shifted),
+                self.base.max_correction_mm,
+            )
+        return _clamp_correction(target, command, self.base.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
+        limit = self.base.max_outlier_mm
+        raw_err = distance(command, touch)
+        if not math.isfinite(raw_err) or (limit is not None and raw_err > limit):
+            self.skipped_outliers += 1
+            return
+        adjusted = _sub(touch, self.map.value(command))
+        adj_err = distance(command, adjusted)
+        if not math.isfinite(adj_err) or (limit is not None and adj_err > limit):
+            self.skipped_outliers += 1
+            return
         leftover = _sub(touch, self.base.predict(command))  # before the affine part learns
-        self.base.update(command, _sub(touch, self.map.value(command)))
+        before = self.base.skipped_outliers
+        self.base.update(command, adjusted)
+        if self.base.skipped_outliers > before:
+            self.skipped_outliers += 1
+            return
         if self.base.taps_since_reset > self.settle_taps:
             self.map.update(command, leftover)
 

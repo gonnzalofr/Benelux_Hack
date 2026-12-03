@@ -26,8 +26,12 @@ from benelux_hack.bench_sim import SimTablet
 
 
 def default_url() -> str:
-    """APP_URL from env or .env, else the app on this laptop (APP_PORT, default 5000)."""
-    return config.get("APP_URL") or f"http://localhost:{config.get('APP_PORT') or 5000}"
+    """APP_URL from env or .env, else the app on this laptop (APP_PORT, default 5000).
+
+    Uses 127.0.0.1 rather than localhost: on Windows, Flask binds IPv4 only so urllib trying
+    IPv6 ::1 first adds ~2 s of fallback lag to every HTTP call.
+    """
+    return config.get("APP_URL") or f"http://127.0.0.1:{config.get('APP_PORT') or 5000}"
 
 
 # -- coordinates -----------------------------------------------------------------------------

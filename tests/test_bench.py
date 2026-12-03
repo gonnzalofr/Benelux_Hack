@@ -161,6 +161,194 @@ def test_residual_map_rejects_a_memory_shorter_than_one_tap():
     assert grid.value((5.0, 5.0)) == pytest.approx((1.0, 0.0))  # no overshoot
 
 
+@pytest.mark.parametrize("bad", [0.0, -5.0, float("nan"), float("inf"), float("-inf")])
+def test_affine_corrector_rejects_invalid_guard_limits(bad):
+    with pytest.raises(ValueError, match="max_correction_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_correction_mm=bad)
+    with pytest.raises(ValueError, match="max_outlier_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_outlier_mm=bad)
+
+
+def test_affine_corrector_ignores_outlier_touch():
+    corrector = AffineCorrector(centre=CENTRE_MM)
+    tablet = SimTablet(offset_mm=(3.0, -2.0), rotation_deg=1.0, nonlinearity_mm=0.0, noise_mm=0.0)
+    tap_errors(tablet, corrector, 15)
+    theta_x = list(corrector.theta_x)
+    theta_y = list(corrector.theta_y)
+    cov = [list(row) for row in corrector.cov]
+    taps = corrector.taps_since_reset
+
+    corrector.update((220.0, 0.0), (260.0, 10.0))  # > 25 mm away (e.g. stray palm touch)
+
+    assert corrector.theta_x == theta_x
+    assert corrector.theta_y == theta_y
+    assert corrector.cov == cov
+    assert corrector.taps_since_reset == taps
+
+    unbounded = AffineCorrector(centre=CENTRE_MM, max_outlier_mm=None)
+    unbounded.update((220.0, 0.0), (260.0, 10.0))
+    assert unbounded.taps_since_reset == 1
+    assert unbounded.theta_x[2] > 0.0
+
+
+def test_map_corrector_ignores_outlier_touch():
+    corrector = map_corrector()
+    tap_errors(SimTablet(), corrector, 30)
+    assert corrector.base.taps_since_reset > corrector.settle_taps
+
+    theta_x = list(corrector.base.theta_x)
+    theta_y = list(corrector.base.theta_y)
+    cov = [list(row) for row in corrector.base.cov]
+    taps = corrector.base.taps_since_reset
+    values = [list(v) for v in corrector.map.values]
+    weights = list(corrector.map.weights)
+
+    corrector.update((220.0, 0.0), (260.0, 0.0))  # > 25 mm outlier
+
+    assert corrector.base.theta_x == theta_x
+    assert corrector.base.theta_y == theta_y
+    assert corrector.base.cov == cov
+    assert corrector.base.taps_since_reset == taps
+    assert corrector.map.values == values
+    assert corrector.map.weights == weights
+
+    # Boundary case: raw distance <= limit, but subtracting the residual map pushes it over limit.
+    corrector.map.values = [[-2.0, 0.0] for _ in corrector.map.values]
+    values = [list(v) for v in corrector.map.values]
+    corrector.update((220.0, 0.0), (244.0, 0.0))  # raw 24 mm, adjusted 26 mm > 25 mm
+    assert corrector.base.taps_since_reset == taps
+    assert corrector.map.values == values
+    assert corrector.map.weights == weights
+
+
+def test_affine_corrector_clamps_runaway_correction():
+    target = (220.0, 10.0)
+    corrector = AffineCorrector(centre=CENTRE_MM, max_correction_mm=15.0)
+    corrector.theta_x[:] = [0.0, 0.0, -30.0]
+    corrector.theta_y[:] = [0.0, 0.0, -40.0]  # unclamped correction is (+30, +40), length 50 mm
+    cmd = corrector.command(target)
+    assert distance(cmd, target) == pytest.approx(15.0)
+    assert cmd == pytest.approx((229.0, 22.0))  # direction (3/5, 4/5) preserved
+
+    unclamped = AffineCorrector(centre=CENTRE_MM, max_correction_mm=None)
+    unclamped.theta_x[:] = [0.0, 0.0, -30.0]
+    unclamped.theta_y[:] = [0.0, 0.0, -40.0]
+    assert unclamped.command(target) == pytest.approx((250.0, 50.0))
+
+
+def test_map_corrector_clamps_combined_correction():
+    grid = ResidualMap(*nominal_frame().bounds_mm())
+    grid.values = [[-10.0, 0.0] for _ in grid.values]
+    base = AffineCorrector(centre=CENTRE_MM, max_correction_mm=15.0)
+    base.theta_x[:] = [0.0, 0.0, -10.0]  # combined with map would request +20 mm
+    corrector = MapCorrector(base, grid)
+    target = (220.0, 0.0)
+    cmd = corrector.command(target)
+    assert distance(cmd, target) == pytest.approx(15.0)
+    assert cmd == pytest.approx((235.0, 0.0))
+
+
+def test_affine_corrector_singular_matrix_falls_back_to_target():
+    target = (240.0, 20.0)
+    corrector = AffineCorrector(centre=CENTRE_MM)
+    corrector.theta_x[:] = [-corrector.scale, 0.0, 5.0]  # det == 0
+    assert corrector.command(target) == target
+
+    corrector.theta_x[:] = [-corrector.scale * (1.0 - 1e-7), 0.0, 5.0]  # |det| < 1e-6
+    assert corrector.command(target) == target
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, float("nan"), float("inf"), float("-inf")])
+def test_mean_offset_corrector_rejects_invalid_guard_limits(bad):
+    with pytest.raises(ValueError, match="max_correction_mm"):
+        MeanOffsetCorrector(max_correction_mm=bad)
+    with pytest.raises(ValueError, match="max_outlier_mm"):
+        MeanOffsetCorrector(max_outlier_mm=bad)
+
+
+def test_mean_offset_corrector_clamps_and_skips_outliers():
+    target = (220.0, 0.0)
+    corrector = MeanOffsetCorrector(max_correction_mm=1.0, max_outlier_mm=5.0)
+
+    # Touch 10 mm away exceeds max_outlier_mm=5: skipped, offset unchanged, counter incremented.
+    corrector.update(target, (230.0, 0.0))
+    assert corrector.offset == (0.0, 0.0)
+    assert corrector.skipped_outliers == 1
+
+    # Non-finite touch is also skipped.
+    corrector.update(target, (float("nan"), 0.0))
+    assert corrector.offset == (0.0, 0.0)
+    assert corrector.skipped_outliers == 2
+
+    # Valid touch updates offset without incrementing skipped_outliers.
+    corrector.update(target, (222.0, 0.0))
+    assert corrector.offset == pytest.approx((0.6, 0.0))
+    assert corrector.skipped_outliers == 2
+
+    # Command is clamped to max_correction_mm=1.0 while preserving direction.
+    corrector.offset = (-3.0, -4.0)
+    cmd = corrector.command(target)
+    assert distance(cmd, target) == pytest.approx(1.0)
+    assert cmd == pytest.approx((220.6, 0.8))
+
+    # Unbounded mode allows large finite touches/corrections, but still skips NaN touches/state.
+    unbounded = MeanOffsetCorrector(max_correction_mm=None, max_outlier_mm=None)
+    unbounded.update(target, (float("nan"), 0.0))
+    assert unbounded.offset == (0.0, 0.0)
+    assert unbounded.skipped_outliers == 1
+    unbounded.update(target, (230.0, 0.0))
+    assert unbounded.offset == pytest.approx((3.0, 0.0))
+    unbounded.offset = (-30.0, -40.0)
+    assert unbounded.command(target) == pytest.approx((250.0, 40.0))
+    unbounded.offset = (float("nan"), 0.0)
+    assert unbounded.command(target) == target
+
+
+@pytest.mark.parametrize("bad", [0.0, -2.0, float("nan"), float("inf"), float("-inf")])
+def test_affine_corrector_rejects_invalid_jump_mm(bad):
+    with pytest.raises(ValueError, match="jump_mm"):
+        AffineCorrector(centre=CENTRE_MM, jump_mm=bad)
+
+
+def test_affine_corrector_non_finite_theta_falls_back_even_when_unclamped():
+    target = (240.0, 20.0)
+    corrector = AffineCorrector(centre=CENTRE_MM, max_correction_mm=None)
+    corrector.theta_x[2] = float("nan")
+    assert corrector.command(target) == target
+    corrector.theta_x[2] = float("inf")
+    assert corrector.command(target) == target
+
+
+def test_affine_and_map_skip_nan_touch_and_count_skipped_outliers():
+    affine = AffineCorrector(centre=CENTRE_MM)
+    affine.update((220.0, 0.0), (260.0, 0.0))
+    affine.update((220.0, 0.0), (float("nan"), 0.0))
+    assert affine.skipped_outliers == 2
+    assert affine.taps_since_reset == 0
+    assert affine.theta_x == [0.0, 0.0, 0.0]
+
+    unbounded_affine = AffineCorrector(centre=CENTRE_MM, max_outlier_mm=None)
+    unbounded_affine.update((220.0, 0.0), (float("nan"), 0.0))
+    assert unbounded_affine.skipped_outliers == 1
+    assert unbounded_affine.taps_since_reset == 0
+    assert unbounded_affine.theta_x == [0.0, 0.0, 0.0]
+
+    mapped = map_corrector()
+    mapped.update((220.0, 0.0), (260.0, 0.0))
+    mapped.update((220.0, 0.0), (float("nan"), 0.0))
+    assert mapped.skipped_outliers == 2
+    assert mapped.base.taps_since_reset == 0
+    assert all(w == 0.0 for w in mapped.map.weights)
+
+    unbounded_mapped = MapCorrector(
+        AffineCorrector(centre=CENTRE_MM, max_outlier_mm=None),
+        ResidualMap(*nominal_frame().bounds_mm()),
+    )
+    unbounded_mapped.update((220.0, 0.0), (float("nan"), 0.0))
+    assert unbounded_mapped.skipped_outliers == 1
+    assert unbounded_mapped.base.taps_since_reset == 0
+
+
 def test_ipad_geometry():
     assert IPAD_11.mm_per_px == pytest.approx(25.4 / 264)
     assert IPAD_11.size_mm == pytest.approx((227.1, 157.8), abs=0.05)
