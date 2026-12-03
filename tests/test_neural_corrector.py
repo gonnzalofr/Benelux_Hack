@@ -867,10 +867,13 @@ def test_failed_best_export_preserves_previous_generation_and_resume_repairs(tmp
     assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 2
     assert json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))["step"] == 2
     latest = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)
+    assert latest["step"] == 2
     assert latest["best_score"] == pytest.approx(gen1_score)
 
-    # Now delete best.npz to simulate an externally broken best set and verify resume repairs it.
+    # Now delete the committed generation's best.npz and verify resume detects and repairs it.
     monkeypatch.undo()
+    ptr = json.loads((out_dir / "best_pointer.json").read_text(encoding="utf-8"))
+    (out_dir / ptr["generation_dir"] / "best.npz").unlink()
     (out_dir / "best.npz").unlink()
     worse = {
         suite: train_mod.SuiteSummary(99.0, 99.0, 99.0, 99.0, None, 0.0, 99.0)
@@ -879,12 +882,13 @@ def test_failed_best_export_preserves_previous_generation_and_resume_repairs(tmp
     monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: worse)
     train_mod.train(
         train_mod.build_parser().parse_args(
-            _tiny_train_argv(out_dir, "--resume", "--max-steps", "6", "--eval-every", "2")
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
         )
     )
     assert (out_dir / "best.npz").exists()
-    assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 6
-    assert json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))["step"] == 6
+    assert train_mod.resolve_best_generation(out_dir, expected_step=4).step == 4
+    assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 4
+    assert json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))["step"] == 4
 
 
 def test_push_artifacts_to_hf_validates_generation_and_commits_atomically(tmp_path, monkeypatch):
@@ -1131,3 +1135,273 @@ def test_run_tap_bench_cli_sim_with_neural_npz(tmp_path, monkeypatch):
     assert rc == 0
     lines = out_csv.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 11  # header + 10 trials
+
+
+@pytest.mark.parametrize("bad_budget", ["nan", "inf", "-1.0", "0.0"])
+def test_benchmark_cli_rejects_invalid_max_median_ms(monkeypatch, bad_budget):
+    from benelux_hack import neural_corrector
+
+    def should_not_run(**_kwargs):
+        raise AssertionError("benchmark should not run when --max-median-ms is invalid")
+
+    monkeypatch.setattr(neural_corrector, "benchmark_numpy_latency", should_not_run)
+    with pytest.raises(SystemExit) as exc_info:
+        neural_corrector._benchmark_main(["--max-median-ms", bad_budget])
+    assert exc_info.value.code != 0
+
+
+def test_save_npz_uses_unique_temp_file_and_cleans_only_its_own(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    import os
+
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=0
+    )
+    target = tmp_path / "weights.npz"
+    sentinel = tmp_path / "weights.npz.tmp"
+    sentinel.write_bytes(b"other-writer-staging")
+
+    weights.save_npz(target)
+    assert target.is_file()
+    assert sentinel.read_bytes() == b"other-writer-staging"
+
+    # Also verify a failed replace removes only its own temp file, leaving the sentinel intact.
+    def fail_replace(_src, _dst):
+        raise RuntimeError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(RuntimeError, match="simulated replace failure"):
+        weights.save_npz(target)
+    assert sentinel.read_bytes() == b"other-writer-staging"
+    leftover_tmps = [p.name for p in tmp_path.glob("*.tmp")]
+    assert leftover_tmps == ["weights.npz.tmp"]
+
+
+def test_commit_boundary_interrupt_preserves_previous_generation_pointer(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    import os
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "ptr_atomic"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    pointer_path = out_dir / "best_pointer.json"
+    assert pointer_path.is_file()
+    gen1_pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    assert gen1_pointer["step"] == 2
+    gen1_dir = out_dir / gen1_pointer["generation_dir"]
+    assert gen1_dir.is_dir()
+
+    # Force a better score at step 4, then interrupt right at the atomic pointer swap.
+    perfect = {
+        suite: train_mod.SuiteSummary(0.01, 0.01, 0.01, 0.01, 1.0, 1.0, 0.01)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: perfect)
+    real_replace = os.replace
+
+    def interrupt_pointer_swap(src, dst):
+        if Path(dst) == pointer_path:
+            raise KeyboardInterrupt
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", interrupt_pointer_swap)
+    res = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res["interrupted"] is True
+    assert json.loads(pointer_path.read_text(encoding="utf-8")) == gen1_pointer
+    assert [p.name for p in (out_dir / "generations").iterdir()] == [gen1_dir.name]
+    assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 2
+    assert torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)["step"] == 2
+
+
+def test_validation_and_upload_reject_readable_npz_from_different_generation(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import shutil
+    import types
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "npz_digest"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    step2_npz_copy = tmp_path / "step2_best.npz"
+    shutil.copy2(out_dir / "best.npz", step2_npz_copy)
+
+    # Advance to step 4 with an improved score so step 4 becomes the active best generation.
+    better = {
+        suite: train_mod.SuiteSummary(0.05, 0.05, 0.05, 0.05, 1.0, 1.0, 0.05)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: better)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+
+    # Swap step 4's NPZ with step 2's readable NPZ (both top-level and active generation dir).
+    ptr = json.loads((out_dir / "best_pointer.json").read_text(encoding="utf-8"))
+    gen4_npz = out_dir / ptr["generation_dir"] / "best.npz"
+    shutil.copy2(step2_npz_copy, gen4_npz)
+    shutil.copy2(step2_npz_copy, out_dir / "best.npz")
+    # Confirm the swapped NPZ is still a perfectly readable archive.
+    load_weights_npz(gen4_npz)
+
+    assert train_mod._validate_best_generation(out_dir, expected_best_step=4) is False
+
+    # Stub huggingface_hub so we verify upload fails before touching the network.
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = lambda: (_ for _ in ()).throw(AssertionError("should not contact HF"))  # type: ignore[attr-defined]
+    fake_mod.CommitOperationAdd = object  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+    with pytest.raises(ValueError, match="digest|corrupted|disagree"):
+        train_mod.push_artifacts_to_hf(out_dir, "your-org/your-model")
+
+
+def test_interrupt_during_eval_retains_previous_checkpoint(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "interrupt_eval"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+
+    # Interrupt inside run_eval at step 4 before the eval CSV row is written.
+    def fail_eval(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", fail_eval)
+    res = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res["interrupted"] is True
+    # latest.pt must stay at step 2 so resuming re-runs and logs step 4 without a permanent gap.
+    assert torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)["step"] == 2
+
+    monkeypatch.undo()
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    with (out_dir / "eval_log.csv").open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [2, 4]
+
+
+def test_resume_blocks_hf_upload_when_best_generation_rejected_and_unrepaired(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "rejected_upload"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    # Tamper latest.pt so it expects a step-4 best set while disk only holds step 2.
+    ckpt = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)
+    ckpt["step"] = 4
+    ckpt["best_step"] = 4
+    ckpt["best_score"] = 0.5
+    torch.save(ckpt, out_dir / "latest.pt")
+
+    push_calls: list[object] = []
+    monkeypatch.setattr(
+        train_mod, "push_artifacts_to_hf", lambda *a, **kw: push_calls.append((a, kw))
+    )
+    with pytest.raises(ValueError, match="best generation"):
+        train_mod.train(
+            train_mod.build_parser().parse_args(
+                _tiny_train_argv(
+                    out_dir,
+                    "--resume",
+                    "--max-steps",
+                    "4",
+                    "--eval-every",
+                    "2",
+                    "--hf-repo",
+                    "your-org/your-model",
+                    "--push-hf",
+                )
+            )
+        )
+    assert push_calls == []
+
+
+def test_upload_only_validates_and_commits_single_generation_and_hint_uses_it(
+    tmp_path, monkeypatch, capsys
+):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import types
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "upload_only"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(
+                out_dir,
+                "--max-steps",
+                "2",
+                "--eval-every",
+                "2",
+                "--hf-repo",
+                "your-org/your-model",
+            )
+        )
+    )
+    stdout = capsys.readouterr().out
+    assert "--upload-only" in stdout
+    assert "hf upload " not in stdout
+
+    # --upload-only without --hf-repo must fail fast.
+    with pytest.raises(ValueError, match="--upload-only"):
+        train_mod.main(["--upload-only", "--out", str(out_dir)])
+
+    commits: list[dict[str, object]] = []
+
+    class FakeCommitOpAdd:
+        def __init__(self, path_in_repo: str, path_or_fileobj: str) -> None:
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
+
+    class FakeHfApi:
+        def create_repo(self, **kwargs):
+            return None
+
+        def create_commit(self, **kwargs):
+            commits.append(kwargs)
+
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = FakeHfApi  # type: ignore[attr-defined]
+    fake_mod.CommitOperationAdd = FakeCommitOpAdd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    rc = train_mod.main(
+        ["--upload-only", "--out", str(out_dir), "--hf-repo", "your-org/your-model"]
+    )
+    assert rc == 0
+    assert len(commits) == 1
+    paths_in_repo = {op.path_in_repo for op in commits[0]["operations"]}  # type: ignore[attr-defined]
+    assert paths_in_repo == {"best.npz", "best.pt", "best_summary.json", "eval_log.csv"}

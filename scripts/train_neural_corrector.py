@@ -22,12 +22,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import io
 import json
 import math
+import os
 import random
+import shutil
 import statistics
 import sys
+import tempfile
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -704,6 +710,68 @@ def format_comparison_table(
 # -- Checkpointing & optional Hugging Face upload ---------------------------------------------
 
 
+BEST_POINTER_FILENAME = "best_pointer.json"
+BEST_POINTER_VERSION = 1
+REQUIRED_BEST_FILES = ("best.pt", "best.npz", "best_summary.json")
+
+
+@dataclass(frozen=True)
+class BestGeneration:
+    """Verified best-checkpoint generation resolved from `best_pointer.json`."""
+
+    step: int
+    generation_dir: Path
+    pt_path: Path
+    npz_path: Path
+    summary_path: Path
+    sha256: dict[str, str]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes to a unique temp file in `path.parent`, close it, then atomically replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy `src` into `dst` via a unique temp file in `dst.parent` and atomic os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            with src.open("rb") as reader:
+                shutil.copyfileobj(reader, handle)
+            handle.flush()
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _build_checkpoint_payload(
     *,
     model: InContextCorrectorNet,
@@ -747,20 +815,36 @@ def save_checkpoint(
         best_step=best_step,
         centre_mm=centre_mm,
     )
-    tmp = path.with_name(path.name + ".tmp")
+    tmp_path: Path | None = None
     try:
-        torch.save(payload, tmp)
-        tmp.replace(path)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            torch.save(payload, handle)
+            handle.flush()
+        os.replace(tmp_path, path)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _sync_top_level_best(out_dir: Path, gen: BestGeneration) -> None:
+    """Refresh top-level convenience copies from the committed generation directory."""
+    for name, src in (
+        ("best.pt", gen.pt_path),
+        ("best.npz", gen.npz_path),
+        ("best_summary.json", gen.summary_path),
+    ):
+        dst = out_dir / name
+        if not dst.is_file() or _sha256_file(dst) != gen.sha256[name]:
+            _atomic_copy_file(src, dst)
 
 
 def _stage_and_commit_best_generation(
     *,
-    best_pt_path: Path,
-    best_npz_path: Path,
-    summary_json_path: Path,
+    out_dir: Path,
     model: InContextCorrectorNet,
     optimizer: torch.optim.Optimizer,
     step: int,
@@ -768,14 +852,23 @@ def _stage_and_commit_best_generation(
     score: float,
     summary: dict[str, Any],
     centre_mm: Point = CENTRE_MM,
-) -> None:
-    """Stage best.pt, best.npz, and best_summary.json to temp files before replacing any target."""
-    best_pt_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pt = best_pt_path.with_name(best_pt_path.name + ".tmp")
-    tmp_npz = best_npz_path.with_name(best_npz_path.name + ".tmp")
-    tmp_summary = summary_json_path.with_name(summary_json_path.name + ".tmp")
+) -> tuple[BestGeneration, dict[str, Any]]:
+    """Stage best.pt, best.npz, and best_summary.json in a unique directory and commit one pointer.
+
+    The single `os.replace` onto `best_pointer.json` is the atomic commit boundary: any failure
+    before or during that swap deletes the staged directory and leaves the previous committed
+    generation untouched.
+    """
+    gen_dir = out_dir / "generations" / f"step_{step:06d}_{uuid.uuid4().hex[:8]}"
+    gen_dir.mkdir(parents=True, exist_ok=False)
+    pointer_path = out_dir / BEST_POINTER_FILENAME
     try:
-        payload = _build_checkpoint_payload(
+        gen_pt = gen_dir / "best.pt"
+        gen_npz = gen_dir / "best.npz"
+        gen_summary = gen_dir / "best_summary.json"
+
+        save_checkpoint(
+            gen_pt,
             model=model,
             optimizer=optimizer,
             step=step,
@@ -784,38 +877,139 @@ def _stage_and_commit_best_generation(
             best_step=step,
             centre_mm=centre_mm,
         )
-        torch.save(payload, tmp_pt)
-        export_weights_npz(model, tmp_npz, centre_mm=centre_mm)
-        tmp_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        export_weights_npz(model, gen_npz, centre_mm=centre_mm)
+        pt_sha = _sha256_file(gen_pt)
+        npz_sha = _sha256_file(gen_npz)
 
-        # Swap the completed files into place only once all three writes succeeded.
-        tmp_pt.replace(best_pt_path)
-        tmp_npz.replace(best_npz_path)
-        tmp_summary.replace(summary_json_path)
+        summary_with_digests = {
+            **summary,
+            "artifacts_sha256": {"best.pt": pt_sha, "best.npz": npz_sha},
+        }
+        _atomic_write_bytes(
+            gen_summary, (json.dumps(summary_with_digests, indent=2) + "\n").encode("utf-8")
+        )
+        summary_sha = _sha256_file(gen_summary)
+
+        digests = {
+            "best.pt": pt_sha,
+            "best.npz": npz_sha,
+            "best_summary.json": summary_sha,
+        }
+        pointer_payload = {
+            "version": BEST_POINTER_VERSION,
+            "step": int(step),
+            "composite_mean_mm": round(score, 4),
+            "generation_dir": gen_dir.relative_to(out_dir).as_posix(),
+            "sha256": digests,
+        }
+        # Single atomic commit boundary for the entire generation.
+        _atomic_write_bytes(
+            pointer_path, (json.dumps(pointer_payload, indent=2) + "\n").encode("utf-8")
+        )
     except BaseException:
-        for tmp in (tmp_pt, tmp_npz, tmp_summary):
-            tmp.unlink(missing_ok=True)
+        shutil.rmtree(gen_dir, ignore_errors=True)
         raise
+
+    generation = BestGeneration(
+        step=int(step),
+        generation_dir=gen_dir,
+        pt_path=gen_pt,
+        npz_path=gen_npz,
+        summary_path=gen_summary,
+        sha256=digests,
+    )
+    return generation, summary_with_digests
+
+
+def resolve_best_generation(out_dir: Path, *, expected_step: int | None = None) -> BestGeneration:
+    """Resolve `best_pointer.json` once and verify steps, readability, and SHA-256 digests."""
+    pointer_path = out_dir / BEST_POINTER_FILENAME
+    if not pointer_path.is_file():
+        raise FileNotFoundError(f"missing {BEST_POINTER_FILENAME} in {out_dir}")
+
+    try:
+        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    except Exception as error:
+        raise ValueError(f"corrupted {pointer_path}: {error}") from error
+    if not isinstance(pointer, dict) or pointer.get("version") != BEST_POINTER_VERSION:
+        raise ValueError(f"unsupported or malformed {pointer_path}")
+
+    raw_step = pointer.get("step")
+    if isinstance(raw_step, bool) or not isinstance(raw_step, int):
+        raise ValueError(f"invalid step in {pointer_path}: {raw_step!r}")
+    gen_rel = pointer.get("generation_dir")
+    if not isinstance(gen_rel, str) or not gen_rel:
+        raise ValueError(f"invalid generation_dir in {pointer_path}: {gen_rel!r}")
+    digests = pointer.get("sha256")
+    if not isinstance(digests, dict) or not all(
+        isinstance(digests.get(name), str) and digests[name] for name in REQUIRED_BEST_FILES
+    ):
+        raise ValueError(f"missing artifact SHA-256 digests in {pointer_path}")
+
+    root = out_dir.resolve()
+    gen_dir = (out_dir / gen_rel).resolve()
+    if gen_dir == root or not gen_dir.is_relative_to(root):
+        raise ValueError(f"generation_dir {gen_rel!r} escapes output directory {out_dir}")
+
+    missing = [name for name in REQUIRED_BEST_FILES if not (gen_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing generation artifact(s) {missing} in {gen_dir}")
+
+    for name in REQUIRED_BEST_FILES:
+        actual = _sha256_file(gen_dir / name)
+        if actual != digests[name]:
+            raise ValueError(
+                f"digest mismatch for {name} in {gen_dir}: expected {digests[name]}, got {actual}"
+            )
+
+    try:
+        summary = json.loads((gen_dir / "best_summary.json").read_text(encoding="utf-8"))
+    except Exception as error:
+        raise ValueError(f"corrupted best_summary.json in {gen_dir}: {error}") from error
+    summary_step = summary.get("step") if isinstance(summary, dict) else None
+    if (
+        isinstance(summary_step, bool)
+        or not isinstance(summary_step, int)
+        or summary_step != raw_step
+    ):
+        raise ValueError(
+            f"best_summary.json step ({summary_step!r}) disagrees with pointer step ({raw_step})"
+        )
+    summary_digests = summary.get("artifacts_sha256")
+    if (
+        not isinstance(summary_digests, dict)
+        or summary_digests.get("best.pt") != digests["best.pt"]
+        or summary_digests.get("best.npz") != digests["best.npz"]
+    ):
+        raise ValueError(f"best_summary.json artifact digests disagree with {pointer_path}")
+
+    pt_ckpt = torch.load(gen_dir / "best.pt", map_location="cpu", weights_only=True)
+    pt_step = pt_ckpt.get("step") if isinstance(pt_ckpt, dict) else None
+    if isinstance(pt_step, bool) or not isinstance(pt_step, int) or pt_step != raw_step:
+        raise ValueError(f"best.pt step ({pt_step!r}) disagrees with pointer step ({raw_step})")
+    if expected_step is not None and raw_step != expected_step:
+        raise ValueError(
+            f"active best generation is at step {raw_step}, expected step {expected_step}"
+        )
+
+    load_weights_npz(gen_dir / "best.npz")
+    return BestGeneration(
+        step=raw_step,
+        generation_dir=gen_dir,
+        pt_path=gen_dir / "best.pt",
+        npz_path=gen_dir / "best.npz",
+        summary_path=gen_dir / "best_summary.json",
+        sha256={name: str(digests[name]) for name in REQUIRED_BEST_FILES},
+    )
 
 
 def _validate_best_generation(out_dir: Path, expected_best_step: int | None) -> bool:
-    """Return True if best.pt, best.npz, and best_summary.json exist, load, and agree on step."""
-    best_pt = out_dir / "best.pt"
-    best_npz = out_dir / "best.npz"
-    summary_json = out_dir / "best_summary.json"
-    if not all(p.is_file() and p.stat().st_size > 0 for p in (best_pt, best_npz, summary_json)):
-        return False
+    """Return True if `best_pointer.json` resolves to a complete, digest-verified generation."""
     try:
-        summary = json.loads(summary_json.read_text(encoding="utf-8"))
-        summary_step = int(summary["step"])
-        pt_ckpt = torch.load(best_pt, map_location="cpu", weights_only=True)
-        pt_step = int(pt_ckpt["step"])
-        load_weights_npz(best_npz)
+        resolve_best_generation(out_dir, expected_step=expected_best_step)
     except Exception:
         return False
-    if summary_step != pt_step:
-        return False
-    return expected_best_step is None or pt_step == expected_best_step
+    return True
 
 
 def _reconcile_eval_log(eval_csv_path: Path, max_step: int) -> bool:
@@ -837,51 +1031,38 @@ def _reconcile_eval_log(eval_csv_path: Path, max_step: int) -> bool:
                 continue
             if row_step <= max_step:
                 kept_rows.append([str(row[col]) for col in EVAL_LOG_COLUMNS])
-    tmp = eval_csv_path.with_name(eval_csv_path.name + ".tmp")
-    try:
-        with tmp.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(EVAL_LOG_COLUMNS)
-            writer.writerows(kept_rows)
-        tmp.replace(eval_csv_path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(EVAL_LOG_COLUMNS)
+    writer.writerows(kept_rows)
+    _atomic_write_bytes(eval_csv_path, buf.getvalue().encode("utf-8"))
     return True
 
 
-def push_artifacts_to_hf(out_dir: Path, repo_id: str) -> None:
+def push_artifacts_to_hf(out_dir: Path, repo_id: str, *, expected_step: int | None = None) -> None:
     """Upload a verified best generation to Hugging Face Hub in one atomic commit (opt-in)."""
-    required = ("best.npz", "best.pt", "best_summary.json")
-    missing = [name for name in required if not (out_dir / name).is_file()]
-    if missing:
-        raise FileNotFoundError(
-            f"cannot upload to {repo_id}: missing required artifact(s) {missing} in {out_dir}"
-        )
-    if not _validate_best_generation(out_dir, expected_best_step=None):
-        raise ValueError(
-            f"cannot upload to {repo_id}: best.pt, best.npz, and best_summary.json in {out_dir} "
-            "are corrupted or disagree on step"
-        )
-    summary = json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))
-    best_step = int(summary["step"])
+    gen = resolve_best_generation(out_dir, expected_step=expected_step)
 
     from huggingface_hub import CommitOperationAdd, HfApi
 
-    files_to_upload = list(required)
-    if (out_dir / "eval_log.csv").is_file():
-        files_to_upload.append("eval_log.csv")
     operations = [
-        CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(out_dir / name))
-        for name in files_to_upload
+        CommitOperationAdd(path_in_repo="best.npz", path_or_fileobj=str(gen.npz_path)),
+        CommitOperationAdd(path_in_repo="best.pt", path_or_fileobj=str(gen.pt_path)),
+        CommitOperationAdd(path_in_repo="best_summary.json", path_or_fileobj=str(gen.summary_path)),
     ]
+    eval_csv = out_dir / "eval_log.csv"
+    if eval_csv.is_file():
+        operations.append(
+            CommitOperationAdd(path_in_repo="eval_log.csv", path_or_fileobj=str(eval_csv))
+        )
+
     api = HfApi()
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
     api.create_commit(
         repo_id=repo_id,
         repo_type="model",
         operations=operations,
-        commit_message=f"Upload neural corrector best generation (step {best_step})",
+        commit_message=f"Upload neural corrector best generation (step {gen.step})",
     )
 
 
@@ -976,10 +1157,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="actually upload best artifacts to --hf-repo after training",
     )
+    parser.add_argument(
+        "--upload-only",
+        action="store_true",
+        help="skip training and upload the verified best generation from --out to --hf-repo",
+    )
     return parser
 
 
 def _validate_train_args(args: argparse.Namespace) -> None:
+    if getattr(args, "upload_only", False):
+        if not args.hf_repo:
+            raise ValueError("--upload-only requires --hf-repo")
+        return
     if not math.isfinite(args.hours) or args.hours < 0.0:
         raise ValueError(f"--hours must be finite and >= 0, got {args.hours!r}")
     if args.max_steps is None and args.hours <= 0.0:
@@ -1036,15 +1226,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     latest_path = out_dir / "latest.pt"
-    best_pt_path = out_dir / "best.pt"
-    best_npz_path = out_dir / "best.npz"
     eval_csv_path = out_dir / "eval_log.csv"
-    summary_json_path = out_dir / "best_summary.json"
 
     step = 0
     prior_elapsed_s = 0.0
     best_score = float("inf")
     best_step: int | None = None
+    best_generation_valid = False
     resumed = False
     if args.resume and latest_path.exists():
         ckpt = torch.load(latest_path, map_location=device, weights_only=True)
@@ -1067,14 +1255,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         raw_best_step = ckpt.get("best_step")
         best_step = None if raw_best_step is None else int(raw_best_step)
         resumed = True
-        if math.isfinite(best_score) and not _validate_best_generation(out_dir, best_step):
-            print(
-                f"Warning: best artifacts in {out_dir} are missing or out of sync; "
-                "resetting best_score so the next evaluation repairs them.",
-                flush=True,
-            )
-            best_score = float("inf")
-            best_step = None
+        if math.isfinite(best_score):
+            try:
+                restored_gen = resolve_best_generation(out_dir, expected_step=best_step)
+            except Exception:
+                print(
+                    f"Warning: best artifacts in {out_dir} are missing or out of sync; "
+                    "resetting best_score so the next evaluation repairs them.",
+                    flush=True,
+                )
+                best_score = float("inf")
+                best_step = None
+                best_generation_valid = False
+            else:
+                best_step = restored_gen.step
+                best_generation_valid = True
+                _sync_top_level_best(out_dir, restored_gen)
         print(
             f"Resumed from {latest_path} at step {step} "
             f"(prior elapsed {prior_elapsed_s / 60:.1f} min, best {best_score:.3f} mm)",
@@ -1127,9 +1323,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     last_summary: dict[str, Any] = {}
     start_step = step
     last_eval_step = step
+    in_eval = False
 
     def run_eval(cur_step: int, cur_elapsed: float, avg_loss: float, cur_lr: float) -> None:
-        nonlocal best_score, best_step, last_summary, last_eval_step
+        nonlocal best_score, best_step, best_generation_valid, last_summary, last_eval_step
+        nonlocal in_eval
+        in_eval = True
         model.eval()
         neural_res = evaluate_neural_batched(model, eval_seeds, device)
         score = composite_score(neural_res)
@@ -1156,10 +1355,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     for suite in SUITES
                 },
             }
-            _stage_and_commit_best_generation(
-                best_pt_path=best_pt_path,
-                best_npz_path=best_npz_path,
-                summary_json_path=summary_json_path,
+            committed_gen, committed_summary = _stage_and_commit_best_generation(
+                out_dir=out_dir,
                 model=model,
                 optimizer=optimizer,
                 step=cur_step,
@@ -1168,10 +1365,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 summary=candidate_summary,
                 centre_mm=CENTRE_MM,
             )
-            # Only publish the new best_score after all three best artifacts are committed.
+            # Pointer switch succeeded: publish new best state before refreshing top-level copies.
             best_score = score
             best_step = cur_step
-            last_summary = candidate_summary
+            best_generation_valid = True
+            last_summary = committed_summary
+            _sync_top_level_best(out_dir, committed_gen)
 
         def fmt_opt(val: float | None) -> str:
             return "" if val is None else f"{val:.2f}"
@@ -1209,6 +1408,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             best_step=best_step,
         )
         last_eval_step = cur_step
+        in_eval = False
 
         tag = " *NEW BEST*" if is_best else ""
         print(
@@ -1286,7 +1486,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
 
         # Final evaluation only if new steps completed since startup and not just evaluated.
-        if step > start_step and (step != last_eval_step or not best_npz_path.exists()):
+        if step > start_step and (step != last_eval_step or not best_generation_valid):
             avg_loss = statistics.fmean(rolling_losses) if rolling_losses else loss_history[-1]
             run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
     except KeyboardInterrupt:
@@ -1296,7 +1496,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "\nInterrupted during optimizer update; retaining last consistent checkpoint.",
                 flush=True,
             )
-        elif step > start_step:
+        elif in_eval or (
+            step > start_step and step % args.eval_every == 0 and step != last_eval_step
+        ):
+            print(
+                "\nInterrupted during evaluation before logging/checkpointing; "
+                "retaining previous checkpoint.",
+                flush=True,
+            )
+        elif step > start_step and step != last_eval_step:
             print(
                 f"\nInterrupted at step {step}; saving latest checkpoint before exit...",
                 flush=True,
@@ -1322,14 +1530,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if interrupted:
             print("Skipping Hugging Face upload because training was interrupted.", flush=True)
         elif args.push_hf:
+            if not best_generation_valid or best_step is None:
+                raise ValueError(
+                    f"refusing to upload to {args.hf_repo}: no verified best generation "
+                    f"matches the current run in {out_dir}"
+                )
             print(f"Uploading best artifacts to Hugging Face repo {args.hf_repo}...", flush=True)
-            push_artifacts_to_hf(out_dir, args.hf_repo)
+            push_artifacts_to_hf(out_dir, args.hf_repo, expected_step=best_step)
             print(f"Uploaded: https://huggingface.co/{args.hf_repo}", flush=True)
         else:
             print(
-                f"To publish weights to HF Hub (never git!), run:\n"
-                f"  hf upload {args.hf_repo} {best_npz_path} best.npz\n"
-                f"  hf upload {args.hf_repo} {summary_json_path} best_summary.json",
+                "To publish the verified best generation to HF Hub in one atomic commit "
+                "(never git!), run:\n"
+                f"  python scripts/train_neural_corrector.py --upload-only --out {out_dir} "
+                f"--hf-repo {args.hf_repo}",
                 flush=True,
             )
 
@@ -1343,8 +1557,30 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def upload_only(out_dir: Path, repo_id: str) -> int:
+    """Validate and upload the active best generation from `out_dir` without running training."""
+    expected_step: int | None = None
+    latest_path = out_dir / "latest.pt"
+    if latest_path.is_file():
+        ckpt = torch.load(latest_path, map_location="cpu", weights_only=True)
+        best_score = float(ckpt.get("best_score", float("inf")))
+        raw_best_step = ckpt.get("best_step")
+        if not math.isfinite(best_score) or raw_best_step is None:
+            raise ValueError(
+                f"refusing to upload: {latest_path} records no committed best generation yet"
+            )
+        expected_step = int(raw_best_step)
+    print(f"Uploading verified best generation from {out_dir} to {repo_id}...", flush=True)
+    push_artifacts_to_hf(out_dir, repo_id, expected_step=expected_step)
+    print(f"Uploaded: https://huggingface.co/{repo_id}", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.upload_only:
+        _validate_train_args(args)
+        return upload_only(Path(args.out), args.hf_repo)
     result = train(args)
     return 130 if result.get("interrupted") else 0
 

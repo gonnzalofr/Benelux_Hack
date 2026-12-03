@@ -21,6 +21,7 @@ import os
 import platform
 import random
 import statistics
+import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -752,14 +753,19 @@ class NumpyTransformerWeights:
             "meta_centre_mm": np.array(self.centre_mm, dtype=np.float32),
             **self.params,
         }
-        # Write through a temp file via a binary stream (avoids np.savez appending ".npz").
-        tmp = target.with_name(target.name + ".tmp")
+        # Write through a unique temp file in the destination dir, close it, then replace.
+        tmp_path: Path | None = None
         try:
-            with tmp.open("wb") as handle:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+            ) as handle:
+                tmp_path = Path(handle.name)
                 np.savez(handle, **payload)
-            tmp.replace(target)
+                handle.flush()
+            os.replace(tmp_path, target)
         except BaseException:
-            tmp.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise
 
     @classmethod
@@ -1342,6 +1348,10 @@ def _benchmark_main(argv: list[str] | None = None) -> int:
         help="optional median latency budget in ms (exits non-zero if exceeded)",
     )
     args = parser.parse_args(argv)
+    if args.max_median_ms is not None and (
+        not math.isfinite(args.max_median_ms) or args.max_median_ms <= 0.0
+    ):
+        parser.error(f"--max-median-ms must be finite and > 0, got {args.max_median_ms!r}")
     stats = benchmark_numpy_latency(runs=args.runs, warmup=args.warmup, npz_path=args.npz)
     env_str = " ".join(f"{k}={v}" for k, v in stats["thread_env"].items())
     print(

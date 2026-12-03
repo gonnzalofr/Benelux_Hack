@@ -117,21 +117,31 @@ python scripts/train_neural_corrector.py \
 
 Outputs are written under `results/neural_corrector/` (gitignored):
 
-- `best.npz`: portable pure-NumPy weights for the demo laptop (~1.6 MB).
-- `best.pt`: PyTorch checkpoint with config, weights, and optimizer state.
+- `best_pointer.json` + `generations/step_<N>_<id>/`: authoritative atomic generation pointer and
+  SHA-256-verified artifact bundle (`best.pt`, `best.npz`, `best_summary.json`), committed in one
+  rename so interrupted exports never mix generations.
+- `best.npz`: synced top-level portable pure-NumPy weights for the demo laptop (~1.6 MB).
+- `best.pt`: synced top-level PyTorch checkpoint with config, weights, and optimizer state.
 - `latest.pt`: most recent checkpoint for `--resume`.
 - `eval_log.csv`: flushed per-checkpoint learning curve across all 3 held-out suites.
-- `best_summary.json`: best head-to-head comparison against all 4 classical baselines.
+- `best_summary.json`: synced top-level best head-to-head comparison against all 4 classical baselines.
 
 **Never commit `.pt` or `.npz` checkpoints to git** (`REVIEW.md` rule 2). Share trained weights
 via the Hugging Face Hub (opt-in only, using credentials from `HF_TOKEN` or `hf auth login`).
-Replace `your-org/your-model` with your Hugging Face model repository ID; upload runs as one
-atomic commit after training finishes cleanly and is skipped if training is interrupted with Ctrl+C:
+Replace `your-org/your-model` with your Hugging Face model repository ID; upload verifies
+`best_pointer.json` and all SHA-256 digests, commits the full generation atomically, and is skipped
+if training is interrupted with Ctrl+C:
 
 ```bash
+# Train and publish on clean completion
 python scripts/train_neural_corrector.py \
   --hours 14.0 --out results/neural_corrector \
   --hf-repo your-org/your-model --push-hf
+
+# Or publish an already-trained, verified generation without running training
+python scripts/train_neural_corrector.py \
+  --upload-only --out results/neural_corrector \
+  --hf-repo your-org/your-model
 ```
 
 ## Running Through `scripts/run_tap_bench.py`
@@ -155,13 +165,18 @@ python scripts/run_tap_bench.py --tapper dobot --corrector neural \
 ## Loading Trained Weights on the Demo Laptop
 
 Drop `best.npz` (or `best.pt`) straight into any `bench.run_trial` loop — no GPU or PyTorch
-required for `.npz`. Note that `tap_fn` is a caller-supplied callback and `bench.run_trial` does
-not enforce workspace bounds: any hardware `tap_fn` must check workspace/joint limits before
-sending commands and disable torque or return the arm to rest on Ctrl+C or an exception
-(`REVIEW.md` rule 3).
+required for `.npz`. For hardware sessions (`REVIEW.md` rule 3):
+
+- Keep workspace and joint-limit checks inside the caller-supplied `tap_fn` (since `bench.run_trial`
+  does not enforce workspace bounds).
+- Wrap the **entire trial loop** while torque/hardware is active (including time between `tap_fn`
+  calls and model inference) in a hardware context manager (such as
+  `with DobotArm.from_config() as arm:`) or a `try/finally` block that disables torque or returns
+  the arm to rest on Ctrl+C or any exception.
 
 ```python
 from benelux_hack.bench import run_trial
+from benelux_hack.dobot import DobotArm
 from benelux_hack.neural_corrector import NeuralCorrector
 
 # Fast pure-NumPy backend (< 1 ms typical on laptop CPU, no torch import)
@@ -170,9 +185,18 @@ corrector = NeuralCorrector.from_npz("results/neural_corrector/best.npz")
 # Or load the PyTorch checkpoint directly (CPU or CUDA)
 # corrector = NeuralCorrector.from_pt("results/neural_corrector/best.pt", device="cpu")
 
-# tap_fn is caller-supplied; run_trial does not check workspace bounds.
-# A hardware tap_fn must validate command bounds and stop safely on Ctrl+C or error.
-error_mm = run_trial(trial_id=0, target=(220.0, 0.0), corrector=corrector, tap=tap_fn)
+# Hardware cleanup wraps the entire session while the arm is active (including time
+# between taps and neural inference). On Ctrl+C or any exception, leaving the `with`
+# block halts motion, lifts to hover/rest, and closes the port safely (REVIEW.md rule 3).
+with DobotArm.from_config() as arm:
+
+    def tap_fn(command_mm: tuple[float, float]) -> tuple[float, float]:
+        # Workspace and joint-limit checks stay inside tap_fn before moving.
+        arm.tap(*command_mm)
+        return read_tablet_touch_mm()  # caller-supplied tablet touch readout
+
+    for trial_id, target in enumerate(targets):
+        error_mm = run_trial(trial_id=trial_id, target=target, corrector=corrector, tap=tap_fn)
 ```
 
 ## Pure-NumPy CPU Latency Benchmark
