@@ -83,3 +83,47 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 - No ports in code: put them in `.env` (see `.env.example`).
 - Tap logs (`results/`) stay out of git.
 - One small PR per part. Branches are named `<name>/<topic>`, e.g. `tuana/test-app`.
+
+## Task B: tablet test app
+
+**What it is:** a small web server on the laptop and one web page on the tablet. The tablet joins the
+same Wi-Fi and opens `http://LAPTOP-IP:5000/`. The page shows an object and its grab point, and
+sends every touch to the server, which saves it to `results/taps.csv`.
+
+**Files:**
+
+| File | Owner | Job |
+|---|---|---|
+| `app/static/index.html` | Tuana | The tablet page: shows the target, catches touches, sends them |
+| `app/server.py` | Teammate | Flask server: picks targets, saves taps, serves data to A and C |
+| `app/API.md` | Both | **The contract.** Endpoints, JSON fields, coordinates, CSV columns |
+| `app/CLAUDE.md` / `AGENTS.md` | Both | Rules for your AI agents so they stay consistent |
+| `app/objects.json` | Both (D adds photos) | Objects and their grab points |
+
+**Setup (both laptops):**
+
+1. GitHub Desktop: **Fetch origin**, **Pull**.
+2. `conda activate lerobot`, then `pip install flask`.
+3. Start the server: `python app/server.py`. Open `http://localhost:5000/` and click: a row
+   appears in `results/taps.csv`.
+4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/` on the tablet.
+   If it doesn't load, allow Python through the Windows firewall (private networks).
+
+**How you two work together:**
+
+- Each person works on their own branch: `tuana/tablet-page` and `FRIEND/server`.
+- Only edit your own file. If you need a change in the other file or in the API, say it out loud,
+  update `app/API.md` first, then both code it.
+- Commit and open a small PR often (every hour or so), so you both stay up to date.
+
+**Steps:**
+
+| | Tuana (page) | Teammate (server) |
+|---|---|---|
+| 1 | Run the starter, tap with a finger, see the red dot | Run the starter, check `taps.csv` fills |
+| 2 | Full-screen button, bigger target, hide the controls | Keep a history of targets per `trial_id` |
+| 3 | Test with the stylus on the real tablet | `GET /api/taps` filters for C's loop; a reset endpoint |
+| 4 | Show the last error big on screen for the demo | Help C: `POST /api/next`, wait for the tap, read the error |
+
+**First goal:** a finger tap on the tablet makes a new row in `results/taps.csv`. The starter code
+already does this, so step 1 is just checking it works on your laptops and the tablet.

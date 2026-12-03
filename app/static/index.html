@@ -1,0 +1,107 @@
+<!doctype html>
+<!--
+  Task B tablet page (owner: Tuana).
+  Shows the current object with its grab point and sends every touch to the server.
+  The rules for talking to the server are in app/API.md: read that before changing fetch() calls.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- Stop the tablet from zooming or scrolling when the stylus taps. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Grasp test bench</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #eee;
+                 font-family: sans-serif; touch-action: none; user-select: none; }
+    /* The stage fills the whole screen. Photo, target and touch dots sit on top of it. */
+    #stage { position: fixed; inset: 0; }
+    /* object-fit: fill stretches the photo to the screen, so photo coords = screen coords. */
+    #photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
+    #label { position: absolute; top: 40%; width: 100%; text-align: center; font-size: 6vw; opacity: .4; }
+    .dot { position: absolute; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
+    #target { width: 40px; height: 40px; border: 4px solid #0f0; box-sizing: border-box; }
+    .touch { width: 14px; height: 14px; background: #f33; }
+    #status { position: absolute; left: 8px; bottom: 8px; font-size: 14px; opacity: .8; }
+    #controls { position: absolute; right: 8px; top: 8px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <img id="photo" alt="" hidden>
+    <div id="label"></div>
+    <div id="target" class="dot" hidden></div>
+  </div>
+  <div id="status">Connecting...</div>
+  <div id="controls">
+    <!-- Finger mode: after each tap the page asks for the next target itself (testing without the robot). -->
+    <label><input type="checkbox" id="fingerMode" checked> finger mode</label>
+  </div>
+
+  <script>
+    let trial = { trial_id: 0, target: null };  // what the server says is shown now
+
+    const $ = (id) => document.getElementById(id);
+
+    // Draw the current trial: photo (or the object name) and the green target ring.
+    function draw() {
+      $("photo").hidden = !trial.image;
+      if (trial.image) $("photo").src = trial.image;
+      $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
+      $("target").hidden = !trial.target;
+      if (trial.target) {
+        $("target").style.left = trial.target.x * 100 + "%";
+        $("target").style.top = trial.target.y * 100 + "%";
+      }
+      document.querySelectorAll(".touch").forEach((el) => el.remove());  // clear old red dots
+    }
+
+    // Ask the server what to show. Called about 3 times a second (see API.md "Flow").
+    async function poll() {
+      try {
+        const res = await fetch("/api/current");
+        const data = await res.json();
+        if (data.trial_id !== trial.trial_id) { trial = data; draw(); }
+        $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "");
+      } catch (e) {
+        $("status").textContent = "server not reachable";
+      }
+    }
+
+    // Every touch (finger, stylus or mouse) ends up here.
+    async function onTouch(ev) {
+      const w = window.innerWidth, h = window.innerHeight;
+      const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
+
+      // Red dot where it landed, so you can see the error.
+      const dot = document.createElement("div");
+      dot.className = "dot touch";
+      dot.style.left = ev.clientX + "px";
+      dot.style.top = ev.clientY + "px";
+      $("stage").appendChild(dot);
+
+      const res = await fetch("/api/tap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          trial_id: trial.trial_id,
+          touch: touch,
+          touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
+          screen_px: { w: w, h: h },
+          client_time_ms: Date.now(),
+        }),
+      });
+      const reply = await res.json();
+      $("status").textContent = "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen";
+
+      if ($("fingerMode").checked) {
+        setTimeout(async () => { await fetch("/api/next", { method: "POST" }); poll(); }, 800);
+      }
+    }
+
+    $("stage").addEventListener("pointerdown", onTouch);
+    setInterval(poll, 300);
+    poll();
+    // TODO (Tuana): a button to go full screen, bigger photos, a nicer target marker.
+  </script>
+</body>
+</html>
