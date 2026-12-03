@@ -1,0 +1,137 @@
+# In-Context Neural Corrector
+
+An online, meta-learned Transformer (`benelux_hack.neural_corrector`) that implements the
+`bench.Corrector` protocol and learns to correct robot tap errors **purely from the last `K = 16`
+taps in context**, rather than memorizing one fixed tablet placement.
+
+## Why In-Context Adaptation Transfers Sim-to-Real
+
+A standard fixed neural policy trained in simulation memorizes the simulator's mount offset,
+rotation, and arm calibration — and breaks immediately on real hardware when the iPad is placed
+3 mm to the left or nudged during the demo.
+
+Instead, `InContextCorrectorNet` is trained across thousands of **domain-randomized episodes**
+(`RandomizedBench` / `EpisodeConfig`) covering:
+
+- **Tablet mounting**: random offset `[-10, +10] mm`, rotation `[-5, +5] deg`, scale `[0.96, 1.04]`.
+- **Nonlinear arm error fields**: smooth polar radial + base-gear harmonic errors (`[0.0, 2.0] mm`),
+  generalizing `bench_sim.SimTablet.arm_error_mm`.
+- **Directional backlash / hysteresis**: `[0.0, 0.8] mm` mechanical lag along the unit approach
+  direction `(command - prev_command) / ||command - prev_command||` — an effect that classical
+  `AffineCorrector` and `MapCorrector` cannot model.
+- **Per-axis tap noise**: `[0.1, 0.7] mm` Gaussian scatter per axis.
+- **Mid-episode mechanical bumps**: 1–3 sudden pose shifts (`3–10 mm`, `±4 deg`) per episode.
+- **Stray outlier touches**: 0–3% probability of `30–70 mm` glitch touches (plus sub-threshold
+  single-tap glitches during training so the attention heads learn bump-vs-outlier discrimination).
+- **Optional empirical anchoring**: `EpisodeConfig.from_csv` / `--trials-csv` fits real pose and
+  noise statistics from `results/trials.csv` via `bench_fit.fit_sim_config` and mixes perturbed
+  empirical episodes into training.
+
+Because every inference call adapts from the live rolling context of real `(command, touch)` pairs,
+the weights learned overnight on GPU transfer directly to any unseen real tablet pose and recover
+from live table bumps without retraining.
+
+## Architecture
+
+- **Inputs** (scaled by `POS_SCALE_MM = 100.0` mm and `ERR_SCALE_MM = 10.0` mm):
+  - Right-aligned history tensor `(B, K, 7)` (`K = 16`):
+    `[cmd_x_norm, cmd_y_norm, err_x_norm, err_y_norm, dcmd_x_norm, dcmd_y_norm, valid_flag]`,
+    where `err = touch - command` and `dcmd = command - prev_command`.
+  - Query tensor `(B, 2)`: `[target_x_norm, target_y_norm]`.
+  - Internally augmented (deterministically in both PyTorch and NumPy) with unit approach vectors
+    and query-relative geometry `(cmd_i - target, ||cmd_i - target||)` so attention has direct
+    linear access to backlash direction and local spatial proximity.
+- **Backbone**: 3-layer Pre-LN Transformer encoder (`d_model = 128`, `nhead = 4`, `d_ff = 256`,
+  tanh-approximate GELU for exact NumPy parity, ~411k parameters, ~1.6 MB float32).
+- **Heads** (read from the final normalized query token):
+  - `correction_head`: 2-layer MLP predicting `correction_mm = (dx, dy)` such that
+    `command = target + correction_mm` (trained with Smooth L1 / Huber loss against the exact
+    fixed-point inverse `c* - target`, upweighting post-bump recovery steps).
+  - `bump_head`: auxiliary binary logit predicting whether a bump occurred on the most recent
+    history tap (trained with weighted BCE loss to sharpen 1-tap bump detection).
+- **Safety guards**: `NeuralCorrector` enforces the exact same limits as `AffineCorrector` and
+  `MapCorrector` (`max_correction_mm = 15.0`, `max_outlier_mm = 25.0`, plus non-finite guards).
+- **Portable pure-NumPy inference**: `export_weights_npz()` writes a self-describing `.npz` file
+  that `NeuralCorrector.from_npz()` executes in `< 1 ms` per tap on CPU using only NumPy (no
+  PyTorch startup or GPU required on the demo laptop, matching PyTorch outputs to `< 1e-4` mm).
+
+## Held-Out Benchmark Suites (Zero Data Leakage)
+
+At every `--eval-every` checkpoint, `scripts/train_neural_corrector.py` evaluates the exported
+pure-NumPy `NeuralCorrector` head-to-head against `NoCorrection`, `MeanOffsetCorrector`,
+`AffineCorrector`, and `MapCorrector` on **3 fixed held-out suites** (50 episodes each,
+`seed = 10_000..10_049`, 80 taps per episode, disjoint from training RNG streams):
+
+1. **`standard_sim`**: Exact `bench_sim.SimTablet(seed=s)` with a bump at tap 40.
+2. **`nonlinear_backlash`**: Strong nonlinear arm field (`1.4 mm`) + `0.5 mm` directional backlash
+   + randomized mount pose + 2 bumps (taps 30 and 55).
+3. **`outlier_stress`**: Standard pose/nonlinearity + bump at tap 40 + 3% stray `40–60 mm` palm
+   touches. The corrupted touch is passed to `corrector.update(command, touch)` while error is
+   scored at the physical stylus landing so outlier rejection is measured cleanly.
+
+Per-suite metrics (`mean_mm`, `start`, `pre_bump`, `post_bump_peak`, `taps_to_1mm`, `final`) are
+flushed to `<out>/eval_log.csv` on every evaluation, and `<out>/best.pt`, `<out>/best.npz`, and
+`<out>/best_summary.json` are updated whenever the 3-suite composite mean error improves.
+
+## Running All-Night Training on `sim-l4`
+
+`scripts/train_neural_corrector.py` uses vectorized GPU episode generation with BF16 autocast
+(`< 3 GB` VRAM on an NVIDIA L4) and caps CPU threads with `--threads 4` so it runs cleanly
+alongside single-CPU simulation jobs such as `overnight_sim.py` without starving them.
+
+```bash
+# Quick CPU/GPU smoke check (10 steps, tiny eval)
+python scripts/train_neural_corrector.py \
+  --max-steps 10 --batch-size 16 --eval-every 10 --eval-episodes 4 \
+  --out results/neural_smoke
+
+# Unattended all-night L4 training (14 hours, 8,192 taps/step, safe CPU thread cap)
+python scripts/train_neural_corrector.py \
+  --hours 14.0 --batch-size 128 --episode-steps 64 --eval-every 200 \
+  --threads 4 --out results/neural_corrector
+
+# Resume cleanly after a restart (picks up results/neural_corrector/latest.pt)
+python scripts/train_neural_corrector.py \
+  --hours 14.0 --batch-size 128 --threads 4 --resume \
+  --out results/neural_corrector
+
+# Optional: anchor 25% of training episodes to real hardware logs
+python scripts/train_neural_corrector.py \
+  --hours 14.0 --trials-csv results/trials.csv --empirical-mix 0.25 \
+  --threads 4 --out results/neural_corrector
+```
+
+Outputs are written under `results/neural_corrector/` (gitignored):
+
+- `best.npz`: portable pure-NumPy weights for the demo laptop (~1.6 MB).
+- `best.pt`: PyTorch checkpoint with config, weights, and optimizer state.
+- `latest.pt`: most recent checkpoint for `--resume`.
+- `eval_log.csv`: flushed per-checkpoint learning curve across all 3 held-out suites.
+- `best_summary.json`: best head-to-head comparison against all 4 classical baselines.
+
+**Never commit `.pt` or `.npz` checkpoints to git** (`REVIEW.md` rule 2). Share trained weights
+via the Hugging Face Hub (opt-in only, using credentials from `hf auth login`):
+
+```bash
+python scripts/train_neural_corrector.py \
+  --hours 14.0 --out results/neural_corrector \
+  --hf-repo <org>/<model-repo> --push-hf
+```
+
+## Loading Trained Weights on the Demo Laptop
+
+Drop `best.npz` (or `best.pt`) straight into any `bench.run_trial` loop — no GPU or PyTorch
+required for `.npz`:
+
+```python
+from benelux_hack.bench import run_trial
+from benelux_hack.neural_corrector import NeuralCorrector
+
+# Fast pure-NumPy backend (< 1 ms per tap on CPU, no torch import)
+corrector = NeuralCorrector.from_npz("results/neural_corrector/best.npz")
+
+# Or load the PyTorch checkpoint directly (CPU or CUDA)
+# corrector = NeuralCorrector.from_pt("results/neural_corrector/best.pt", device="cpu")
+
+error_mm = run_trial(trial_id=0, target=(220.0, 0.0), corrector=corrector, tap=tap_fn)
+```
