@@ -1,0 +1,110 @@
+# Dobot Magician (tap bench)
+
+Our sub-team runs the [tap bench](PROJECT_PLAN.md) on a **Dobot Magician** with a capacitive stylus
+in the pen holder. `src/benelux_hack/dobot.py` gives the bench one call:
+
+```python
+from benelux_hack.dobot import DobotArm
+
+with DobotArm.from_config() as arm:  # DOBOT_PORT and DOBOT_TABLET_Z from .env
+    arm.tap(220.0, 10.0)  # hover above the point, press, lift back to hover
+```
+
+Coordinates are the Dobot's own frame in millimetres: x forward from the base, y to the left, z up.
+`arm.pose()` returns `(x, y, z, r)`; `arm.move_to(x, y, z)` makes one straight-line move.
+
+## Setup
+
+1. **USB driver.** The Magician talks over a USB-serial chip: depending on the unit a **WCH CH340**,
+   a **WCH CH9102** (ours: VID:PID `1A86:55D4`) or a **Silicon Labs CP210x**. Windows 11 usually
+   installs it by itself. If the port does not appear, install WCH's CH343/CH9102 (or CH340)
+   driver, or Silicon Labs' CP210x driver for that chip.
+2. **Find the port.** Power the arm on, plug in USB, then look in Device Manager > Ports (COM & LPT),
+   or run `python -m serial.tools.list_ports -v`. Close DobotStudio first: only one program can
+   hold the port.
+3. **Library**, inside the venv: `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
+   pins `pyserial==3.4`, LeRobot needs `pyserial>=3.5`, and pydobot works with 3.5.
+4. **`.env`:** set `DOBOT_PORT=COMx` (see `.env.example`). The code never guesses a port.
+5. **Check it:** `python scripts/dobot_check.py` connects, prints the pose and disconnects.
+   Nothing moves.
+
+## First run on a freshly powered arm: home it
+
+After power-on the Magician may not know where it is. Ours reported `x=12.3 y=0.0 z=-11.4` with
+joints `j2=-9.4 j3=100.4`: a folded pose, far from the working area. Home it once per power-on,
+before measuring the tablet or tapping:
+
+```bash
+python scripts/dobot_check.py --home         # prints what will happen; nothing moves
+python scripts/dobot_check.py --home --yes   # runs the homing routine and prints the new pose
+```
+
+Homing is the firmware's own routine (Dobot protocol `SetHOMECmd`, id 31; pydobot has no method
+for it, so `dobot.py` sends that packet itself). The path is **not** checked against our workspace:
+lift the stylus, move the tablet out of the way and keep hands clear. Homing in DobotStudio
+(the Home button) does the same thing.
+
+The driver never assumes where the arm starts. It refuses to move while the current pose is outside
+the workspace box (a straight move from there could cut through the base or the tablet) and tells
+you to home the arm or move it by hand into the box.
+
+## Safety defaults
+
+| What | Default | Change it with |
+|---|---|---|
+| Speed / acceleration | 25 / 25 (pydobot `speed()`: PTP ratio in %, and mm/s, mm/s²) | `DobotArm(speed=..., acceleration=...)`; above 50 needs `fast=True`; 100 is the hard cap |
+| Workspace box | x 150 to 300, y -150 to 150, z -80 to 150 mm, reach (distance from the base axis) at most 310 mm | `DobotArm(workspace=Workspace(...))` |
+| z floor | the tap z (tablet surface minus press depth); `z = 0` while no tablet height is set | `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` |
+| Press depth | 1 mm below the measured surface (max 5) | `DOBOT_PRESS_MM` |
+| Hover height | 15 mm above the surface (5 to 60) | `DOBOT_HOVER_MM` |
+| Move timeout | 30 s per move, 90 s for homing, then `DobotError` | `move_timeout_s`, `home_timeout_s` |
+
+- Every target, and all three points of a tap, are checked before anything is sent.
+- Each move waits until the pose arrives within 1 mm, so only one move is ever queued.
+- **Stop path:** leaving the `with` block normally, on an error or on Ctrl+C halts and clears the
+  Dobot's command queue, lifts the stylus straight up to hover height if it is lower, and closes
+  the port (`try/finally`).
+- The pen holder's rotation `r` is kept at whatever it was when the arm connected.
+- The Magician has **no emergency-stop button**. Whoever runs it keeps a hand on the power switch
+  at the back of the base.
+
+## Measure the tablet height (tap z)
+
+The tap z is never guessed: you measure it on the real setup, after homing.
+
+1. Lay the tablet flat and fix it (tape), inside the workspace box.
+2. Hold the **unlock button** on the forearm, guide the stylus down by hand until it just touches
+   the glass (the test app shows a touch), and release the button. The arm holds the pose.
+3. Run `python scripts/dobot_check.py` and note `z`.
+4. Repeat at the four corners of the area you will tap. If the values differ by more than about
+   1 mm, level the tablet. Use the **highest** z as `DOBOT_TABLET_Z` in `.env`.
+5. Dry-run one tap, then run it:
+
+   ```bash
+   python scripts/dobot_check.py --tap 220 0        # prints the waypoints; nothing moves
+   python scripts/dobot_check.py --tap 220 0 --yes  # one slow tap
+   ```
+
+6. If the touch does not register, first check the stylus is grounded (see the stylus risk in
+   [PROJECT_PLAN.md](PROJECT_PLAN.md)), then raise `DOBOT_PRESS_MM` by 0.5 mm at a time.
+
+Measure again after re-homing, after the tablet or arm moves, and after changing the end-effector
+settings in DobotStudio (they change what point the pose refers to).
+
+## What pydobot (1.3.2) does and does not do
+
+- `Dobot(port, verbose=False)` opens the port at 115200 baud, starts and clears the command queue,
+  sets its own **fast** speed defaults and reads the pose. It sends no motion command;
+  `DobotArm` lowers the speed straight after.
+- `move_to(x, y, z, r, wait=False)` queues a straight-line (MOVL) move. Its `wait=True` polls with
+  no timeout, so an alarm would hang forever; `DobotArm` polls the pose with a timeout instead.
+- `pose()` returns `(x, y, z, r, j1, j2, j3, j4)`; `speed(velocity=100., acceleration=100.)`;
+  `close()`.
+- **Missing:** homing (added in `dobot.py`), reading and clearing alarms, and a force-stop of the
+  move in progress. Halting stops and clears the queue; the move already running may finish.
+  If the arm's LED turns red (alarm, e.g. a target out of reach), the next move times out with a
+  `DobotError`: clear the alarm in DobotStudio or power-cycle, then home again.
+- Ctrl+C inside a pydobot call leaves its internal lock held; `dobot.py` releases it before the
+  stop path talks to the arm again.
+- Its packet checksum is wrong for 2 of the 256 possible values. The Dobot drops such a packet,
+  which shows up as a move timeout; retry the tap.
