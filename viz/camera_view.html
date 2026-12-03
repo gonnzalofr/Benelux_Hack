@@ -199,7 +199,7 @@ const demoBtn = document.getElementById("demo");
 demoBtn.onclick = () => { document.body.classList.toggle("demo"); demoBtn.classList.toggle("on"); draw(); };
 
 function fmt(v, d = 1) { return v == null || !isFinite(v) ? "–" : v.toFixed(d); }
-function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function short(name) { return name.split(" (")[0]; }
 
 function poseState(c) {
@@ -283,7 +283,7 @@ function renderTiles() {
           g += `<path d="M${rp[0] - r * 2.4},${rp[1]}h${r * 4.8}M${rp[0]},${rp[1] - r * 2.4}v${r * 4.8}" stroke="#fff" stroke-width="${sw * 1.6}"/>`;
           label += ` · 3D back-projects ${fmt(err)} px off`;
         }
-        g += `<text x="${u + r * 4}" y="${v - r * 4}" fill="#fff" stroke="#000" stroke-width="${sw * 2.5}" paint-order="stroke" font-size="${r * 5.5}" font-weight="600">${label}</text>`;
+        g += `<text x="${u + r * 4}" y="${v - r * 4}" fill="#fff" stroke="#000" stroke-width="${sw * 2.5}" paint-order="stroke" font-size="${r * 5.5}" font-weight="600">${esc(label)}</text>`;
       }
     }
     t.svg.innerHTML = g;
@@ -309,7 +309,7 @@ function renderTiles() {
       ["vs saved pose", c.drift ? `${fmt(c.drift.mm, 1)} mm ${fmt(c.drift.deg, 1)}°` : "none saved", c.drift && (c.drift.mm > 3 || c.drift.deg > 0.5) ? "warn" : c.drift ? "good" : ""],
       ["camera at (mm)", p ? p.center.map(v => v.toFixed(0)).join(", ") : "–", ""],
     ];
-    t.stats.innerHTML = cells.map(([k, v, cls]) => `<div class="${cls}" title="${k}: ${v}">${k}<b>${v}</b></div>`).join("");
+    t.stats.innerHTML = cells.map(([k, v, cls]) => `<div class="${cls}" title="${esc(k)}: ${esc(v)}">${esc(k)}<b>${esc(v)}</b></div>`).join("");
     t.why.textContent = f && f.pose_problem && f.pose_problem !== "board not visible" ? f.pose_problem : "";
   });
 }
@@ -375,7 +375,7 @@ function renderObjects() {
 function renderLog() {
   document.getElementById("log").innerHTML = S.events.slice().reverse().map(e => {
     const t = new Date(e.time * 1000).toLocaleTimeString([], { hour12: false });
-    return `<div class="${e.level}"><time>${t}</time><span>${esc(e.text)}</span></div>`;
+    return `<div class="${esc(e.level)}"><time>${esc(t)}</time><span>${esc(e.text)}</span></div>`;
   }).join("");
 }
 

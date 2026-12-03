@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -75,9 +76,21 @@ def nominal_intrinsics(size: tuple[int, int], hfov_deg: float = C920_HFOV_DEG) -
     return Intrinsics(K, np.zeros(5), float("nan"), (int(w), int(h)), 0)
 
 
-def scaled_intrinsics(intr: Intrinsics, size: tuple[int, int]) -> Intrinsics:
-    """The same lens at another capture size of the same aspect (the C920 scales its sensor)."""
+def scaled_intrinsics(
+    intr: Intrinsics, size: tuple[int, int], max_aspect_diff: float = 0.02
+) -> Intrinsics:
+    """The same lens at another capture size of the same aspect (the C920 scales its sensor).
+
+    Raises ValueError if the aspect ratio changes (e.g. 16:9 -> 4:3 USB fallback).
+    """
+    if size[0] <= 0 or size[1] <= 0 or intr.image_size[0] <= 0 or intr.image_size[1] <= 0:
+        raise ValueError(f"invalid image size: {intr.image_size} -> {size}")
     sx, sy = size[0] / intr.image_size[0], size[1] / intr.image_size[1]
+    if abs(sx - sy) > max_aspect_diff * max(sx, sy):
+        raise ValueError(
+            f"aspect ratio mismatch: {intr.image_size[0]}x{intr.image_size[1]} -> "
+            f"{size[0]}x{size[1]}"
+        )
     K = intr.K.copy()
     K[0] *= sx
     K[1] *= sy
@@ -104,7 +117,10 @@ def sharpness_score(gray: np.ndarray, box: tuple[int, int, int, int] | None = No
     roi = gray[max(y0, 0) : min(y1, h), max(x0, 0) : min(x1, w)]
     if roi.size < 100:
         return 0.0
-    return float(cv2.Laplacian(roi, cv2.CV_64F).var())
+    try:
+        return float(cv2.Laplacian(roi, cv2.CV_64F).var())
+    except cv2.error:
+        return 0.0
 
 
 @dataclass
@@ -142,39 +158,52 @@ class FrameDetector:
         start = time.perf_counter()
         stamp = time.time() if at is None else at
         h, w = image.shape[:2]
-        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = self.aruco.detectMarkers(gray)
-        ids = np.zeros(0, int) if ids is None else ids.ravel().astype(int)
-        board = [k for k, i in enumerate(ids) if i < self.n_board]
-        markers: dict[int, dict] = {}
-        for k, i in enumerate(ids):
-            if int(i) in OBJECT_MARKER_IDS:
-                centre = _marker_centre(corners[k])
-                if centre is not None:
-                    markers[int(i)] = {
-                        "center": centre,
-                        "corners": corners[k].reshape(4, 2).astype(float).tolist(),
-                    }
-        px, cids = np.zeros((0, 2)), np.zeros(0, int)
-        if board:
-            cc, ci, _, _ = self.charuco.detectBoard(
-                gray,
-                markerCorners=tuple(corners[k] for k in board),
-                markerIds=ids[board].reshape(-1, 1).astype(np.int32),
+        try:
+            gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = self.aruco.detectMarkers(gray)
+            ids = np.zeros(0, int) if ids is None else ids.ravel().astype(int)
+            board = [k for k, i in enumerate(ids) if i < self.n_board]
+            markers: dict[int, dict] = {}
+            for k, i in enumerate(ids):
+                if int(i) in OBJECT_MARKER_IDS:
+                    centre = _marker_centre(corners[k])
+                    if centre is not None:
+                        markers[int(i)] = {
+                            "center": centre,
+                            "corners": corners[k].reshape(4, 2).astype(float).tolist(),
+                        }
+            px, cids = np.zeros((0, 2)), np.zeros(0, int)
+            if board:
+                cc, ci, _, _ = self.charuco.detectBoard(
+                    gray,
+                    markerCorners=tuple(corners[k] for k in board),
+                    markerIds=ids[board].reshape(-1, 1).astype(np.int32),
+                )
+                if ci is not None and len(ci):
+                    if self.refine_win > 0:
+                        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-4)
+                        win = (self.refine_win, self.refine_win)
+                        cc = cv2.cornerSubPix(gray, cc.astype(np.float32), win, (-1, -1), criteria)
+                    px, cids = cc.reshape(-1, 2).astype(np.float64), ci.ravel().astype(int)
+        except cv2.error as error:
+            return FrameResult(
+                stamp,
+                (w, h),
+                np.zeros((0, 2)),
+                np.zeros(0, int),
+                None,
+                f"detection error: {error}",
+                {},
+                0.0,
+                (time.perf_counter() - start) * 1000,
             )
-            if ci is not None and len(ci):
-                if self.refine_win > 0:
-                    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-4)
-                    win = (self.refine_win, self.refine_win)
-                    cc = cv2.cornerSubPix(gray, cc.astype(np.float32), win, (-1, -1), criteria)
-                px, cids = cc.reshape(-1, 2).astype(np.float64), ci.ravel().astype(int)
         pose, problem = None, None
         if len(cids) == 0:
             problem = "board not visible"  # e.g. the tablet shows the tap app
         else:
             try:
                 pose = _solve_pose(px, cids, intr, self.spec, POSE_MIN_CORNERS)
-            except ValueError as error:
+            except (ValueError, cv2.error) as error:
                 problem = str(error)
         box = None
         if len(px) >= 4:
@@ -231,11 +260,14 @@ def average_pose(
             counts[int(i)] = counts.get(int(i), 0) + 1
         try:
             centres.append(_solve_pose(px, ids, intr, spec, POSE_MIN_CORNERS).center)
-        except ValueError:
+        except (ValueError, cv2.error):
             pass
     keep = sorted(i for i, n in counts.items() if n * 2 >= len(views))
     px = np.array([sums[i] / counts[i] for i in keep])
-    pose = _solve_pose(px, np.array(keep, int), intr, spec, POSE_MIN_CORNERS)
+    try:
+        pose = _solve_pose(px, np.array(keep, int), intr, spec, POSE_MIN_CORNERS)
+    except cv2.error as error:
+        raise ValueError(f"pose fit failed: {error}") from error
     spread = max((float(np.linalg.norm(c - pose.center)) for c in centres), default=0.0)
     return pose, spread
 
@@ -355,7 +387,10 @@ def expected_error_map(
 def ray_angle_deg(a: CameraPose, b: CameraPose, point: np.ndarray) -> float:
     """Angle between the two cameras' lines of sight to `point` (stereo is weak below ~15 deg)."""
     u, v = a.center - point, b.center - point
-    cos = float(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)))
+    denom = float(np.linalg.norm(u) * np.linalg.norm(v))
+    if denom < 1e-12:
+        return 0.0
+    cos = float(u @ v) / denom
     return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
 
 
@@ -488,11 +523,38 @@ class Scene:
         if saved_pose is not None:
             track.pose, track.pose_source, track.pose_time = saved_pose, "saved", 0.0
             track.saved_pose = saved_pose
+            track.settled_pose = saved_pose
             track.centres.append(saved_pose.center.copy())
         self.tracks[name] = track
         lens = "calibrated lens" if intr_source == "calibrated" else "lens GUESSED (no intrinsics)"
         self.log(f"{name}: added, {lens}" + (", saved pose loaded" if saved_pose else ""))
         return track
+
+    def adapt_intrinsics(self, name: str, size: tuple[int, int]) -> None:
+        """Adjust a camera's lens model when frames arrive at a different size.
+
+        Same-aspect resizes scale K and keep `intr_source`; an aspect-ratio mismatch (e.g.
+        16:9 -> 4:3 USB fallback) downgrades to a nominal pinhole guess and logs a warning.
+        """
+        track = self.tracks[name]
+        if tuple(track.intr.image_size) == size:
+            return
+        old = track.intr.image_size
+        track.good_views.clear()
+        try:
+            track.intr = scaled_intrinsics(track.intr, size)
+            self.log(
+                f"{name}: frames are {size[0]}x{size[1]}, lens model scaled from {old[0]}x{old[1]}",
+                "warn",
+            )
+        except ValueError as error:
+            track.intr = nominal_intrinsics(size)
+            track.intr_source = "guess"
+            self.log(
+                f"{name}: frames are {size[0]}x{size[1]} ({error}); "
+                "downgrading lens to nominal guess",
+                "warn",
+            )
 
     def camera_error(self, name: str, message: str) -> None:
         track = self.tracks[name]
@@ -508,22 +570,30 @@ class Scene:
         if locked and track.pose is not None:
             track.pose_source = "locked"
         elif not locked and track.pose_source == "locked":
-            track.pose_source = "held"
+            track.pose_source = (
+                "saved" if track.pose_time == 0.0 and track.saved_pose is not None else "held"
+            )
         self.log(f"{name}: pose {'locked' if locked else 'unlocked'}")
 
-    def save_pose(self, name: str) -> tuple[CameraPose, float]:
+    def save_pose(
+        self, name: str, writer: Callable[[CameraPose], None] | None = None
+    ) -> tuple[CameraPose, float]:
         """The pose to save as the camera's calibration: corners averaged over the last good
-        views. ValueError if the lens is guessed or there are too few views."""
+        views. If `writer` is provided, it runs before in-memory state or the event log change so
+        disk errors leave both untouched. ValueError if the lens is guessed or too few views."""
         track = self.tracks[name]
         if track.intr_source != "calibrated":
             raise ValueError("the lens is guessed: run camera_calibrate.py intrinsics first")
         if len(track.good_views) < AVERAGE_FRAMES // 2:
             raise ValueError("not enough good views of the board yet: hold still and show it")
+        n_views = len(track.good_views)
         pose, spread = average_pose(list(track.good_views), track.intr, self.spec)
+        if writer is not None:
+            writer(pose)
         track.saved_pose = pose
         self.log(
             f"{name}: pose saved ({pose.n_points} corners averaged over "
-            f"{len(track.good_views)} frames, {pose.rms:.2f} px, spread {spread:.1f} mm)"
+            f"{n_views} frames, {pose.rms:.2f} px, spread {spread:.1f} mm)"
         )
         return pose, spread
 
@@ -680,7 +750,10 @@ class Scene:
                 "rms": pose.rms,
                 "n_points": pose.n_points,
                 "source": track.pose_source,
-                "age_s": None if track.pose_source == "saved" else now - track.pose_time,
+                "age_s": None
+                if track.pose_source == "saved"
+                or (track.pose_time == 0.0 and track.saved_pose is not None)
+                else now - track.pose_time,
                 "jitter_mm": float(np.median(track.jitter)) if track.jitter else None,
                 "moving": track.moving,
                 "trail": [c.tolist() for c in track.centres],
@@ -814,5 +887,5 @@ def _fps(times: deque) -> float | None:
 def load_json_or_none(loader, path: Path):
     try:
         return loader(path) if path.exists() else None
-    except (ValueError, KeyError, OSError):
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError):
         return None

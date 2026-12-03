@@ -24,6 +24,7 @@ without intrinsics a nominal C920 lens is assumed and the page flags it.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import shutil
@@ -55,7 +56,6 @@ from benelux_hack.camera_scene import (  # noqa: E402
     load_json_or_none,
     nominal_arm_frame,
     nominal_intrinsics,
-    scaled_intrinsics,
 )
 from benelux_hack.cameras import camera_indices, camera_slug  # noqa: E402
 from benelux_hack.vision import (  # noqa: E402
@@ -70,6 +70,7 @@ PAGE = config.REPO_ROOT / "viz" / "camera_view.html"
 DEFAULT_PORT = 8090
 PREVIEW_WIDTH = 960  # JPEG width sent to the page; overlays use full-resolution pixels
 IPAD_11_PX = (2360, 1640)
+MAX_POST_BYTES = 65536
 
 
 # -- camera sources ------------------------------------------------------------------------------
@@ -210,6 +211,8 @@ class Hub:
         self.cond = threading.Condition()  # the frames and JPEGs
         self.jpegs: dict[str, tuple[int, bytes]] = {}
         self.frames: dict[str, np.ndarray] = {}
+        self._frame_seq: dict[str, int] = {}
+        self._jpeg_frame_seq: dict[str, int] = {}
         self.viewers: dict[str, int] = {}
         self.names: list[str] = []
         self.stop = threading.Event()
@@ -219,40 +222,75 @@ class Hub:
             data = self.scene.to_dict()
         data["camera_order"] = self.names
         data["saving"] = {n: bool(s) for n, s in self.slugs.items()}
-        return json.dumps(data, allow_nan=False, default=_json_default).encode()
+        return json.dumps(_sanitize_json(data), allow_nan=False).encode()
 
     def publish(self, name: str, frame: np.ndarray) -> None:
         """Keep the frame for snapshots; encode a preview JPEG only while someone watches."""
         with self.cond:
             self.frames[name] = frame
+            fseq = self._frame_seq.get(name, 0) + 1
+            self._frame_seq[name] = fseq
             if not self.viewers.get(name):
                 return
-        scale = PREVIEW_WIDTH / frame.shape[1]
-        small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        if ok:
+        jpeg = _encode_preview(frame)
+        if jpeg:
             with self.cond:
                 seq = self.jpegs.get(name, (0, b""))[0] + 1
-                self.jpegs[name] = (seq, buf.tobytes())
+                self.jpegs[name] = (seq, jpeg)
+                self._jpeg_frame_seq[name] = fseq
                 self.cond.notify_all()
+
+    def latest_jpeg(self, name: str) -> bytes | None:
+        """Latest preview JPEG for `name`, encoding on demand if no MJPEG viewer is active."""
+        with self.cond:
+            fseq = self._frame_seq.get(name, 0)
+            cached = self.jpegs.get(name, (0, b""))[1]
+            if cached and self._jpeg_frame_seq.get(name) == fseq:
+                return cached
+            frame = self.frames.get(name)
+        if frame is None:
+            return None
+        jpeg = _encode_preview(frame)
+        if jpeg:
+            with self.cond:
+                if self._frame_seq.get(name) == fseq:
+                    seq = self.jpegs.get(name, (0, b""))[0] + 1
+                    self.jpegs[name] = (seq, jpeg)
+                    self._jpeg_frame_seq[name] = fseq
+        return jpeg
 
     def save_pose(self, name: str) -> dict:
         """Average the last good views into the camera's calibration pose file (old one kept)."""
         slug = self.slugs.get(name)
         if not slug:
             raise ValueError("virtual cameras are not saved")
-        with self.lock:
-            pose, spread = self.scene.save_pose(name)
         path = self.results / "cameras" / f"cam{slug}_pose.json"
-        if path.exists():
-            shutil.copy2(path, path.with_name(f"cam{slug}_pose.prev.json"))
-        pose.save(path)
+
+        def write(pose: CameraPose) -> None:
+            if path.exists():
+                shutil.copy2(path, path.with_name(f"cam{slug}_pose.prev.json"))
+            pose.save(path)
+
+        with self.lock:
+            pose, spread = self.scene.save_pose(name, writer=write)
         return {"path": str(path), "rms": pose.rms, "spread_mm": spread, "n": pose.n_points}
 
     def snapshot(self) -> dict:
         """Every camera's last full-resolution frame and the scene, in one new folder."""
-        folder = self.results / "camera_view" / time.strftime("snap_%Y%m%d_%H%M%S")
-        folder.mkdir(parents=True, exist_ok=True)
+        root = self.results / "camera_view"
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("snap_%Y%m%d_%H%M%S")
+        folder = None
+        for suffix in range(1000):
+            candidate = root / (stamp if suffix == 0 else f"{stamp}_{suffix:02d}")
+            try:
+                candidate.mkdir(exist_ok=False)
+                folder = candidate
+                break
+            except FileExistsError:
+                continue
+        if folder is None:
+            raise OSError(f"could not create unique snapshot folder under {root}")
         with self.cond:
             frames = dict(self.frames)
         for k, name in enumerate(self.names):
@@ -264,20 +302,61 @@ class Hub:
         return {"path": str(folder)}
 
 
-def _json_default(value):
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, float) and not math.isfinite(value):
+def _encode_preview(frame: np.ndarray) -> bytes | None:
+    if frame.size == 0 or frame.shape[0] <= 0 or frame.shape[1] <= 0:
         return None
-    raise TypeError(f"not JSON serialisable: {type(value)}")
+    try:
+        if frame.shape[1] > PREVIEW_WIDTH:
+            scale = PREVIEW_WIDTH / frame.shape[1]
+            small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        else:
+            small = frame
+        ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        return buf.tobytes() if ok else None
+    except cv2.error:
+        return None
+
+
+def _sanitize_json(value):
+    """Recursively convert numpy types to Python and non-finite floats to None for strict JSON."""
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _sanitize_json(value.tolist())
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        v = float(value)
+        return v if math.isfinite(v) else None
+    return value
+
+
+def _safe_release(cap) -> None:
+    try:
+        cap.release()
+    except Exception:
+        pass
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def camera_worker(hub: Hub, name: str, opener) -> None:
     """Read, process and publish one camera until stopped; reopen it if it goes silent."""
     track = hub.scene.tracks[name]
-    detector = FrameDetector(hub.scene.spec)  # one per thread: OpenCV detectors are not shared
     cap, last_ok = None, time.time()
     try:
+        detector = FrameDetector(hub.scene.spec)  # one per thread: OpenCV detectors are not shared
         while not hub.stop.is_set():
             if cap is None:
                 try:
@@ -299,7 +378,7 @@ def camera_worker(hub: Hub, name: str, opener) -> None:
                 if time.time() - last_ok > RECONNECT_S:
                     with hub.lock:
                         hub.scene.camera_error(name, "no frames: reconnecting")
-                    cap.release()
+                    _safe_release(cap)
                     cap = None
                 else:
                     with hub.lock:
@@ -307,23 +386,26 @@ def camera_worker(hub: Hub, name: str, opener) -> None:
                     hub.stop.wait(0.3)
                 continue
             last_ok = time.time()
-            size = (frame.shape[1], frame.shape[0])
-            if tuple(track.intr.image_size) != size:
+            try:
+                size = (frame.shape[1], frame.shape[0])
                 with hub.lock:
-                    old = track.intr.image_size
-                    track.intr = scaled_intrinsics(track.intr, size)
-                    hub.scene.log(
-                        f"{name}: frames are {size[0]}x{size[1]}, lens model scaled from "
-                        f"{old[0]}x{old[1]}",
-                        "warn",
-                    )
-            hub.publish(name, frame)  # the preview first, so detection never delays it
-            result = detector.process(frame, track.intr, at)
-            with hub.lock:
-                hub.scene.update(name, result)
+                    if tuple(track.intr.image_size) != size:
+                        hub.scene.adapt_intrinsics(name, size)
+                    intr = track.intr
+                hub.publish(name, frame)  # the preview first, so detection never delays it
+                result = detector.process(frame, intr, at)
+                with hub.lock:
+                    hub.scene.update(name, result)
+            except Exception as error:
+                with hub.lock:
+                    hub.scene.camera_error(name, f"frame error: {error}")
+                hub.stop.wait(0.3)
+    except Exception as error:
+        with hub.lock:
+            hub.scene.camera_error(name, f"worker stopped: {error}")
     finally:
         if cap is not None:
-            cap.release()
+            _safe_release(cap)
 
 
 def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingHTTPServer:
@@ -343,8 +425,7 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                 if path.endswith(".mjpg"):
                     self._stream(name)
                 else:
-                    with hub.cond:
-                        jpeg = hub.jpegs.get(name, (0, b""))[1]
+                    jpeg = hub.latest_jpeg(name)
                     if not jpeg:
                         self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "no frame yet")
                         return
@@ -354,31 +435,72 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
+            if path not in ("/api/snapshot", "/api/lock", "/api/save_pose"):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    {"ok": False, "message": "Content-Type must be application/json"},
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if urlsplit(origin).netloc.lower() != host_hdr:
+                    self._send_json(
+                        {"ok": False, "message": "cross-origin POST refused"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length)) if length else {}
+                raw_len = self.headers.get("Content-Length")
+                length = int(raw_len) if raw_len is not None else 0
+            except ValueError:
+                self._send_json(
+                    {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
+                )
+                return
+            if length < 0:
+                self._send_json(
+                    {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
+                )
+                return
+            if length > MAX_POST_BYTES:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "message": f"request body too large (max {MAX_POST_BYTES} bytes)",
+                    },
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            try:
+                raw = self.rfile.read(length) if length else b""
+                body = json.loads(raw) if raw else {}
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
                 if path == "/api/snapshot":
                     reply = hub.snapshot()
-                elif path in ("/api/lock", "/api/save_pose"):
+                else:
                     name = body.get("camera")
-                    if name not in hub.scene.tracks:
+                    if not isinstance(name, str) or name not in hub.scene.tracks:
                         raise ValueError(f"no camera {name!r}")
                     if path == "/api/lock":
+                        locked = bool(body.get("locked"))
                         with hub.lock:
-                            hub.scene.set_lock(name, bool(body.get("locked")))
-                        reply = {"locked": bool(body.get("locked"))}
+                            hub.scene.set_lock(name, locked)
+                        reply = {"locked": locked}
                     else:
                         reply = hub.save_pose(name)
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
-                    return
-                self._send(json.dumps({"ok": True, **reply}).encode(), "application/json")
+                self._send_json({"ok": True, **reply})
             except (ValueError, OSError) as error:
-                self._send(
-                    json.dumps({"ok": False, "message": str(error)}).encode(),
-                    "application/json",
-                    HTTPStatus.BAD_REQUEST,
-                )
+                self._send_json({"ok": False, "message": str(error)}, HTTPStatus.BAD_REQUEST)
+
+        def _send_json(self, payload: dict, status: HTTPStatus = HTTPStatus.OK) -> None:
+            body = json.dumps(_sanitize_json(payload), allow_nan=False).encode()
+            self._send(body, "application/json", status)
 
         def _send(self, body: bytes, content_type: str, status=HTTPStatus.OK) -> None:
             self.send_response(status)
@@ -433,9 +555,12 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
 
 def board_spec(results: Path) -> BoardSpec:
     """The board as board_server.py drew it (results/board.json), else a full-screen iPad 11."""
-    record = load_json_or_none(lambda p: json.loads(p.read_text()), results / "board.json")
-    if record is not None:
-        return spec_from_record(record)
+    path = results / "board.json"
+    spec = load_json_or_none(lambda p: spec_from_record(json.loads(p.read_text())), path)
+    if spec is not None:
+        return spec
+    if path.exists():
+        print(f"warning: ignoring malformed {path}", file=sys.stderr)
     ppi = float(config.get("TABLET_PPI") or 264)
     return BoardSpec(IPAD_11_PX, ppi_to_mm_per_px(ppi))
 
@@ -507,14 +632,23 @@ def main(argv: list[str] | None = None) -> int:
     for thread in threads:
         thread.start()
 
+    if not _is_loopback_host(args.host):
+        print(
+            f"warning: binding to non-loopback host {args.host!r} without authentication "
+            "(camera feeds and pose-saving endpoints are exposed on the network)",
+            file=sys.stderr,
+        )
     server = make_server(args.host, args.port, hub)
-    url = f"http://localhost:{server.server_address[1]}/"
+    port = server.server_address[1]
+    host_for_url = f"[{args.host}]" if ":" in args.host else (args.host or "127.0.0.1")
+    url = f"http://{host_for_url}:{port}/"
     print(
         f"Camera view: {url}  ({len(openers)} camera(s), board {spec.screen_px[0]}x"
         f"{spec.screen_px[1]} px, arm frame: {scene.arm.source})  Ctrl+C to stop."
     )
     if args.open:
-        webbrowser.open(url)
+        open_url = f"http://127.0.0.1:{port}/" if args.host in ("", "0.0.0.0", "::") else url
+        webbrowser.open(open_url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
