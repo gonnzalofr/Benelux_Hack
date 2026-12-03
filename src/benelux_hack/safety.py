@@ -40,7 +40,13 @@ def _stop(robot: Any) -> None:
         robot.disconnect()
         return
     # A connect() that failed halfway (calibration, cameras, motor setup) can leave the serial
-    # port open with torque on while the robot reports "not connected". Close the bus directly.
+    # port open with torque on while the robot reports "not connected". Close the bus directly,
+    # then any camera that did connect.
     bus = getattr(robot, "bus", None)
-    if bus is not None and bus.is_connected:
-        bus.disconnect(disable_torque=True)
+    try:
+        if bus is not None and bus.is_connected:
+            bus.disconnect(disable_torque=True)
+    finally:
+        for camera in getattr(robot, "cameras", {}).values():
+            if camera.is_connected:
+                camera.disconnect()

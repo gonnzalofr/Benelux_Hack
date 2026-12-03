@@ -56,12 +56,16 @@ def test_disconnects_on_error_or_ctrl_c(error):
     assert robot.disconnects == 1
 
 
-def test_half_failed_connect_still_turns_torque_off():
+def test_half_failed_connect_still_turns_torque_off_and_releases_cameras():
     robot = FakeRobot(fail=True)
+    camera = SimpleNamespace(is_connected=True)
+    camera.disconnect = lambda: setattr(camera, "is_connected", False)
+    robot.cameras = {"wrist": camera}
     with pytest.raises(RuntimeError), safe_robot(robot):
         pass
     assert not robot.bus.is_connected
     assert robot.bus.torque_disabled
+    assert not camera.is_connected
 
 
 def test_applies_motion_cap_only_when_unset():
