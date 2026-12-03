@@ -126,10 +126,14 @@ def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
     """Check all 4 calibration corners against the arm's workspace before any tap."""
     from benelux_hack.dobot import tap_waypoints
 
+    corners = [frame.to_mm(corner_px) for corner_px in frame.corners_px(inset_px)]
+    if hasattr(arm, "check_tap"):
+        for x, y in corners:
+            arm.check_tap(x, y)
+        return
     if arm.tablet is None:
         raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
-    for corner_px in frame.corners_px(inset_px):
-        x, y = frame.to_mm(corner_px)
+    for x, y in corners:
         for point in tap_waypoints(x, y, arm.tablet):
             arm.check(*point)
 
@@ -265,13 +269,11 @@ def main(argv: list[str] | None = None) -> int:
                 args, client, SimTapper(client, tablet), tablet, frame=frame, inset_px=inset_px
             )
         else:
-            from benelux_hack.dobot import DobotArm  # pydobot only needed here
-
             try:
-                arm = DobotArm.from_config()
+                arm = open_dobot()
                 if args.calibrate:
                     check_calibration_plan(frame, inset_px, arm)
-            except (DobotError, ValueError) as error:
+            except (DobotError, RuntimeError, ValueError) as error:
                 print(f"Refusing: {error}")
                 return 1
             with arm:  # leaving it (also on Ctrl+C) stops the arm
