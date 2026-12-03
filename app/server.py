@@ -149,12 +149,11 @@ def tap():
     data = request.get_json(force=True)
     touch = data["touch"]
     trial_id = data.get("trial_id")
+    # The whole check-save-mark sequence holds the lock, so two copies of one tap can't both save.
     with lock:
         if trial_id and trial_id in tapped_trials:
             # Second tap for the same trial (double tap or stylus bounce): don't save it.
             return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
-        if trial_id:
-            tapped_trials.add(trial_id)
         # Read the shared trial once, so a /api/next in the middle can't change it under us.
         target = current["target"]
         object_name = current["object"]
@@ -169,27 +168,30 @@ def tap():
             dx = touch["x"] - target["x"]
             dy = touch["y"] - target["y"]
             dist = math.hypot(dx, dy)
-    touch_px = data.get("touch_px", {})
-    screen_px = data.get("screen_px", {})
-    save_tap(
-        {
-            "trial_id": trial_id,
-            "object": object_name,
-            "target_x": target["x"],
-            "target_y": target["y"],
-            "touch_x": touch["x"],
-            "touch_y": touch["y"],
-            "dx": None if dx is None else round(dx, 5),
-            "dy": None if dy is None else round(dy, 5),
-            "dist": None if dist is None else round(dist, 5),
-            "touch_px_x": touch_px.get("x"),
-            "touch_px_y": touch_px.get("y"),
-            "screen_w": screen_px.get("w"),
-            "screen_h": screen_px.get("h"),
-            "server_time": datetime.now().astimezone().isoformat(),
-            "angle_deg": angle,
-        }
-    )
+        touch_px = data.get("touch_px", {})
+        screen_px = data.get("screen_px", {})
+        save_tap(
+            {
+                "trial_id": trial_id,
+                "object": object_name,
+                "target_x": target["x"],
+                "target_y": target["y"],
+                "touch_x": touch["x"],
+                "touch_y": touch["y"],
+                "dx": None if dx is None else round(dx, 5),
+                "dy": None if dy is None else round(dy, 5),
+                "dist": None if dist is None else round(dist, 5),
+                "touch_px_x": touch_px.get("x"),
+                "touch_px_y": touch_px.get("y"),
+                "screen_w": screen_px.get("w"),
+                "screen_h": screen_px.get("h"),
+                "server_time": datetime.now().astimezone().isoformat(),
+                "angle_deg": angle,
+            }
+        )
+        # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
+        if trial_id:
+            tapped_trials.add(trial_id)
     error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}
     return jsonify({"ok": True, "error": error})
 

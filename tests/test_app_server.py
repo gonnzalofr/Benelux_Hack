@@ -56,6 +56,22 @@ def test_double_tap_saves_one_row(server):
     assert len(client.get("/api/taps").get_json()) == 1
 
 
+def test_a_tap_whose_save_failed_can_be_sent_again(server, monkeypatch):
+    client = server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    real_save = server.save_tap
+
+    def broken_save(row):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(server, "save_tap", broken_save)
+    assert client.post("/api/tap", json=tap).status_code == 500  # nothing saved
+    monkeypatch.setattr(server, "save_tap", real_save)
+    assert client.post("/api/tap", json=tap).status_code == 200
+    assert len(client.get("/api/taps").get_json()) == 1
+
+
 def test_every_object_has_its_picture(server):
     for obj in server.load_objects():
         assert (server.STATIC_DIR / "images" / obj["image"]).exists()
