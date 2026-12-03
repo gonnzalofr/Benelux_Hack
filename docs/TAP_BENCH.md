@@ -121,8 +121,9 @@ Swap the simulated tap for the real one; the rest stays:
 
 ```python
 frame = calibrate(tap_px, guess_frame)  # tap_px(mm) moves the arm, returns the touch px
-corrector = MapCorrector(AffineCorrector(centre=frame.to_mm((w / 2, h / 2))),
-                         ResidualMap(*frame.bounds_mm()))
+corrector = MapCorrector(
+    AffineCorrector(centre=frame.to_mm((w / 2, h / 2))), ResidualMap(*frame.bounds_mm())
+)
 with TrialLog() as log:
     for trial_id, target_px in enumerate(targets_px):
         target = frame.to_mm(target_px)
