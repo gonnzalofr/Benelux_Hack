@@ -493,3 +493,9 @@ def test_sync_driver_copies_exact_files_and_checks_parity(tmp_path):
         assert (target / name).read_bytes() == (sync_driver.SOURCE / name).read_bytes()
     (target / "dobot.py").write_text("# drifted\n", encoding="utf-8")
     assert sync_driver.check_parity(target=target) == ["dobot.py"]
+
+
+def test_wendy_manifest_forwards_dobot_z_min():
+    manifest_path = Path(__file__).resolve().parents[1] / "jetson" / "dobot_service" / "wendy.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["env"]["DOBOT_Z_MIN"] == "${DOBOT_Z_MIN}"
