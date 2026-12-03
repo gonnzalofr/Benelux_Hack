@@ -163,6 +163,22 @@ def open_arm(settings: ProbeSettings):
     )
 
 
+class _ReadOnlyRemoteArm:
+    """Pose-only context manager around RemoteDobotArm: never sends POST /stop on exit."""
+
+    def __init__(self, arm) -> None:
+        self._arm = arm
+
+    def __enter__(self) -> _ReadOnlyRemoteArm:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def pose(self):
+        return self._arm.pose()
+
+
 def open_arm_readonly():
     """Open the arm without tablet height checks, for read-only pose capture (--save-anchor)."""
     if config.get("DOBOT_URL"):
@@ -173,7 +189,7 @@ def open_arm_readonly():
                 "DOBOT_URL is set but this checkout has no remote_dobot.py (PR #46). "
                 "Unset DOBOT_URL to use the Dobot on this laptop."
             ) from None
-        return RemoteDobotArm.from_config()
+        return _ReadOnlyRemoteArm(RemoteDobotArm.from_config())
     return DobotArm.from_config(tablet=None, workspace=Workspace())
 
 

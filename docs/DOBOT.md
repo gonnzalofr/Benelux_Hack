@@ -216,8 +216,9 @@ type `t` (the pencil just touches, or the app shows the touch, which also ends t
 `q` aborts. The same floor applies. `--manual --no-app` works without the app, by eye.
 
 **With the Dobot on the Jetson** (`DOBOT_URL`, PR #46) the same script drives `RemoteDobotArm`.
-The service applies its own floor (its `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM`): it must allow z
-down to the probe floor the plan prints, or the probe stops with a workspace error.
+The service applies its own floor (its `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` and optional
+`DOBOT_Z_MIN`): it must allow z down to the probe floor the plan prints, or the probe stops with a
+workspace error. `--save-anchor` only sends `GET /pose` (read-only; no `/stop`).
 
 ## Arm-only test (no tablet)
 

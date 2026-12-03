@@ -821,3 +821,71 @@ def test_save_anchor_quotes_a_path_with_spaces_in_the_printed_commands(
     out = capsys.readouterr().out
     assert f'--anchor-file "{anchor_file}" --max-travel 6' in out
     assert script.quote_path(Path("plain.json")) == "plain.json"
+
+
+def test_save_anchor_remote_is_truly_readonly_and_does_not_stop_or_lift(tmp_path, monkeypatch):
+    import threading
+
+    from test_dobot import TABLET
+
+    app_path = Path(__file__).resolve().parents[1] / "jetson" / "dobot_service" / "app.py"
+    spec = importlib.util.spec_from_file_location("dobot_service_app_probe_test", app_path)
+    app_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app_mod)
+
+    # Simulate an arm that already moved earlier (so _sent_motion=True) and was then lowered by
+    # hand just above the glass (-49.5 mm, below hover -35.0 mm) to capture the anchor.
+    device = FakeDevice(start=(220.0, 0.0, 0.0, 0.0))
+    service = app_mod.DobotService(make_arm(device, tablet=TABLET))
+    server = app_mod.make_server(service, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        service.move({"x": 220.0, "y": 0.0, "z": TABLET.hover_z})
+        device.position = [225.2, -38.9, -49.5, 7.5]  # placed by hand over tablet centre
+        moves_before = list(device.moves)
+        calls_before = list(device.calls)
+        epoch_before = service.health()["epoch"]
+
+        script = load_script()
+        anchor_file = tmp_path / "remote_anchor.json"
+        monkeypatch.setenv("DOBOT_URL", url)
+        rc = script.main(["--save-anchor", "--anchor-file", str(anchor_file)])
+        assert rc == 0
+        # Read-only pose capture must NEVER send POST /stop, lift the stylus, or bump epoch.
+        assert device.moves == moves_before
+        assert device.calls == calls_before
+        assert service.health()["epoch"] == epoch_before
+        assert service.health()["connected"] is True
+
+        saved = json.loads(anchor_file.read_text(encoding="utf-8"))
+        assert saved["x"] == pytest.approx(225.2)
+        assert saved["y"] == pytest.approx(-38.9)
+        assert saved["z_above_glass"] == pytest.approx(-49.5)
+        assert saved["r"] == pytest.approx(7.5)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_load_anchor_rejects_boolean_coordinates(tmp_path):
+    for payload in (
+        {"x": 220.0, "y": False},
+        {"x": True, "y": 0.0},
+        {"x": 220.0, "y": 0.0, "z_above_glass": False},
+        {"x": 220.0, "y": 0.0, "r": True},
+    ):
+        path = tmp_path / "bad_anchor.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_anchor(path)
+
+
+def test_anchor_rejects_corner_outside_radial_reach_before_moving(tmp_path, capsys):
+    script = load_script()
+    out = tmp_path / "level.json"
+    # Anchor (250, -90) with span 50 keeps every corner inside [150, 300] x [-150, 150],
+    # but corner (300, -140) has reach 331.1 mm > 310 mm.
+    rc = script.main(["--anchor", "250,-90", "--span", "50", "--start-z", "-38", "--out", str(out)])
+    assert rc == 2
+    assert "reach" in capsys.readouterr().out

@@ -110,6 +110,8 @@ class Workspace:
 
     def check(self, x: float, y: float, z: float, z_floor: float) -> None:
         """Raise WorkspaceError unless (x, y, z) is inside the box, above `z_floor` and in reach."""
+        if not math.isfinite(z_floor):
+            raise WorkspaceError(f"z_floor={z_floor} mm is not a finite number")
         z_range = (max(self.z[0], z_floor), self.z[1])
         for axis, value, (low, high) in (("x", x, self.x), ("y", y, self.y), ("z", z, z_range)):
             if not low <= value <= high:

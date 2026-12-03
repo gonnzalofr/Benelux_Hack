@@ -205,6 +205,18 @@ def save_anchor(path: Path, pose: Pose) -> dict[str, Any]:
     return record
 
 
+def _anchor_float(raw: Any, field: str, path: Path) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"anchor file {path} has invalid {field}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"anchor file {path} has invalid {field}") from error
+    if not math.isfinite(value):
+        raise ValueError(f"anchor file {path} has non-finite {field}")
+    return value
+
+
 def load_anchor(path: Path) -> Anchor:
     """Load and validate an anchor file written by `save_anchor`."""
     try:
@@ -213,29 +225,16 @@ def load_anchor(path: Path) -> Anchor:
         raise ValueError(f"cannot read anchor file {path}: {error}") from error
     if not isinstance(data, dict):
         raise ValueError(f"anchor file {path} must contain a JSON object")
-    try:
-        x = float(data["x"])
-        y = float(data["y"])
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError(f"anchor file {path} is missing numeric x/y coordinates") from error
-    if not (math.isfinite(x) and math.isfinite(y)):
-        raise ValueError(f"anchor file {path} has non-finite x/y coordinates")
-    z_above_glass: float | None = None
-    if data.get("z_above_glass") is not None:
-        try:
-            z_above_glass = float(data["z_above_glass"])
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"anchor file {path} has invalid z_above_glass") from error
-        if not math.isfinite(z_above_glass):
-            raise ValueError(f"anchor file {path} has non-finite z_above_glass")
-    r_val: float | None = None
-    if data.get("r") is not None:
-        try:
-            r_val = float(data["r"])
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"anchor file {path} has invalid r") from error
-        if not math.isfinite(r_val):
-            raise ValueError(f"anchor file {path} has non-finite r")
+    if "x" not in data or "y" not in data:
+        raise ValueError(f"anchor file {path} is missing numeric x/y coordinates")
+    x = _anchor_float(data["x"], "x", path)
+    y = _anchor_float(data["y"], "y", path)
+    z_above_glass = (
+        None
+        if data.get("z_above_glass") is None
+        else _anchor_float(data["z_above_glass"], "z_above_glass", path)
+    )
+    r_val = None if data.get("r") is None else _anchor_float(data["r"], "r", path)
     timestamp = str(data.get("timestamp") or "")
     return Anchor(x=x, y=y, z_above_glass=z_above_glass, r=r_val, timestamp=timestamp)
 

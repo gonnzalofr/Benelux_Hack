@@ -408,3 +408,33 @@ def test_from_config_wires_dobot_z_min_for_deep_tablet(monkeypatch):
         (225.2, -38.9, pytest.approx(-101.2)),
         (225.2, -38.9, pytest.approx(-85.7)),
     ]
+
+
+@pytest.mark.parametrize("bad_floor", [float("nan"), float("inf"), float("-inf")])
+def test_workspace_check_rejects_non_finite_z_floor(bad_floor):
+    with pytest.raises(WorkspaceError):
+        Workspace().check(200.0, 0.0, 10.0, z_floor=bad_floor)
+
+
+def test_dobot_check_fallback_ignores_invalid_dobot_z_min_for_pose_and_home(monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "dobot_check.py"
+    spec = importlib.util.spec_from_file_location("dobot_check_script_test", script_path)
+    check_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_mod)
+
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    monkeypatch.setenv("DOBOT_Z_MIN", "-500")
+    monkeypatch.delenv("DOBOT_TABLET_Z", raising=False)
+
+    # Homing plan (no --yes) ignores invalid DOBOT_Z_MIN instead of crashing on fallback.
+    monkeypatch.setattr(sys, "argv", ["dobot_check.py", "--home"])
+    assert check_mod.main() == 0
+    assert "Ignoring them for now" in capsys.readouterr().out
+
+    # --tap still refuses when DOBOT_Z_MIN is invalid.
+    monkeypatch.setattr(sys, "argv", ["dobot_check.py", "--tap", "220", "0"])
+    assert check_mod.main() == 1

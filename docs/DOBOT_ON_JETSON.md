@@ -53,6 +53,7 @@ Once a build host exists:
 
    ```powershell
    $env:DOBOT_TABLET_Z = "-52.0"   # measured, see "Measure the tablet" below
+   # Optional: set $env:DOBOT_Z_MIN = "-115" if a tall stylus puts the glass below -80 mm
    ```
 
    If you plan to reach the service over the direct USB link-local adapter (`169.254.x.x`) instead
