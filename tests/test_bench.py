@@ -154,3 +154,100 @@ def test_residual_map_rejects_a_memory_shorter_than_one_tap():
     grid = ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(1, 1), memory=1.0)
     grid.update((5.0, 5.0), (1.0, 0.0))
     assert grid.value((5.0, 5.0)) == pytest.approx((1.0, 0.0))  # no overshoot
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, float("nan"), float("inf"), float("-inf")])
+def test_affine_corrector_rejects_invalid_guard_limits(bad):
+    with pytest.raises(ValueError, match="max_correction_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_correction_mm=bad)
+    with pytest.raises(ValueError, match="max_outlier_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_outlier_mm=bad)
+
+
+def test_affine_corrector_ignores_outlier_touch():
+    corrector = AffineCorrector(centre=CENTRE_MM)
+    tablet = SimTablet(offset_mm=(3.0, -2.0), rotation_deg=1.0, nonlinearity_mm=0.0, noise_mm=0.0)
+    tap_errors(tablet, corrector, 15)
+    theta_x = list(corrector.theta_x)
+    theta_y = list(corrector.theta_y)
+    cov = [list(row) for row in corrector.cov]
+    taps = corrector.taps_since_reset
+
+    corrector.update((220.0, 0.0), (260.0, 10.0))  # > 25 mm away (e.g. stray palm touch)
+
+    assert corrector.theta_x == theta_x
+    assert corrector.theta_y == theta_y
+    assert corrector.cov == cov
+    assert corrector.taps_since_reset == taps
+
+    unbounded = AffineCorrector(centre=CENTRE_MM, max_outlier_mm=None)
+    unbounded.update((220.0, 0.0), (260.0, 10.0))
+    assert unbounded.taps_since_reset == 1
+    assert unbounded.theta_x[2] > 0.0
+
+
+def test_map_corrector_ignores_outlier_touch():
+    corrector = map_corrector()
+    tap_errors(SimTablet(), corrector, 30)
+    assert corrector.base.taps_since_reset > corrector.settle_taps
+
+    theta_x = list(corrector.base.theta_x)
+    theta_y = list(corrector.base.theta_y)
+    cov = [list(row) for row in corrector.base.cov]
+    taps = corrector.base.taps_since_reset
+    values = [list(v) for v in corrector.map.values]
+    weights = list(corrector.map.weights)
+
+    corrector.update((220.0, 0.0), (260.0, 0.0))  # > 25 mm outlier
+
+    assert corrector.base.theta_x == theta_x
+    assert corrector.base.theta_y == theta_y
+    assert corrector.base.cov == cov
+    assert corrector.base.taps_since_reset == taps
+    assert corrector.map.values == values
+    assert corrector.map.weights == weights
+
+    # Boundary case: raw distance <= limit, but subtracting the residual map pushes it over limit.
+    corrector.map.values = [[-2.0, 0.0] for _ in corrector.map.values]
+    values = [list(v) for v in corrector.map.values]
+    corrector.update((220.0, 0.0), (244.0, 0.0))  # raw 24 mm, adjusted 26 mm > 25 mm
+    assert corrector.base.taps_since_reset == taps
+    assert corrector.map.values == values
+    assert corrector.map.weights == weights
+
+
+def test_affine_corrector_clamps_runaway_correction():
+    target = (220.0, 10.0)
+    corrector = AffineCorrector(centre=CENTRE_MM, max_correction_mm=15.0)
+    corrector.theta_x[:] = [0.0, 0.0, -30.0]
+    corrector.theta_y[:] = [0.0, 0.0, -40.0]  # unclamped correction is (+30, +40), length 50 mm
+    cmd = corrector.command(target)
+    assert distance(cmd, target) == pytest.approx(15.0)
+    assert cmd == pytest.approx((229.0, 22.0))  # direction (3/5, 4/5) preserved
+
+    unclamped = AffineCorrector(centre=CENTRE_MM, max_correction_mm=None)
+    unclamped.theta_x[:] = [0.0, 0.0, -30.0]
+    unclamped.theta_y[:] = [0.0, 0.0, -40.0]
+    assert unclamped.command(target) == pytest.approx((250.0, 50.0))
+
+
+def test_map_corrector_clamps_combined_correction():
+    grid = ResidualMap(*nominal_frame().bounds_mm())
+    grid.values = [[-10.0, 0.0] for _ in grid.values]
+    base = AffineCorrector(centre=CENTRE_MM, max_correction_mm=15.0)
+    base.theta_x[:] = [0.0, 0.0, -10.0]  # combined with map would request +20 mm
+    corrector = MapCorrector(base, grid)
+    target = (220.0, 0.0)
+    cmd = corrector.command(target)
+    assert distance(cmd, target) == pytest.approx(15.0)
+    assert cmd == pytest.approx((235.0, 0.0))
+
+
+def test_affine_corrector_singular_matrix_falls_back_to_target():
+    target = (240.0, 20.0)
+    corrector = AffineCorrector(centre=CENTRE_MM)
+    corrector.theta_x[:] = [-corrector.scale, 0.0, 5.0]  # det == 0
+    assert corrector.command(target) == target
+
+    corrector.theta_x[:] = [-corrector.scale * (1.0 - 1e-7), 0.0, 5.0]  # |det| < 1e-6
+    assert corrector.command(target) == target

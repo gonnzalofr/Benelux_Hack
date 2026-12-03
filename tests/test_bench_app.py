@@ -1,6 +1,7 @@
 import csv
 import importlib.util
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from benelux_hack.bench import AffineCorrector, NoCorrection, TrialLog
+from benelux_hack.bench import AffineCorrector, MapCorrector, NoCorrection, TrialLog
 from benelux_hack.bench_app import (
     AppClient,
     AppError,
@@ -21,6 +22,7 @@ from benelux_hack.bench_app import (
     run_app_trial,
 )
 from benelux_hack.bench_sim import CENTRE_MM, SIZE_PX, SimTablet, nominal_frame
+from benelux_hack.dobot import DobotError, WorkspaceError
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_tap_bench.py"
 GRABS = [(0.30, 0.45), (0.65, 0.35), (0.50, 0.70)]  # like app/objects.json
@@ -208,9 +210,141 @@ def test_calibration_through_the_app_absorbs_mounting_error(client):
         assert norm_to_mm(frame, touch) == pytest.approx(command, abs=1e-6)
 
 
-def test_dobot_refuses_without_yes(capsys):
+def _load_run_tap_bench():
     spec = importlib.util.spec_from_file_location("run_tap_bench", SCRIPT)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
+    return script
+
+
+def test_dobot_refuses_without_yes(capsys):
+    script = _load_run_tap_bench()
     assert script.main(["--tapper", "dobot", "--server", "http://unused"]) == 2
     assert "MOVES A REAL ARM" in capsys.readouterr().out
+
+
+def test_make_corrector_wires_jump_and_guard_limits():
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+
+    affine = script.make_corrector(
+        "affine", frame, jump_mm=4.5, max_correction_mm=12.0, max_outlier_mm=20.0
+    )
+    assert isinstance(affine, AffineCorrector)
+    assert affine.jump_mm == 4.5
+    assert affine.max_correction_mm == 12.0
+    assert affine.max_outlier_mm == 20.0
+
+    mapped = script.make_corrector(
+        "map", frame, jump_mm=3.5, max_correction_mm=10.0, max_outlier_mm=18.0
+    )
+    assert isinstance(mapped, MapCorrector)
+    assert mapped.base.jump_mm == 3.5
+    assert mapped.base.max_correction_mm == 10.0
+    assert mapped.base.max_outlier_mm == 18.0
+
+
+def test_cli_wires_jump_and_guard_flags(client, tmp_path, monkeypatch):
+    script = _load_run_tap_bench()
+    created = []
+    real_make_corrector = script.make_corrector
+
+    def spy_make_corrector(*args, **kwargs):
+        corrector = real_make_corrector(*args, **kwargs)
+        created.append(corrector)
+        return corrector
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(script, "make_corrector", spy_make_corrector)
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--trials",
+            "3",
+            "--corrector",
+            "map",
+            "--jump-mm",
+            "4.5",
+            "--max-correction-mm",
+            "12.0",
+            "--max-outlier-mm",
+            "20.0",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 0
+    assert len(created) == 1
+    assert isinstance(created[0], MapCorrector)
+    assert created[0].base.jump_mm == 4.5
+    assert created[0].base.max_correction_mm == 12.0
+    assert created[0].base.max_outlier_mm == 20.0
+    assert "pydobot" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "flag_args",
+    [
+        ["--jump-mm", "0"],
+        ["--max-correction-mm", "-1"],
+        ["--max-outlier-mm", "nan"],
+    ],
+)
+def test_cli_rejects_non_positive_guard_flags(flag_args):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit) as exc_info:
+        script.main(["--tapper", "sim", *flag_args])
+    assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkspaceError("x=320.0 mm is outside [150, 300]"),
+        DobotError("arm did not reach target"),
+    ],
+)
+def test_cli_exits_cleanly_on_dobot_and_workspace_errors(
+    client, tmp_path, monkeypatch, capsys, error
+):
+    import benelux_hack.dobot as dobot_mod
+
+    script = _load_run_tap_bench()
+    exited_with = []
+
+    class FakeArm:
+        @classmethod
+        def from_config(cls):
+            return cls()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            exited_with.append(exc_type)
+            return False
+
+        def tap(self, x, y):
+            raise error
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(dobot_mod, "DobotArm", FakeArm)
+    rc = script.main(
+        [
+            "--tapper",
+            "dobot",
+            "--yes",
+            "--trials",
+            "3",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 1
+    assert exited_with == [type(error)]
+    assert f"Stopped: {error}" in capsys.readouterr().out

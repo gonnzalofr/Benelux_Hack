@@ -12,6 +12,7 @@ Each trial: POST /api/next -> target (normalised) -> mm -> corrector -> tap -> t
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,7 @@ from benelux_hack.bench_app import (  # noqa: E402
     run_app_trial,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
+from benelux_hack.dobot import DobotError, WorkspaceError  # noqa: E402
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
@@ -60,13 +62,23 @@ class DobotTapper:
         self.arm.tap(*command_mm)
 
 
-def make_corrector(name: str, frame: TabletFrame) -> Corrector:
+def make_corrector(
+    name: str,
+    frame: TabletFrame,
+    jump_mm: float = 2.0,
+    max_correction_mm: float | None = 15.0,
+    max_outlier_mm: float | None = 25.0,
+) -> Corrector:
     w, h = frame.size_px
     centre = frame.to_mm((w / 2, h / 2))
-    if name == "map":
-        return MapCorrector(AffineCorrector(centre=centre), ResidualMap(*frame.bounds_mm()))
-    if name == "affine":
-        return AffineCorrector(centre=centre)
+    if name in ("map", "affine"):
+        base = AffineCorrector(
+            centre=centre,
+            jump_mm=jump_mm,
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
+        return MapCorrector(base, ResidualMap(*frame.bounds_mm())) if name == "map" else base
     if name == "offset":
         return MeanOffsetCorrector()
     return NoCorrection()
@@ -84,7 +96,13 @@ def run(
     if args.calibrate:
         frame = calibrate_via_app(client, tapper, frame, args.timeout)
         print("Calibrated the tablet frame from 4 corner taps.")
-    corrector = make_corrector(args.corrector, frame)
+    corrector = make_corrector(
+        args.corrector,
+        frame,
+        jump_mm=args.jump_mm,
+        max_correction_mm=args.max_correction_mm,
+        max_outlier_mm=args.max_outlier_mm,
+    )
     errors: list[float] = []
     last_id = None
     with TrialLog(args.out) as log:
@@ -120,6 +138,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default=default_url(), help="app URL (env APP_URL)")
     parser.add_argument("--trials", type=int, default=40)
     parser.add_argument("--corrector", choices=("map", "affine", "offset", "none"), default="map")
+    parser.add_argument(
+        "--jump-mm",
+        type=float,
+        default=2.0,
+        help="bump-reset threshold in mm for affine/map correctors",
+    )
+    parser.add_argument(
+        "--max-correction-mm",
+        type=float,
+        default=15.0,
+        help="clamp |command - target| to this many mm",
+    )
+    parser.add_argument(
+        "--max-outlier-mm",
+        type=float,
+        default=25.0,
+        help="ignore touches farther than this many mm from the command",
+    )
     parser.add_argument("--calibrate", action="store_true", help="4-corner frame fit first")
     parser.add_argument("--bump-at", type=int, help="sim only: knock the tablet before this trial")
     parser.add_argument("--seed", type=int, default=0, help="sim only")
@@ -128,6 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
+    for flag, value in (
+        ("--jump-mm", args.jump_mm),
+        ("--max-correction-mm", args.max_correction_mm),
+        ("--max-outlier-mm", args.max_outlier_mm),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            parser.error(f"{flag} must be a finite number > 0")
     if args.tapper == "dobot" and args.bump_at is not None:
         parser.error("--bump-at is for --tapper sim (bump the real table by hand)")
     if args.bump_at is not None and not 0 < args.bump_at < args.trials:
@@ -157,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
         return 130
-    except (AppError, TimeoutError) as error:
+    except (AppError, DobotError, TimeoutError, WorkspaceError) as error:
         print(f"Stopped: {error}")
         return 1
     summarize(errors, args.bump_at)
