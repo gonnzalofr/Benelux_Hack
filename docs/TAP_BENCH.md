@@ -88,3 +88,33 @@ with TrialLog() as log:
 
 `jump_mm` (2 mm) assumes taps repeat within about 0.3 mm. If the real stylus is noisier, raise it,
 or every noisy tap restarts the learning.
+
+## Live tablet and arm loop
+
+1. Copy `.env.example` to `.env`. Set `APP_URL` if the server is not at its default local URL, and
+   set the Dobot port and tablet height as described in [docs/DOBOT.md](DOBOT.md).
+2. Start the server with `python app/server.py`. Open the server page on the tablet using the laptop's
+   address on the shared Wi-Fi. Leave the page open and turn off **finger mode** while the robot runs.
+3. Secure the tablet flat in the Dobot workspace, roughly centered 220 mm in front of the base and
+   aligned with the nominal tablet frame; calibration refines that initial estimate.
+4. Calibrate the real bench and run trials:
+
+   ```bash
+   python scripts/run_bench.py --calibrate --trials 100 --corrector affine --yes
+   ```
+
+   Calibration displays four corner targets, waits for each tablet touch, and saves the fitted frame
+   to `results/tablet_frame.json`. Later runs can omit `--calibrate` and reuse that frame. Use
+   `--corrector none`, `offset` or `affine`; each completed trial is appended to
+   `results/trials.csv`. If the tablet orientation or browser viewport changes, calibrate again.
+   Real-arm mode always requires `--yes`; Ctrl+C exits through `DobotArm`'s context manager.
+
+To run the same app path without moving hardware, start `python app/server.py` and run:
+
+```bash
+python scripts/run_bench.py --sim --calibrate --trials 10 --corrector affine
+```
+
+`SimTablet` generates each touch, and the script posts it to `/api/tap` in the tablet page's format;
+the client then reads it back through `/api/taps`. The app's optional normalized target override is
+used only to display the four calibration corners; ordinary trials still use each photo's grab point.

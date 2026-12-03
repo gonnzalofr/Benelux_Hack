@@ -34,7 +34,10 @@ Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
 
 ### `POST /api/next`
 Starts a new trial: picks an object from `app/objects.json` and returns it in the same shape as
-`GET /api/current`. Optional body `{"object": "mug"}` to choose one.
+`GET /api/current`. Optional body `{"object": "mug"}` chooses an object. Calibration can also
+override the target with normalized screen coordinates, for example
+`{"target": {"x": 0.05, "y": 0.05}}`; each coordinate must be between `0.0` and `1.0`. When no
+target is supplied, the photo's grab point is unchanged.
 
 ### `POST /api/tap`
 Sent by the page on every touch.

@@ -83,18 +83,33 @@ def get_current():
 
 @app.post("/api/next")
 def next_trial():
-    """Start a new trial with a random (or chosen) object."""
+    """Start a trial with a random (or chosen) object and optional normalized target."""
     objects = load_objects()
-    wanted = (request.get_json(silent=True) or {}).get("object")
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "message": "request body must be an object"}), 400
+    wanted = data.get("object")
     choices = [o for o in objects if o["object"] == wanted] if wanted else objects
     if not choices:
         return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
+    target = data.get("target")
+    if target is not None:
+        if not isinstance(target, dict) or "x" not in target or "y" not in target:
+            return jsonify({"ok": False, "message": "target must contain x and y"}), 400
+        try:
+            target = {"x": float(target["x"]), "y": float(target["y"])}
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "target x and y must be numbers"}), 400
+        if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in target.values()):
+            return jsonify(
+                {"ok": False, "message": "target coordinates must be between 0 and 1"}
+            ), 400
     obj = random.choice(choices)
     current.update(
         trial_id=current["trial_id"] + 1,
         object=obj["object"],
         image=f"/static/images/{obj['image']}" if obj.get("image") else None,
-        target={"x": obj["grab"]["x"], "y": obj["grab"]["y"]},
+        target=target or {"x": obj["grab"]["x"], "y": obj["grab"]["y"]},
     )
     return jsonify(current)
 
