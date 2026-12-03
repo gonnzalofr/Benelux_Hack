@@ -28,6 +28,7 @@ from benelux_hack import config  # noqa: E402
 from benelux_hack.bench import real_tablet  # noqa: E402
 from benelux_hack.bench_app import AppClient, AppError, norm_to_mm  # noqa: E402
 from benelux_hack.dobot import (  # noqa: E402
+    MAX_PRESS_MM,
     TABLET_Z_RANGE,
     DobotArm,
     DobotError,
@@ -116,14 +117,16 @@ def open_arm(settings: ProbeSettings):
 def touch_check(touches: AppTouches) -> None:
     """Prove the app sees touches before the arm relies on it: one finger touch, this trial."""
     input("On the iPad: tap the page once with a finger (it goes full screen). Then press Enter. ")
-    trial_id, _ = touches.begin()
-    touches.poll()
+    trial_id, run_id = touches.begin()
     print(f"Touch check: touch the screen once with a finger now ({TOUCH_CHECK_S:.0f} s)...")
     deadline = time.monotonic() + TOUCH_CHECK_S
     while time.monotonic() < deadline:
         for touch in touches.poll():
-            if touch.trial_id != trial_id:
-                raise ProbeAbort(f"touch check: a touch for trial {touch.trial_id}, not {trial_id}")
+            if touch.trial_id != trial_id or (run_id and touch.run_id and touch.run_id != run_id):
+                raise ProbeAbort(
+                    f"touch check: a touch for trial {touch.trial_id} "
+                    f"(run {touch.run_id or '?'}), not {trial_id}"
+                )
             print("Touch check OK: the app registers touches for the probe's trials.")
             return
         time.sleep(0.2)
@@ -182,9 +185,11 @@ def main(argv: list[str] | None = None) -> int:
             refine=not args.no_refine,
             dwell_s=args.dwell,
             clearance_mm=args.clearance,
-            global_floor_z=max(args.floor, GLOBAL_FLOOR_Z),
+            global_floor_z=args.floor,
             place_tolerance_mm=args.place_tolerance,
         )
+        if not (math.isfinite(args.press) and 0.0 <= args.press <= MAX_PRESS_MM):
+            raise ValueError(f"--press {args.press} mm must be in [0, {MAX_PRESS_MM:g}]")
         points = parse_points(args.points) if args.points else default_points(args.inset)
         check_points(points, settings)
         remote = bool(config.get("DOBOT_URL"))
@@ -243,16 +248,27 @@ def main(argv: list[str] | None = None) -> int:
 
     to_mm = (lambda p: norm_to_mm(frame, p)) if place_check else None
     ask = input if args.manual else None
+    prober: TabletProber | None = None
     try:
         with open_arm(settings) as arm:
             print(f"Connected. Pose {tuple(round(v, 1) for v in arm.pose())}")
             prober = TabletProber(arm, touches, settings, to_mm=to_mm, ask=ask)
             contacts = prober.probe_all(points)
     except KeyboardInterrupt:
-        print("\nStopped (Ctrl+C): the arm halted and lifted. Nothing saved.")
+        print(
+            "\nStopped (Ctrl+C): halt and lift requested (check the stylus is clear of the "
+            "glass). Nothing saved."
+        )
         return 130
     except (ProbeAbort, DobotError, WorkspaceError, AppError, TimeoutError) as error:
-        print(f"ABORTED, the stylus was lifted: {error}")
+        if prober is None:
+            print(f"ABORTED before probing (nothing moved): {error}")
+        elif prober.lifted_after_abort:
+            print(f"ABORTED (stylus lifted to travel height; verify clearance): {error}")
+        else:
+            print(
+                f"ABORTED (lift NOT confirmed — check the stylus is clear of the glass!): {error}"
+            )
         return 1
 
     print("\nContacts:")

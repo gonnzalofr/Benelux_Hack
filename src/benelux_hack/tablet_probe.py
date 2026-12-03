@@ -107,8 +107,14 @@ class ProbeSettings:
             raise ValueError(f"dwell {self.dwell_s} s must be in [0.05, 5]")
         if not 5.0 <= self.clearance_mm <= 40.0:
             raise ValueError(f"clearance {self.clearance_mm} mm must be in [5, 40]")
-        if not self.place_tolerance_mm > 0:
-            raise ValueError("place tolerance must be positive")
+        if not (math.isfinite(self.place_tolerance_mm) and self.place_tolerance_mm > 0):
+            raise ValueError("place tolerance must be a positive finite number")
+        if not math.isfinite(self.global_floor_z):
+            raise ValueError(f"floor z {self.global_floor_z} is not a finite number (mm)")
+        if self.global_floor_z < GLOBAL_FLOOR_Z:
+            raise ValueError(
+                f"floor z {self.global_floor_z} mm cannot be below {GLOBAL_FLOOR_Z:g} mm"
+            )
         if self.start_z <= self.global_floor_z:
             raise ValueError(
                 f"start z {self.start_z} is at or below the floor {self.global_floor_z}"
@@ -153,10 +159,15 @@ def check_points(points: Sequence[Point], settings: ProbeSettings) -> None:
 
 def descent_heights(top: float, bottom: float, step: float) -> list[float]:
     """top, top - step, ... down to `bottom` (included, as the last, possibly shorter, step)."""
+    if not (math.isfinite(top) and math.isfinite(bottom)) or top < bottom:
+        raise ValueError(f"descent range [{bottom}, {top}] is invalid")
+    if not (math.isfinite(step) and step > 0):
+        raise ValueError(f"descent step {step} must be a positive finite number")
     heights = [top]
     k = 1
     while top - k * step > bottom + _EPS:
-        heights.append(round(top - k * step, 4))
+        # Never let 4-decimal rounding push a target below `bottom` (and thus below the floor).
+        heights.append(max(round(top - k * step, 4), bottom))
         k += 1
     if heights[-1] > bottom + _EPS:
         heights.append(bottom)
@@ -191,6 +202,7 @@ class TabletProber:
         self.log = log
         self.sleep = sleep
         self._trial: tuple[int, str] | None = None
+        self.lifted_after_abort: bool | None = None
 
     # -- the run ----------------------------------------------------------------------------
 
@@ -242,7 +254,7 @@ class TabletProber:
         self, index: int, x: float, y: float, top: float, bottom: float, step: float, phase: str
     ) -> tuple[float, Point, float]:
         """Step down from `top` to `bottom` until contact; return (z, touch, reported z)."""
-        self._begin_trial()
+        self._begin_trial(index)
         heights = descent_heights(top, bottom, step)
         z = heights[0]
         k = 0  # index into `heights` (automatic mode)
@@ -265,14 +277,26 @@ class TabletProber:
                 k += 1
                 next_z = heights[k] if k < len(heights) else -math.inf
             else:
-                answer = (
-                    self.ask(
-                        f"P{index} z={z:.2f} ({below:.2f} mm below start, floor {bottom:.2f}). "
-                        "Enter = step down, f = fine step, t = touching now, q = abort: "
+                # Re-prompt on typos so a mistyped answer (e.g. "touch" or "x") never steps down.
+                while True:
+                    try:
+                        answer = (
+                            self.ask(
+                                f"P{index} z={z:.2f} ({below:.2f} mm below start, floor "
+                                f"{bottom:.2f}). Enter = step down, f = fine step, "
+                                "t = touching now, q = abort: "
+                            )
+                            .strip()
+                            .lower()
+                        )
+                    except EOFError:
+                        raise ProbeAbort(f"P{index}: input closed at z={z:.2f}") from None
+                    if answer in ("", "f", "t", "q"):
+                        break
+                    self.log(
+                        f"Unrecognised answer {answer!r}: press Enter to step down, "
+                        "'f' for a fine step, 't' if touching, or 'q' to abort."
                     )
-                    .strip()
-                    .lower()
-                )
                 if answer == "t":
                     self.log(f"P{index} manual z={z:.2f}: touch confirmed by hand")
                     return z, (math.nan, math.nan), reported
@@ -288,13 +312,21 @@ class TabletProber:
                         "--start-z is at most a few mm above the glass."
                     )
                 next_z = bottom  # one last, shorter step onto the floor
-            z = round(next_z, 4)
+            z = bottom if next_z <= bottom + _EPS else max(round(next_z, 4), bottom)
 
-    def _begin_trial(self) -> None:
+    def _begin_trial(self, index: int) -> None:
         if self.touches is None:
             return
         self._trial = self.touches.begin()
-        self.touches.poll()  # drop anything already saved; only new touches count
+        # A touch arriving right after /api/next already used this trial's single server tap slot
+        # (or means the stylus is already touching): abort instead of swallowing it and descending.
+        early = self.touches.poll()
+        if early:
+            raise ProbeAbort(
+                f"P{index}: a touch already arrived before the descent started "
+                f"(trial {early[0].trial_id}): someone touched the screen or the stylus is "
+                "already on the glass. Aborting."
+            )
 
     def _poll_touch(self, index: int, x: float, y: float) -> Touch | None:
         if self.touches is None:
@@ -311,9 +343,14 @@ class TabletProber:
             if found is None:
                 found = touch
         if found is not None and self.to_mm is not None:
+            if not all(math.isfinite(v) for v in found.point):
+                raise ProbeAbort(
+                    f"P{index}: app reported non-finite touch coordinates {found.point!r}. "
+                    "Aborting."
+                )
             tx, ty = self.to_mm(found.point)
             off = math.hypot(tx - x, ty - y)
-            if off > self.s.place_tolerance_mm:
+            if not math.isfinite(off) or off > self.s.place_tolerance_mm:
                 raise ProbeAbort(
                     f"P{index}: touch at ({tx:.1f}, {ty:.1f}) mm, {off:.0f} mm from the probe "
                     f"point ({x:.1f}, {y:.1f}): not the stylus, or the tablet is not where the "
@@ -337,8 +374,11 @@ class TabletProber:
     def _lift_after_abort(self) -> None:
         try:
             self.lift()
-        except Exception as error:  # the arm's stop path still lifts to its hover height
+        except Exception as error:  # the arm's stop path still tries to lift to its hover height
+            self.lifted_after_abort = False
             self.log(f"probe: lift after abort failed ({error!r}); the arm's stop path lifts next")
+        else:
+            self.lifted_after_abort = True
 
 
 # -- the tablet app as the touch sensor ----------------------------------------------------------
@@ -358,10 +398,24 @@ class AppTouches:
         self._seen: set[tuple[tuple[str, str], ...]] = set()
 
     def begin(self) -> tuple[int, str]:
+        # Snapshot existing rows BEFORE POST /api/next so a touch arriving right after the trial
+        # opens is never absorbed into `_seen` (the server only accepts one tap per trial).
+        prev_id = int(self.client.current().get("trial_id") or 0)
+        pre_since = max(prev_id - 1, 0)
+        seen = {_row_key(r) for r in self.client.taps(since=pre_since)}
         trial = self.client.next_trial()
         run_id = str(self.client.current().get("run_id") or "")
         self._since = max(trial.trial_id - 2, 0)
-        self._seen = {_row_key(r) for r in self.client.taps(since=self._since)}
+        if self._since < pre_since:
+            # Server restarted (trial_id reset): baseline older rows without swallowing any tap
+            # already saved for the newly opened (trial_id, run_id).
+            for row in self.client.taps(since=self._since):
+                if int(row.get("trial_id") or 0) == trial.trial_id and (
+                    not run_id or str(row.get("run_id") or "") == run_id
+                ):
+                    continue
+                seen.add(_row_key(row))
+        self._seen = seen
         return trial.trial_id, run_id
 
     def poll(self) -> list[Touch]:
@@ -374,11 +428,18 @@ class AppTouches:
             new.append(
                 Touch(
                     int(row.get("trial_id") or 0),
-                    (float(row.get("touch_x") or "nan"), float(row.get("touch_y") or "nan")),
+                    (_opt_float(row.get("touch_x")), _opt_float(row.get("touch_y"))),
                     str(row.get("run_id") or ""),
                 )
             )
         return new
+
+
+def _opt_float(value: Any) -> float:
+    """Convert a CSV/JSON coordinate to float, keeping 0.0 intact and mapping empty/None to nan."""
+    if value is None or value == "":
+        return math.nan
+    return float(value)
 
 
 def _row_key(row: dict[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -503,11 +564,7 @@ def save(
             "floor_z": settings.floor_z,
         },
         "points": [
-            {
-                k: (None if isinstance(v, float) and not math.isfinite(v) else v)
-                for k, v in row.items()
-            }
-            for row in (_contact_row(c, r) for c, r in zip(contacts, result.residuals, strict=True))
+            _json_safe(_contact_row(c, r)) for c, r in zip(contacts, result.residuals, strict=True)
         ],
         "plane": {"a": result.plane.a, "b": result.plane.b, "c": result.plane.c},
         "tilt_deg": result.plane.tilt_deg,
@@ -516,14 +573,30 @@ def save(
         "warnings": result.warnings,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    # allow_nan=False enforces strict RFC 8259 JSON (no non-standard NaN/Infinity literals).
+    path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return record
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats (including inside lists/dicts) with None for strict JSON."""
+    if isinstance(value, float):
+        return None if not math.isfinite(value) else value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    return value
 
 
 def _contact_row(contact: Contact, residual: float) -> dict[str, Any]:
     row = asdict(contact)
-    row["touch"] = list(contact.touch)
-    row["touch_mm"] = None if contact.touch_mm is None else list(contact.touch_mm)
+    row["touch"] = list(contact.touch) if all(math.isfinite(v) for v in contact.touch) else None
+    row["touch_mm"] = (
+        list(contact.touch_mm)
+        if contact.touch_mm is not None and all(math.isfinite(v) for v in contact.touch_mm)
+        else None
+    )
     row["residual"] = residual
     return row
 
@@ -532,6 +605,9 @@ def start_z_from_saved(path: Path) -> float | None:
     """A start height from an earlier levelling: the highest contact plus START_GAP_MM."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        return max(float(p["z"]) for p in record["points"]) + START_GAP_MM
+        zs = [float(p["z"]) for p in record["points"]]
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    if not zs or not all(math.isfinite(z) for z in zs):
+        return None
+    return max(zs) + START_GAP_MM
