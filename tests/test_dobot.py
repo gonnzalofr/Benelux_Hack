@@ -187,6 +187,22 @@ def test_tablet_setup_rejects_deep_presses_and_low_hover():
         TabletSetup(surface_z=-50.0, press_mm=10.0)
     with pytest.raises(ValueError):
         TabletSetup(surface_z=-50.0, hover_mm=1.0)
+    with pytest.raises(ValueError, match="finite"):  # DOBOT_TABLET_Z=nan passes every comparison
+        TabletSetup(surface_z=float("nan"))
+
+
+def test_a_lift_that_times_out_on_exit_is_cleared_from_the_queue():
+    class StuckDevice(FakeDevice):
+        def move_to(self, x, y, z, r):
+            self.moves.append((x, y, z))  # alarm: accepted but never executed
+
+    device = StuckDevice(start=(220.0, 10.0, TABLET.tap_z, 0.0))  # stylus on the glass
+    with pytest.raises(RuntimeError), make_arm(device) as arm:
+        arm.move_to(220.0, 10.0, TABLET.tap_z)  # already there, so it "arrives"
+        raise RuntimeError
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)  # the lift was sent...
+    assert device.calls.count("halt") == 2  # stop path, then the queue cleared after the lift
+    assert device.closed
 
 
 def test_port_comes_from_config(monkeypatch):

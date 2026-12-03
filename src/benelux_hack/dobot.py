@@ -92,6 +92,8 @@ class TabletSetup:
     hover_mm: float = 15.0
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.surface_z):  # nan would pass every comparison below
+            raise ValueError(f"tablet height {self.surface_z} is not a finite number (mm)")
         if not 0.0 <= self.press_mm <= MAX_PRESS_MM:
             raise ValueError(f"press depth {self.press_mm} mm is outside [0, {MAX_PRESS_MM}]")
         if not MIN_HOVER_MM <= self.hover_mm <= MAX_HOVER_MM:
@@ -229,6 +231,12 @@ class DobotArm:
                     self._lift_to_hover()
                 except (DobotError, WorkspaceError) as error:
                     print(f"dobot: not lifting to hover: {error}", file=sys.stderr)
+                    # A lift that was queued but timed out must not run after we close the port
+                    # (e.g. once someone clears an alarm in DobotStudio): clear the queue.
+                    try:
+                        self._device.halt()
+                    except Exception as halt_error:
+                        print(f"dobot: clearing the queue failed: {halt_error!r}", file=sys.stderr)
         finally:
             device, self._device = self._device, None
             device.close()
