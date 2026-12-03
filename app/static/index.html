@@ -101,6 +101,7 @@
       // One tap per trial (see API.md): skip double taps and taps before a target is shown.
       if (tapped || !trial.target) return;
       tapped = true;
+      const tappedTrial = trial.trial_id;  // the trial this touch belongs to
 
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
@@ -118,19 +119,27 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            trial_id: trial.trial_id,
+            trial_id: tappedTrial,
             touch: touch,
             touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
             screen_px: { w: w, h: h },
             client_time_ms: Date.now(),
           }),
         });
-        if (res.status === 409) return;  // server already has a tap for this trial
+        if (res.status === 409) {
+          // The server already has a tap for this trial (e.g. the page was reloaded after
+          // tapping). Nothing new is saved, but finger mode still moves on to the next target.
+          dot.remove();
+          $("status").textContent = "trial " + tappedTrial + " already has a tap";
+          nextTargetInFingerMode();
+          return;
+        }
         if (!res.ok) throw new Error("HTTP " + res.status);
         reply = await res.json();
       } catch (e) {
-        // Not saved (Wi-Fi drop or server error): unlock so the next touch can try again.
-        tapped = false;
+        // Not saved (Wi-Fi drop or server error). If that trial is still on screen, unlock it so
+        // the next touch can try again. A newer trial has its own `tapped`: leave it alone.
+        if (trial.trial_id === tappedTrial) tapped = false;
         dot.remove();
         $("status").textContent = "tap not saved (" + e.message + "), tap again";
         return;
@@ -138,7 +147,11 @@
       $("status").textContent = reply.error
         ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
         : "tap saved (no target yet)";
+      nextTargetInFingerMode();
+    }
 
+    // Finger mode: show the next target shortly after a tap, so you can see where it landed.
+    function nextTargetInFingerMode() {
       if ($("fingerMode").checked) {
         setTimeout(async () => { await startTrial(); poll(); }, 800);
       }
