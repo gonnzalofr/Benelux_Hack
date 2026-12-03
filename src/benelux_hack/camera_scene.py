@@ -1,0 +1,589 @@
+"""Live camera scene: where each camera is, what it sees, and where the marked objects are in 3D.
+
+The core of scripts/camera_view.py, kept free of threads, sockets and camera handles so it can be
+tested. Every camera frame goes through `process_frame` (ChArUco corners, a live pose when the
+board is visible, object markers 90-99); `Scene` keeps the latest result per camera, decides when
+a camera moved, triangulates the markers seen by two or more cameras at about the same time and
+turns everything into one JSON-ready dict for the page.
+
+Frames are vision.py's: the SCREEN frame (mm, origin at the screen's top-left pixel corner, x
+right, y down, z into the screen, so a point above the glass has z < 0). Cameras can be anywhere:
+a camera's pose is solved again from the board on every frame that shows enough of it. When the
+board is not visible (the tablet shows the tap app, the arm covers it), the last good pose is
+kept, or the one saved by `camera_calibrate.py pose`, and the scene says how old it is.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from benelux_hack.board import DICTIONARY, BoardSpec
+from benelux_hack.vision import (
+    OBJECT_MARKER_IDS,
+    CameraPose,
+    Intrinsics,
+    _solve_pose,
+    board_corners_screen_mm,
+    detect,
+    project,
+    ray_plane,
+    triangulate_robust,
+)
+
+C920_HFOV_DEG = 70.4  # Logitech C920 horizontal field of view (16:9)
+POSE_MIN_CORNERS = 6
+# A live pose is only trusted from a good view: enough corners and a tight fit.
+GOOD_POSE_CORNERS = 12
+GOOD_POSE_RMS_PX = 1.0  # doubled for a guessed lens
+# Moving vs jitter: a pose this far from the settled one, two frames running, means the camera
+# (or the tablet) is moving; it has settled again after SETTLE_FRAMES poses within SETTLE_MM.
+MOVED_MM = 8.0
+MOVED_DEG = 1.0
+MOVED_FRAMES = 2
+SETTLE_MM = 2.0
+SETTLE_DEG = 0.3
+SETTLE_FRAMES = 5
+NOISE_PX = 1.0  # marker detection noise assumed by the expected-error map (H.264, sub-pixel)
+STEREO_WINDOW_S = 0.5  # observations of one marker closer than this in time are triangulated
+MARKER_TTL_S = 2.0  # a located object is dropped from the scene after this long unseen
+TRAIL_LEN = 60
+MAX_REPROJ_PX = 10.0
+
+
+def nominal_intrinsics(size: tuple[int, int], hfov_deg: float = C920_HFOV_DEG) -> Intrinsics:
+    """A distortion-free pinhole guess for an uncalibrated camera (C920 field of view)."""
+    w, h = size
+    f = (w / 2) / math.tan(math.radians(hfov_deg) / 2)
+    K = np.array([[f, 0.0, (w - 1) / 2], [0.0, f, (h - 1) / 2], [0.0, 0.0, 1.0]])
+    return Intrinsics(K, np.zeros(5), float("nan"), (int(w), int(h)), 0)
+
+
+def scaled_intrinsics(intr: Intrinsics, size: tuple[int, int]) -> Intrinsics:
+    """The same lens at another capture size of the same aspect (the C920 scales its sensor)."""
+    sx, sy = size[0] / intr.image_size[0], size[1] / intr.image_size[1]
+    K = intr.K.copy()
+    K[0] *= sx
+    K[1] *= sy
+    K[0, 2] = (intr.K[0, 2] + 0.5) * sx - 0.5
+    K[1, 2] = (intr.K[1, 2] + 0.5) * sy - 0.5
+    return Intrinsics(K, intr.dist.copy(), intr.rms, (int(size[0]), int(size[1])), intr.n_views)
+
+
+def detect_markers(image: np.ndarray, ids=OBJECT_MARKER_IDS) -> dict[int, dict]:
+    """Every object marker in `image`: id -> {"center": (u, v), "corners": 4x2 list}.
+
+    One detector pass for all ids. The centre is the intersection of the diagonals (the exact
+    projection of the marker's centre), as in `vision.detect_marker`.
+    """
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, DICTIONARY))
+    corners, found, _ = cv2.aruco.ArucoDetector(dictionary).detectMarkers(gray)
+    out: dict[int, dict] = {}
+    if found is None:
+        return out
+    wanted = set(ids)
+    for c, i in zip(corners, found.ravel(), strict=True):
+        if int(i) not in wanted:
+            continue
+        p = c.reshape(4, 2).astype(np.float64)
+        h = np.cross(np.cross([*p[0], 1.0], [*p[2], 1.0]), np.cross([*p[1], 1.0], [*p[3], 1.0]))
+        if abs(h[2]) < 1e-12:
+            continue
+        out[int(i)] = {"center": (float(h[0] / h[2]), float(h[1] / h[2])), "corners": p.tolist()}
+    return out
+
+
+@dataclass
+class FrameResult:
+    """What one frame of one camera showed."""
+
+    time: float
+    size: tuple[int, int]
+    corners_px: np.ndarray  # (N, 2)
+    corner_ids: np.ndarray  # (N,)
+    pose: CameraPose | None  # solved from this frame, if the board was visible enough
+    pose_problem: str | None
+    markers: dict[int, dict]
+    process_ms: float = 0.0
+
+
+def process_frame(
+    image: np.ndarray, intr: Intrinsics, spec: BoardSpec, at: float | None = None
+) -> FrameResult:
+    """Corners, live pose and object markers of one frame (image size must match `intr`)."""
+    start = time.perf_counter()
+    h, w = image.shape[:2]
+    px, ids = detect(image, spec)
+    pose, problem = None, None
+    if len(ids) == 0:
+        problem = "board not visible"
+    else:
+        try:
+            pose = _solve_pose(px, ids, intr, spec, POSE_MIN_CORNERS)
+        except ValueError as error:
+            problem = str(error)
+    markers = detect_markers(image)
+    return FrameResult(
+        time.time() if at is None else at,
+        (w, h),
+        px,
+        ids,
+        pose,
+        problem,
+        markers,
+        (time.perf_counter() - start) * 1000,
+    )
+
+
+def pose_change(a: CameraPose, b: CameraPose) -> tuple[float, float]:
+    """(distance between the camera centres in mm, rotation between them in degrees)."""
+    d = float(np.linalg.norm(a.center - b.center))
+    cos = (np.trace(a.R.T @ b.R) - 1) / 2
+    return d, math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+def footprint(intr: Intrinsics, pose: CameraPose, z: float = 0.0, far_mm: float = 1500.0):
+    """The part of the plane z = `z` the camera sees: its image border projected onto the plane.
+
+    Border rays that never reach the plane (the camera looks over the horizon) are cut at
+    `far_mm` along the plane, so the polygon stays finite. Returns a list of (x, y) in mm.
+    """
+    w, h = intr.image_size
+    n = 12
+    border = (
+        [(w * k / n, 0) for k in range(n)]
+        + [(w, h * k / n) for k in range(n)]
+        + [(w - w * k / n, h) for k in range(n)]
+        + [(0, h - h * k / n) for k in range(n)]
+    )
+    pts = cv2.undistortPoints(np.array(border, np.float64).reshape(-1, 1, 2), intr.K, intr.dist)
+    c = pose.center
+    out = []
+    for x, y in pts.reshape(-1, 2):
+        d = pose.R.T @ np.array([x, y, 1.0])
+        s = (z - c[2]) / d[2] if abs(d[2]) > 1e-9 else -1.0
+        if s <= 0:  # parallel or away from the plane: go far along the ray's direction instead
+            flat = np.array([d[0], d[1]])
+            norm = np.linalg.norm(flat)
+            if norm < 1e-9:
+                continue
+            p = c[:2] + far_mm * flat / norm
+        else:
+            p = (c + s * d)[:2]
+            if np.linalg.norm(p - c[:2]) > far_mm:
+                p = c[:2] + far_mm * (p - c[:2]) / np.linalg.norm(p - c[:2])
+        out.append((float(p[0]), float(p[1])))
+    return out
+
+
+def screen_outline_mm(spec: BoardSpec, per_edge: int = 16) -> np.ndarray:
+    """The screen's border in the screen frame, sampled so a distorted lens bends it right."""
+    w, h = spec.px_to_mm(*spec.screen_px)
+    t = np.linspace(0, 1, per_edge, endpoint=False)
+    edges = [
+        np.column_stack([t * w, 0 * t]),
+        np.column_stack([w + 0 * t, t * h]),
+        np.column_stack([w - t * w, h + 0 * t]),
+        np.column_stack([0 * t, h - t * h]),
+    ]
+    xy = np.vstack(edges)
+    return np.column_stack([xy, np.zeros(len(xy))])
+
+
+def _sees(intr: Intrinsics, pose: CameraPose, xyz: np.ndarray) -> np.ndarray:
+    """(N,) bool: which points land inside the image, in front of the camera (no distortion)."""
+    cam = xyz @ pose.R.T + pose.t
+    z = cam[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = intr.K[0, 0] * cam[:, 0] / z + intr.K[0, 2]
+        v = intr.K[1, 1] * cam[:, 1] / z + intr.K[1, 2]
+    w, h = intr.image_size
+    return (z > 1.0) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+
+
+def expected_error_map(
+    cams: list[tuple[Intrinsics, CameraPose]],
+    lo: tuple[float, float],
+    hi: tuple[float, float],
+    z: float = -20.0,
+    step_mm: float = 15.0,
+    noise_px: float = NOISE_PX,
+) -> dict:
+    """Expected 3D error of a stereo-located point over a grid of the plane z = `z`.
+
+    First-order: the 2x3 Jacobian of each camera's projection (pinhole, focal length in px)
+    stacked over the cameras that see the point; covariance noise_px^2 (J^T J)^-1, and the map
+    holds sqrt(trace) in mm (3D RMS). Cells seen by fewer than two cameras get None. It ranks
+    placements; it leaves out calibration error, which dominates on the real bench.
+    """
+    xs = np.arange(lo[0] + step_mm / 2, hi[0], step_mm)
+    ys = np.arange(lo[1] + step_mm / 2, hi[1], step_mm)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, z)])
+    info = np.zeros((len(pts), 3, 3))
+    count = np.zeros(len(pts), int)
+    for intr, pose in cams:
+        sees = _sees(intr, pose, pts)
+        cam = pts @ pose.R.T + pose.t
+        cx, cy, cz = cam[:, 0], cam[:, 1], np.where(cam[:, 2] > 1.0, cam[:, 2], 1.0)
+        f = np.array([intr.K[0, 0], intr.K[1, 1]])
+        d = np.zeros((len(pts), 2, 3))  # d(pixel) / d(camera coords)
+        d[:, 0, 0] = f[0] / cz
+        d[:, 0, 2] = -f[0] * cx / cz**2
+        d[:, 1, 1] = f[1] / cz
+        d[:, 1, 2] = -f[1] * cy / cz**2
+        J = d @ pose.R  # d(pixel) / d(screen-frame point)
+        info[sees] += np.transpose(J[sees], (0, 2, 1)) @ J[sees]
+        count += sees
+    values: list[float | None] = []
+    for k in range(len(pts)):
+        if count[k] < 2:
+            values.append(None)
+            continue
+        try:
+            cov = noise_px**2 * np.linalg.inv(info[k])
+        except np.linalg.LinAlgError:
+            values.append(None)
+            continue
+        values.append(round(float(np.sqrt(max(np.trace(cov), 0.0))), 3))
+    return {
+        "x": np.round(xs, 1).tolist(),
+        "y": np.round(ys, 1).tolist(),
+        "z": z,
+        "step_mm": step_mm,
+        "noise_px": noise_px,
+        "rms_mm": values,  # row-major: y outer, x inner
+        "cameras_seeing": count.tolist(),
+    }
+
+
+def ray_angle_deg(a: CameraPose, b: CameraPose, point: np.ndarray) -> float:
+    """Angle between the two cameras' lines of sight to `point` (stereo is weak below ~15 deg)."""
+    u, v = a.center - point, b.center - point
+    cos = float(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)))
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+@dataclass
+class CameraTrack:
+    """Everything the scene knows about one camera."""
+
+    name: str
+    intr: Intrinsics
+    intr_source: str  # "calibrated" (a file) or "guess" (nominal C920)
+    pose: CameraPose | None = None
+    pose_source: str = ""  # "live", "saved" (camera_calibrate.py pose) or ""
+    pose_time: float = 0.0
+    last: FrameResult | None = None
+    frames: int = 0
+    frame_times: deque = field(default_factory=lambda: deque(maxlen=30))
+    centres: deque = field(default_factory=lambda: deque(maxlen=TRAIL_LEN))
+    jitter: deque = field(default_factory=lambda: deque(maxlen=20))
+    error: str | None = None
+    moving: bool = False
+    settled_pose: CameraPose | None = None  # where it was when it last stood still
+    far_frames: int = 0  # consecutive poses far from `settled_pose`
+    still_frames: int = 0  # consecutive poses close to the previous one
+
+
+@dataclass
+class LocatedObject:
+    marker_id: int
+    xyz: np.ndarray
+    time: float
+    cameras: list[str]
+    reproj_px: list[float]
+    method: str  # "stereo" or "one camera at z=..."
+    trail: deque = field(default_factory=lambda: deque(maxlen=TRAIL_LEN))
+
+
+class Scene:
+    """The latest view of every camera, the located objects and an event log. Not thread-safe:
+    the caller serialises `update` and `to_dict` (camera_view.py holds one lock)."""
+
+    def __init__(self, spec: BoardSpec, object_height_mm: float = 20.0) -> None:
+        self.spec = spec
+        self.object_height_mm = object_height_mm
+        self.tracks: dict[str, CameraTrack] = {}
+        self.objects: dict[int, LocatedObject] = {}
+        self.events: deque = deque(maxlen=60)
+        self.started = time.time()
+        self._placement_key: tuple | None = None
+        self._placement: dict | None = None
+
+    def log(self, text: str, level: str = "info", at: float | None = None) -> None:
+        stamp = time.time() if at is None else at
+        self.events.append({"time": stamp, "text": text, "level": level})
+
+    def add_camera(
+        self, name: str, intr: Intrinsics, intr_source: str, saved_pose: CameraPose | None = None
+    ) -> CameraTrack:
+        track = CameraTrack(name, intr, intr_source)
+        if saved_pose is not None:
+            track.pose, track.pose_source, track.pose_time = saved_pose, "saved", 0.0
+            track.centres.append(saved_pose.center.copy())
+        self.tracks[name] = track
+        lens = "calibrated lens" if intr_source == "calibrated" else "lens GUESSED (no intrinsics)"
+        self.log(f"{name}: added, {lens}" + (", saved pose loaded" if saved_pose else ""))
+        return track
+
+    def camera_error(self, name: str, message: str) -> None:
+        track = self.tracks[name]
+        if track.error != message:
+            self.log(f"{name}: {message}", "bad")
+        track.error = message
+
+    def update(self, name: str, result: FrameResult) -> None:
+        track = self.tracks[name]
+        if track.error:
+            self.log(f"{name}: frames again")
+        track.error = None
+        track.last = result
+        track.frames += 1
+        track.frame_times.append(result.time)
+        new = result.pose
+        limit = GOOD_POSE_RMS_PX * (2 if track.intr_source == "guess" else 1)
+        if new is not None and (new.n_points < GOOD_POSE_CORNERS or new.rms > limit):
+            result.pose_problem = (
+                f"weak view ({new.n_points} corners, {new.rms:.2f} px): pose not updated"
+            )
+            new = None
+        if new is not None:
+            self._live_pose(track, new, result.time)
+        elif track.pose_source == "live":
+            track.pose_source = "held"
+            self.log(f"{name}: {result.pose_problem}; holding the last pose")
+        self._locate(result.time)
+
+    def _live_pose(self, track: CameraTrack, new: CameraPose, at: float) -> None:
+        name, old = track.name, track.pose
+        if old is None:
+            self.log(f"{name}: posed from {new.n_points} corners, {new.rms:.2f} px", at=at)
+            track.settled_pose = new
+        elif track.pose_source != "live":
+            self.log(f"{name}: board visible again, pose is live", at=at)
+        if old is not None:
+            step, step_deg = pose_change(old, new)
+            track.jitter.append(step)
+            track.still_frames = (
+                track.still_frames + 1 if step < SETTLE_MM and step_deg < SETTLE_DEG else 0
+            )
+        ref = track.settled_pose or new
+        far, far_deg = pose_change(ref, new)
+        track.far_frames = track.far_frames + 1 if far > MOVED_MM or far_deg > MOVED_DEG else 0
+        if not track.moving and track.far_frames >= MOVED_FRAMES:
+            track.moving = True
+            self.log(f"{name}: moving (or the tablet is)", "warn", at=at)
+        elif track.moving and track.still_frames >= SETTLE_FRAMES:
+            track.moving = False
+            moved, turned = pose_change(ref, new)
+            track.settled_pose = new
+            self.log(
+                f"{name}: settled, {moved:.0f} mm / {turned:.1f} deg from before; "
+                f"now at {', '.join(f'{v:.0f}' for v in new.center)} mm",
+                at=at,
+            )
+        track.pose, track.pose_source, track.pose_time = new, "live", at
+        if not track.centres or np.linalg.norm(track.centres[-1] - new.center) > 1.0:
+            track.centres.append(new.center.copy())
+
+    def _locate(self, now: float) -> None:
+        seen: dict[int, list[tuple[str, tuple[float, float]]]] = {}
+        for name, track in self.tracks.items():
+            last = track.last
+            if last is None or track.pose is None or now - last.time > STEREO_WINDOW_S:
+                continue
+            for marker_id, m in last.markers.items():
+                seen.setdefault(marker_id, []).append((name, m["center"]))
+        for marker_id, obs in seen.items():
+            names = [n for n, _ in obs]
+            observations = [(self.tracks[n].intr, self.tracks[n].pose, px) for n, px in obs]
+            try:
+                if len(obs) >= 2:
+                    tri = triangulate_robust(observations, MAX_REPROJ_PX)
+                    xyz, errors = tri.xyz, [float(e) for e in tri.reproj_px]
+                    used = [names[k] for k in tri.used]
+                    method = "stereo"
+                else:
+                    intr, pose, px = observations[0]
+                    xyz = ray_plane(intr, pose, px, z=-self.object_height_mm)
+                    errors, used = [], names
+                    method = f"one camera, assumes {self.object_height_mm:g} mm tall"
+            except ValueError as error:
+                self.log(f"marker {marker_id}: {error}", "warn", at=now)
+                continue
+            obj = self.objects.get(marker_id)
+            if obj is None:
+                obj = self.objects[marker_id] = LocatedObject(
+                    marker_id, xyz, now, used, errors, method
+                )
+                self.log(f"marker {marker_id}: located ({method}, {', '.join(used)})", at=now)
+            obj.xyz, obj.time, obj.cameras, obj.reproj_px, obj.method = (
+                xyz,
+                now,
+                used,
+                errors,
+                method,
+            )
+            if not obj.trail or np.linalg.norm(obj.trail[-1] - xyz) > 1.0:
+                obj.trail.append(xyz.copy())
+        for marker_id in [k for k, o in self.objects.items() if now - o.time > MARKER_TTL_S]:
+            del self.objects[marker_id]
+            self.log(f"marker {marker_id}: lost", at=now)
+
+    # -- JSON --------------------------------------------------------------------------------
+
+    def _camera_dict(self, track: CameraTrack, now: float) -> dict:
+        last, intr = track.last, track.intr
+        d: dict = {
+            "name": track.name,
+            "error": track.error,
+            "frames": track.frames,
+            "fps": _fps(track.frame_times),
+            "intrinsics": {
+                "source": track.intr_source,
+                "K": intr.K.tolist(),
+                "size": list(intr.image_size),
+                "rms": None if not math.isfinite(intr.rms) else intr.rms,
+            },
+            "pose": None,
+            "frame": None,
+        }
+        if track.pose is not None:
+            pose = track.pose
+            d["pose"] = {
+                "R": pose.R.tolist(),
+                "t": pose.t.tolist(),
+                "center": pose.center.tolist(),
+                "rms": pose.rms,
+                "n_points": pose.n_points,
+                "source": track.pose_source,
+                "age_s": None if track.pose_source == "saved" else now - track.pose_time,
+                "jitter_mm": float(np.median(track.jitter)) if track.jitter else None,
+                "moving": track.moving,
+                "trail": [c.tolist() for c in track.centres],
+                "footprint": footprint(intr, pose),
+                "overlay": self._overlay(track),
+            }
+        if last is not None:
+            d["frame"] = {
+                "time": last.time,
+                "age_s": now - last.time,
+                "size": list(last.size),
+                "corners": np.round(last.corners_px, 1).tolist(),
+                "corner_count": int(len(last.corner_ids)),
+                "board_corners": int(len(board_corners_screen_mm(self.spec))),
+                "pose_problem": last.pose_problem,
+                "markers": {str(k): v for k, v in last.markers.items()},
+                "process_ms": round(last.process_ms, 1),
+            }
+        return d
+
+    def _overlay(self, track: CameraTrack) -> dict:
+        """Screen outline, board axes and located objects projected into this camera."""
+        intr, pose = track.intr, track.pose
+        assert pose is not None
+        axes = np.array([[0, 0, 0], [50, 0, 0], [0, 50, 0], [0, 0, -50]], float)
+        out = {
+            "screen": _proj(intr, pose, screen_outline_mm(self.spec)),
+            "axes": _proj(intr, pose, axes),
+            "objects": {},
+        }
+        for marker_id, obj in self.objects.items():
+            p = _proj(intr, pose, obj.xyz.reshape(1, 3))
+            if p:
+                out["objects"][str(marker_id)] = p[0]
+        return out
+
+    def to_dict(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        w_mm, h_mm = self.spec.px_to_mm(*self.spec.screen_px)
+        return {
+            "time": now,
+            "screen_mm": [w_mm, h_mm],
+            "board_corners_mm": np.round(board_corners_screen_mm(self.spec), 2).tolist(),
+            "cameras": [self._camera_dict(t, now) for t in self.tracks.values()],
+            "objects": [
+                {
+                    "id": o.marker_id,
+                    "xyz": o.xyz.tolist(),
+                    "age_s": now - o.time,
+                    "cameras": o.cameras,
+                    "reproj_px": o.reproj_px,
+                    "method": o.method,
+                    "trail": [p.tolist() for p in o.trail],
+                }
+                for o in self.objects.values()
+            ],
+            "events": list(self.events)[-25:],
+            "placement": self.placement(),
+        }
+
+    def placement(self) -> dict | None:
+        """How good the current camera layout is: overlap, ray angle and the expected-error map.
+
+        Recomputed only when a pose changes by more than a millimetre (it costs a few ms).
+        """
+        posed = [(t.name, t.intr, t.pose) for t in self.tracks.values() if t.pose is not None]
+        key = tuple((n, *np.round(p.center).astype(int).tolist()) for n, _, p in posed)
+        if key == self._placement_key:
+            return self._placement
+        self._placement_key = key
+        if len(posed) < 2:
+            self._placement = None
+            return None
+        w, h = self.spec.px_to_mm(*self.spec.screen_px)
+        margin = 45.0
+        grid = expected_error_map(
+            [(i, p) for _, i, p in posed],
+            (-margin, -margin),
+            (w + margin, h + margin),
+            z=-self.object_height_mm,
+        )
+        xs, ys = np.array(grid["x"]), np.array(grid["y"])
+        gx, gy = np.meshgrid(xs, ys)
+        on_screen = ((gx >= 0) & (gx <= w) & (gy >= 0) & (gy <= h)).ravel()
+        values = np.array([np.nan if v is None else v for v in grid["rms_mm"]])
+        both = on_screen & np.isfinite(values)
+        centre = np.array([w / 2, h / 2, -self.object_height_mm])
+        angles = [
+            {"cameras": [a[0], b[0]], "deg": round(ray_angle_deg(a[2], b[2], centre), 1)}
+            for k, a in enumerate(posed)
+            for b in posed[k + 1 :]
+        ]
+        self._placement = {
+            "map": grid,
+            "screen_seen_by_two_pct": round(100.0 * both.sum() / max(on_screen.sum(), 1), 1),
+            "screen_error_median_mm": float(np.median(values[both])) if both.any() else None,
+            "screen_error_worst_mm": float(np.max(values[both])) if both.any() else None,
+            "ray_angles": angles,
+        }
+        return self._placement
+
+
+def _proj(intr: Intrinsics, pose: CameraPose, xyz: np.ndarray) -> list[list[float]]:
+    """Project points that are in front of the camera; [] if none is."""
+    cam = (pose.R @ xyz.T).T + pose.t
+    if np.any(cam[:, 2] <= 1.0):
+        return []
+    return np.round(project(intr, pose, xyz), 1).tolist()
+
+
+def _fps(times: deque) -> float | None:
+    if len(times) < 2 or times[-1] <= times[0]:
+        return None
+    return (len(times) - 1) / (times[-1] - times[0])
+
+
+def load_json_or_none(loader, path: Path):
+    try:
+        return loader(path) if path.exists() else None
+    except (ValueError, KeyError, OSError):
+        return None
