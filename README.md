@@ -41,6 +41,7 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   (`DobotArm.tap(x_mm, y_mm)`); `vlm_grab.py` is the stdlib client for the GPU VLM service.
 - `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
   `--yes`), `dobot_grid_test.py` (arm-only hover/draw grid test; moves only with `--yes`),
+  `tablet_probe.py` (the arm finds the iPad's glass height, docs/DOBOT.md),
   `run_tap_bench.py` (tap-bench loop against the tablet app, `--tapper sim|dobot`),
   `fetch_sim_assets.py` and the simulation tools `sim_pick_place.py`, `sim_tap_bench.py`, and
   `sim_bench_view.py`, plus `live_chart.py`, `push_results_hf.py`, and the GPU VLM tools
