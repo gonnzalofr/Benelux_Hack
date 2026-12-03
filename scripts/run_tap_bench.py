@@ -40,6 +40,8 @@ from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
   - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md),
+  - since DOBOT_TABLET_Z last changed, `python scripts/dobot_check.py --tap 220 0 --yes`
+    has stopped the stylus just above the glass (not touching) and its test tap registered,
   - the tablet sits where the frame guess puts it (centred ~220 mm in front of the base, screen
     top away from the arm) or use --calibrate, and the area is clear of hands and cables,
   - the page is open full screen on the tablet with 'finger mode' OFF.
