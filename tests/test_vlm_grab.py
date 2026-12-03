@@ -1,5 +1,6 @@
 import http.client
 import importlib.util
+import io
 import json
 import sys
 import threading
@@ -20,6 +21,8 @@ from benelux_hack.vlm_grab import (
     default_vlm_url,
     infer_mime,
     parse_grab_point,
+    prepare_image_bytes,
+    rasterize_svg_to_png,
 )
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -651,3 +654,237 @@ def test_server_times_out_stalled_request_body():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+# -- SVG rasterization and preparation -------------------------------------------------------
+
+
+def test_rasterize_svg_handles_repo_objects_and_invalid_inputs():
+    images_dir = Path(__file__).resolve().parents[1] / "app" / "static" / "images"
+    svg_paths = sorted(images_dir.glob("*.svg"))
+    assert len(svg_paths) >= 5
+
+    # Invalid / oversized / out-of-bounds inputs always return None safely.
+    assert rasterize_svg_to_png(b"") is None
+    assert rasterize_svg_to_png(b"<not-svg/>") is None
+    assert rasterize_svg_to_png(b"<svg><broken") is None
+    assert rasterize_svg_to_png(b"<svg/>", width=0) is None
+    assert rasterize_svg_to_png(b"<svg/>", width=99999) is None
+
+    # Non-SVG payloads pass through prepare_image_bytes untouched.
+    raw_png = b"\x89PNG\r\n\x1a\nfake"
+    assert prepare_image_bytes(raw_png, "image/png") == (raw_png, "image/png")
+
+    # When Pillow (or cairosvg) is installed, all repo SVGs rasterize to valid PNGs.
+    try:
+        from PIL import Image
+    except ImportError:
+        pytest.skip("Pillow not installed in this environment")
+
+    import io
+
+    for svg_path in svg_paths:
+        raw = svg_path.read_bytes()
+        png = rasterize_svg_to_png(raw, width=400, height=250)
+        assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(png)) as img:
+            assert img.size == (400, 250)
+            # Every object SVG must draw visible foreground pixels over the #111111 background.
+            extrema = img.getextrema()
+            assert any(hi > 17 for _, hi in extrema), f"{svg_path.name} rendered blank"
+
+        prepared, mime = prepare_image_bytes(raw, "image/svg+xml")
+        assert mime == "image/png"
+        assert prepared.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_prepare_image_bytes_falls_back_to_svg_when_no_rasterizer(monkeypatch):
+    import benelux_hack.vlm_grab as vlm_mod
+
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"/>'
+    monkeypatch.setattr(vlm_mod, "rasterize_svg_to_png", lambda *_a, **_kw: None)
+    data, mime = prepare_image_bytes(svg, "image/svg+xml")
+    assert data == svg
+    assert mime == "image/svg+xml"
+
+
+def test_client_predict_file_accepts_repo_svg(mock_vlm_server):
+    base_url, _ = mock_vlm_server
+    client = VLMGrabClient(url=base_url)
+    mug_svg = Path(__file__).resolve().parents[1] / "app" / "static" / "images" / "mug.svg"
+    pred = client.predict_file(mug_svg, object_name="mug")
+    assert pred.label == "mug"
+    assert 0.2 <= pred.x <= 0.8 and 0.2 <= pred.y <= 0.8
+
+
+def _rendered(svg: bytes):
+    from PIL import Image
+
+    png = rasterize_svg_to_png(svg, width=100, height=100)
+    return None if png is None else Image.open(io.BytesIO(png)).convert("RGB")
+
+
+def test_pillow_renderer_follows_svg_defaults_and_refuses_what_it_cannot_draw(monkeypatch):
+    pytest.importorskip("PIL")
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_cairosvg(name, *args, **kwargs):  # test the Pillow renderer even if cairosvg exists
+        if name == "cairosvg":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cairosvg)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # No fill attribute: SVG paints black (the background is #111111, so it is a visible change).
+    img = _rendered(head + b'<rect x="0" y="0" width="100" height="100"/></svg>')
+    assert img.getpixel((50, 50)) == (0, 0, 0)
+    img = _rendered(head + b'<rect x="0" y="0" width="100" height="100" fill="none"/></svg>')
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+
+    # Unsupported (S) or malformed path data: no PNG with a different shape, keep the raw SVG.
+    for d in (b"M 10 10 L 90 10 S 90 90 10 90 Z", b"M 10 10 L 90", b"M 10 10 Z 5 5"):
+        svg = head + b'<path fill="#fff" d="' + d + b'"/></svg>'
+        assert rasterize_svg_to_png(svg) is None
+        assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+
+    # Inline styles count like attributes; anything the renderer cannot honour is refused.
+    img = _rendered(head + b'<rect width="100" height="100" style="fill:none"/></svg>')
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+    img = _rendered(head + b'<rect width="100" height="100" fill="#000" style="fill: #fff"/></svg>')
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+    for svg in (
+        head + b'<rect width="100" height="100" style="display:none"/></svg>',
+        head + b'<style>rect { fill: none }</style><rect width="100" height="100"/></svg>',
+        # Only rotate() is drawn: a translated (or scaled) shape would land elsewhere.
+        head + b'<rect width="10" height="10" transform="translate(50 0)"/></svg>',
+        head + b'<g transform="rotate(10 50 50) scale(2)"><rect width="10" height="10"/></g></svg>',
+    ):
+        assert rasterize_svg_to_png(svg) is None
+        assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+    rotated = head + b'<rect width="10" height="10" fill="#fff" transform="rotate(90, 50 50)"/>'
+    assert _rendered(rotated + b"</svg>").getpixel((95, 5)) == (255, 255, 255)
+
+    # fill-rule evenodd (attribute or inline style): disjoint subpaths both stay filled, a nested
+    # one is a hole that shows what is underneath (here a red backdrop), not the background.
+    two = (
+        b'<path fill="#fff" style="fill-rule:evenodd" '
+        b'd="M10 10 H30 V30 H10 Z M70 70 H90 V90 H70 Z"/>'
+    )
+    img = _rendered(head + two + b"</svg>")
+    assert img.getpixel((20, 20)) == img.getpixel((80, 80)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+    backdrop = b'<rect width="100" height="100" fill="#f00"/>'
+    ring = b'<path fill="#fff" fill-rule="evenodd" d="M10 10 H90 V90 H10 Z M30 30 H70 V70 H30 Z"/>'
+    img = _rendered(head + backdrop + ring + b"</svg>")
+    assert img.getpixel((20, 50)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (255, 0, 0)
+
+    # A stroke width that overflows once scaled also keeps the passthrough.
+    svg = head + b'<rect width="50" height="50" stroke="#fff" stroke-width="1e308"/></svg>'
+    assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+
+
+def _disable_cairosvg(monkeypatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_cairosvg(name, *args, **kwargs):
+        if name == "cairosvg":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cairosvg)
+
+
+def test_pillow_renderer_keeps_open_path_strokes_open(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # Open path: stroke draws the two segments without adding a closing diagonal (90,90)->(10,10).
+    open_svg = head + b'<path fill="none" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90"/>'
+    img = _rendered(open_svg + b"</svg>")
+    assert img is not None
+    assert img.getpixel((50, 10)) == (255, 255, 255)
+    assert img.getpixel((90, 50)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+
+    # Closed path (Z): the closing diagonal IS stroked.
+    closed_svg = (
+        head + b'<path fill="none" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90 Z"/>'
+    )
+    img = _rendered(closed_svg + b"</svg>")
+    assert img is not None
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+
+    # Open filled+stroked path: polygon fill closes implicitly, but the stroke stays open.
+    filled_open = (
+        head + b'<path fill="#00f" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90"/>'
+    )
+    img = _rendered(filled_open + b"</svg>")
+    assert img is not None
+    assert img.getpixel((70, 30)) == (0, 0, 255)
+    assert img.getpixel((50, 10)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) != (255, 255, 255)
+
+
+def test_pillow_renderer_rejects_stylesheet_inside_defs(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    defs_style = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        b"<defs><style>rect { fill: none }</style></defs>"
+        b'<rect width="100" height="100"/></svg>'
+    )
+    assert rasterize_svg_to_png(defs_style) is None
+    assert prepare_image_bytes(defs_style, "image/svg+xml") == (defs_style, "image/svg+xml")
+
+
+def test_pillow_renderer_handles_compound_nonzero_and_inherited_evenodd(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # Compound nonzero-filled path (opposite winding hole): refuse so raw SVG passes through.
+    nonzero_hole = head + b'<path fill="#fff" d="M10 10 H90 V90 H10 Z M30 30 V70 H70 V30 Z"/></svg>'
+    assert rasterize_svg_to_png(nonzero_hole) is None
+    assert prepare_image_bytes(nonzero_hole, "image/svg+xml") == (nonzero_hole, "image/svg+xml")
+
+    # Explicit fill-rule="nonzero" compound fill is also refused.
+    explicit_nonzero = (
+        head
+        + b'<path fill="#fff" fill-rule="nonzero" '
+        + b'd="M10 10 H90 V90 H10 Z M30 30 V70 H70 V30 Z"/></svg>'
+    )
+    assert rasterize_svg_to_png(explicit_nonzero) is None
+
+    # Compound stroke-only path (fill="none") still renders cleanly.
+    multi_stroke = (
+        head
+        + b'<path fill="none" stroke="#fff" stroke-width="2" '
+        + b'd="M10 20 H90 M10 80 H90"/></svg>'
+    )
+    img = _rendered(multi_stroke)
+    assert img is not None
+    assert img.getpixel((50, 20)) == (255, 255, 255)
+    assert img.getpixel((50, 80)) == (255, 255, 255)
+
+    # Inherited fill-rule="evenodd" from parent <g> preserves 3-level bullseye parity.
+    bullseye = (
+        head
+        + b'<g fill-rule="evenodd"><path fill="#fff" '
+        + b'd="M5 5 H95 V95 H5 Z M20 20 H80 V80 H20 Z M35 35 H65 V65 H35 Z"/></g></svg>'
+    )
+    img = _rendered(bullseye)
+    assert img is not None
+    assert img.getpixel((10, 50)) == (255, 255, 255)
+    assert img.getpixel((25, 50)) == (17, 17, 17)
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+
+    # Unknown fill-rule value is refused so raw SVG passes through.
+    bad_rule = head + b'<path fill="#fff" fill-rule="bogus" d="M10 10 H30 V30 H10 Z"/></svg>'
+    assert rasterize_svg_to_png(bad_rule) is None

@@ -1,10 +1,11 @@
+import json
 import sys
 import threading
 import types
 
 import pytest
 
-from benelux_hack import dobot
+from benelux_hack import config, dobot
 from benelux_hack.dobot import (
     DobotArm,
     DobotError,
@@ -352,6 +353,376 @@ def test_halt_force_stops_the_move_in_progress(monkeypatch):
         "_set_queued_cmd_clear",
         "_set_queued_cmd_start_exec",
     ]
+
+
+# -- tilted tablet plane and tablet_level.json loader ----------------------------------------
+
+
+def test_tilted_tablet_plane_computes_per_point_heights_and_enforces_bounds():
+    # z = -52.2 + 0.01 * x - 0.005 * y  -> at (220, 0): -50.0 mm, tilt ~0.64 deg
+    tilted = TabletSetup(
+        surface_z=-50.0,
+        press_mm=1.0,
+        hover_mm=15.0,
+        plane=(-52.2, 0.01, -0.005),
+        centre_mm=(220.0, 0.0),
+    )
+    assert tilted.tilt_deg == pytest.approx(0.6406, abs=1e-3)
+    assert tilted.surface_z_at(220.0, 0.0) == pytest.approx(-50.0)
+    assert tilted.surface_z_at(260.0, -40.0) == pytest.approx(-49.4)
+    assert tilted.tap_z_at(260.0, -40.0) == pytest.approx(-50.4)
+    assert tilted.hover_z_at(260.0, -40.0) == pytest.approx(-34.4)
+
+    # Non-finite coordinates raise WorkspaceError before any motion.
+    with pytest.raises(WorkspaceError):
+        tilted.surface_z_at(float("nan"), 0.0)
+    with pytest.raises(WorkspaceError):
+        tilted.surface_z_at(220.0, float("inf"))
+
+    # A plane that stays within MAX_TILT_DEG can still exit TABLET_Z_RANGE at extreme (x, y).
+    edge_plane = TabletSetup(surface_z=-75.0, plane=(-70.0, -0.03, 0.0))
+    assert edge_plane.surface_z_at(200.0, 0.0) == pytest.approx(-76.0)
+    with pytest.raises(WorkspaceError, match="outside"):
+        edge_plane.surface_z_at(400.0, 0.0)  # z = -82.0 < -80.0
+
+
+def test_tilted_tablet_setup_rejects_invalid_planes_and_excessive_tilt():
+    with pytest.raises(ValueError, match="3-tuple"):
+        TabletSetup(surface_z=-50.0, plane=(-50.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite"):
+        TabletSetup(surface_z=-50.0, plane=(-50.0, float("nan"), 0.0))
+    with pytest.raises(ValueError, match="number"):
+        TabletSetup(surface_z=-50.0, plane=(-50.0, True, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="tilt"):
+        TabletSetup(surface_z=-50.0, plane=(-50.0, 0.2, 0.0))  # 11.3 deg > MAX_TILT_DEG
+    with pytest.raises(ValueError, match="2-tuple"):
+        TabletSetup(surface_z=-50.0, centre_mm=(220.0,))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="centre"):
+        TabletSetup(surface_z=-50.0, plane=(10.0, 0.0, 0.0), centre_mm=(220.0, 0.0))
+
+
+def test_dobot_arm_compensates_tilted_plane_and_enforces_local_z_floor():
+    # Higher glass at y = -80 (-48.4 mm), lower glass at y = +80 (-51.6 mm).
+    tilted = TabletSetup(
+        surface_z=-50.0,
+        press_mm=1.0,
+        hover_mm=15.0,
+        plane=(-50.0, 0.0, -0.02),
+        centre_mm=(220.0, 0.0),
+    )
+    device = FakeDevice()
+    with make_arm(device, tablet=tilted) as arm:
+        # Pressing too deep on the higher side (y=-80: tap_z=-49.4) is refused!
+        with pytest.raises(WorkspaceError, match="z="):
+            arm.move_to(220.0, -80.0, -50.0)
+        assert device.moves == []
+
+        # Tapping on the lower side (y=+80: tap_z=-52.6, hover=-36.6) uses local plane z!
+        arm.tap(220.0, 80.0)
+        assert device.moves == [
+            (220.0, 80.0, pytest.approx(-36.6)),
+            (220.0, 80.0, pytest.approx(-52.6)),
+            (220.0, 80.0, pytest.approx(-36.6)),
+        ]
+
+        # Approach also stops gap_mm above the tilted surface at (x, y).
+        device.moves.clear()
+        arm.approach(220.0, -80.0, gap_mm=3.0)
+        assert device.moves == [
+            (220.0, -80.0, pytest.approx(-33.4)),
+            (220.0, -80.0, pytest.approx(-45.4)),
+        ]
+
+    # Ctrl+C on the higher side lifts to hover_z_at(220, -80) = -33.4 mm.
+    device2 = FakeDevice()
+    with pytest.raises(KeyboardInterrupt), make_arm(device2, tablet=tilted) as arm:
+        arm.tap(220.0, -80.0)
+        device2.position = [220.0, -80.0, tilted.tap_z_at(220.0, -80.0), 0.0]
+        raise KeyboardInterrupt
+    assert device2.moves[-1] == (220.0, -80.0, pytest.approx(-33.4))
+
+
+def test_recover_halts_settles_and_lifts_without_closing_the_port():
+    device = FakeDevice()
+    with make_arm(device) as arm:
+        device.position = [220.0, 0.0, TABLET.tap_z, 0.0]  # stuck on the glass after a timeout
+        rest = arm.recover()
+        assert "halt" in device.calls
+        assert device.moves[-1] == (220.0, 0.0, TABLET.hover_z)
+        assert rest.z == TABLET.hover_z and not device.closed
+        arm.tap(220.0, 0.0)  # the port is still open: a retry can tap
+    assert device.closed
+
+
+def test_recover_fails_if_the_arm_does_not_settle():
+    class Drifting(FakeDevice):
+        def pose(self):
+            self.position[0] += 1.0  # never at rest
+            return super().pose()
+
+    # The fake clock ticks 1 s per read, so ask for 5 s of stillness that never comes.
+    with make_arm(Drifting(), settle_s=5.0) as arm, pytest.raises(DobotError, match="rest"):
+        arm.recover()
+
+
+def test_recover_without_a_tablet_height_is_not_retryable():
+    with make_arm(FakeDevice(), tablet=None) as arm, pytest.raises(DobotError, match="TABLET_Z"):
+        arm.recover()
+
+
+def test_start_pose_floor_allows_the_arrival_tolerance_along_a_tilted_plane():
+    # Tap at (220, 0, -51). The arm reports (220.08, 0, -51.996): 0.9992 mm away, so it arrived,
+    # but 1.0024 mm below the floor at its own x. The next move must not refuse that pose.
+    tilted = TabletSetup(surface_z=-50.0, plane=(-67.6, 0.08, 0.0), centre_mm=(220.0, 0.0))
+    assert tilted.tap_z_at(220.0, 0.0) == pytest.approx(-51.0)
+    device = FakeDevice()
+    with make_arm(device, tablet=tilted) as arm:
+        device.position = [220.08, 0.0, -51.996, 0.0]
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+        # A pose clearly deeper than the slope allows is still refused.
+        device.position = [220.08, 0.0, -52.2, 0.0]
+        with pytest.raises(DobotError, match="start pose"):
+            arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+
+
+def test_reported_poses_near_the_plane_height_limit_can_still_move_and_lift():
+    # The glass is exactly at TABLET_Z_RANGE's top (z = 0) at (220, 0); a tap there presses to -1.
+    # The arm reports (220.5, 0, -1): arrived, but the plane extrapolates to z = 0.03125 above
+    # the range at that x. The next move and the stop-path lift must still be allowed.
+    tilted = TabletSetup(surface_z=0.0, plane=(-13.75, 0.0625, 0.0))
+    assert tilted.tap_z_at(220.0, 0.0) == -1.0
+    device = FakeDevice()
+    with make_arm(device, tablet=tilted) as arm:
+        device.position = [220.5, 0.0, -1.0, 0.0]
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+        # Commanded targets stay strict: the glass at x = 221 is above the range.
+        with pytest.raises(WorkspaceError, match="outside"):
+            arm.tap(221.0, 0.0)
+
+    device2 = FakeDevice()
+    with pytest.raises(KeyboardInterrupt), make_arm(device2, tablet=tilted) as arm:
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))  # motion sent: stop() will lift
+        device2.position = [220.5, 0.0, -1.0, 0.0]  # pressed, and drifted 0.5 mm
+        raise KeyboardInterrupt
+    assert device2.moves[-1] == (220.5, 0.0, pytest.approx(15.03125))
+
+
+def test_tablet_setup_from_level_file_matches_tablet_probe_output(tmp_path, monkeypatch):
+    from benelux_hack.tablet_probe import Contact, ProbeSettings, level, save
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+
+    # Generate a real tablet_level.json via tablet_probe.save().
+    a, b, c = -51.8, 0.008, -0.004
+    pts = [(222.0, -3.0), (170.0, 70.0), (270.0, 70.0), (270.0, -70.0), (170.0, -70.0)]
+    contacts = [
+        Contact(
+            index=i,
+            x=x,
+            y=y,
+            z=a + b * x + c * y,
+            coarse_z=a + b * x + c * y,
+            reported_z=a + b * x + c * y,
+            touch=(0.5, 0.5),
+        )
+        for i, (x, y) in enumerate(pts)
+    ]
+    levelling = level(contacts, centre=(222.0, -3.0))
+    level_path = tmp_path / "tablet_level.json"
+    save(level_path, contacts, levelling, ProbeSettings(start_z=-45.0), mode="app", stylus="pen")
+
+    loaded = TabletSetup.from_level_file(level_path)
+    assert loaded.centre_mm == pytest.approx((222.0, -3.0))
+    assert loaded.plane == pytest.approx((a, b, c), abs=1e-6)
+    assert loaded.surface_z == pytest.approx(a + b * 222.0 + c * (-3.0))
+    assert loaded.press_mm == pytest.approx(0.5)  # recommended.DOBOT_PRESS_MM
+    assert loaded.hover_mm == pytest.approx(15.0)
+
+    # Env overrides recommended press depth; explicit kwargs override env.
+    monkeypatch.setenv("DOBOT_PRESS_MM", "1.2")
+    monkeypatch.setenv("DOBOT_HOVER_MM", "20.0")
+    from_env = TabletSetup.from_level_file(level_path)
+    assert from_env.press_mm == pytest.approx(1.2)
+    assert from_env.hover_mm == pytest.approx(20.0)
+
+    explicit = TabletSetup.from_level_file(level_path, press_mm=0.8, hover_mm=12.0)
+    assert explicit.press_mm == pytest.approx(0.8)
+    assert explicit.hover_mm == pytest.approx(12.0)
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ("not-json", "invalid JSON"),
+        ("[]", "JSON object"),
+        (json.dumps({}), "plane"),
+        (json.dumps({"plane": {"a": -50.0, "b": 0.0}}), "missing key"),
+        # 5.7 deg tilt, while the glass at the nominal centre (-72 + 0.1 * 220 = -50) is in range.
+        (json.dumps({"plane": {"a": -72.0, "b": 0.1, "c": 0.0}}), "tilt"),
+        (
+            json.dumps(
+                {
+                    "plane": {"a": -50.0, "b": 0.0, "c": 0.0},
+                    "centre": {"x": 220.0, "y": 0.0, "z": -40.0},
+                }
+            ),
+            "disagrees",
+        ),
+        (
+            json.dumps(
+                {"plane": {"a": -50.0, "b": 0.0, "c": 0.0}, "recommended": {"DOBOT_PRESS_MM": 9.0}}
+            ),
+            "press depth",
+        ),
+    ],
+)
+def test_tablet_setup_from_level_file_rejects_malformed_files(
+    tmp_path, monkeypatch, payload, match
+):
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    bad_path = tmp_path / "bad_level.json"
+    bad_path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        TabletSetup.from_level_file(bad_path)
+
+
+def test_dobot_is_self_contained_for_jetson_sync_driver(tmp_path):
+    """The vendored Jetson copy (`sync_driver.FILES`) must import without `bench.py`."""
+    import importlib.util
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from benelux_hack.bench import TABLET_CENTRE_MM
+
+    sync_path = Path(__file__).resolve().parents[1] / "jetson" / "dobot_service" / "sync_driver.py"
+    spec = importlib.util.spec_from_file_location("dobot_sync_parity_check", sync_path)
+    assert spec is not None and spec.loader is not None
+    sync_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync_mod)
+
+    vendor_pkg = tmp_path / "benelux_hack"
+    sync_mod.sync(target=vendor_pkg)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    proc = subprocess.run(
+        [sys.executable, "-S", "-c", "import benelux_hack.dobot as d; print(d.DEFAULT_SPEED)"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert float(proc.stdout.strip()) == dobot.DEFAULT_SPEED
+    assert dobot._DEFAULT_TABLET_CENTRE_MM == TABLET_CENTRE_MM
+
+
+def test_recover_rejects_unhomed_or_out_of_workspace_arm():
+    device = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))  # folded, above hover_z (-35)
+    with make_arm(device) as arm, pytest.raises(DobotError, match="outside"):
+        arm.recover()
+    assert device.moves == []
+
+
+def test_recover_clears_queue_when_lift_times_out():
+    class StuckDevice(FakeDevice):
+        def move_to(self, x, y, z, r):
+            self.moves.append((x, y, z))  # alarm: accepted but never executed
+
+    device = StuckDevice(start=(220.0, 0.0, TABLET.tap_z, 0.0))
+    with make_arm(device) as arm:
+        with pytest.raises(DobotError, match="did not reach"):
+            arm.recover()
+        # First halt before settling, second halt to clear the timed-out recovery lift.
+        assert device.calls.count("halt") == 2
+
+
+def test_tilted_plane_validates_surface_consistency_and_slack(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="disagrees"):
+        TabletSetup(surface_z=-50.0, plane=(-20.0, 0.0, 0.0), centre_mm=(220.0, 0.0))
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    for name, payload, match in (
+        (
+            "rec_mismatch.json",
+            {"plane": {"a": -50.0, "b": 0.0, "c": 0.0}, "recommended": {"DOBOT_TABLET_Z": -40.0}},
+            "disagrees",
+        ),
+        (
+            "out_of_range_plane.json",
+            {"plane": {"a": -100.0, "b": 0.0, "c": 0.0}, "recommended": {"DOBOT_TABLET_Z": -50.0}},
+            "outside|disagrees",
+        ),
+    ):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            TabletSetup.from_level_file(path)
+
+    tilted = TabletSetup(surface_z=-50.0, plane=(-50.0, 0.01, 0.0))
+    for bad_slack in (float("inf"), float("nan"), -0.5, True):
+        with pytest.raises(ValueError, match="slack_mm"):
+            tilted.surface_z_at(220.0, 0.0, slack_mm=bad_slack)  # type: ignore[arg-type]
+
+
+def test_tilted_plane_and_level_file_respect_dobot_z_min(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+
+    # Real-hardware deep iPad at z = -100.7 mm, centre (225.2, -38.9) with a gentle tilt.
+    b, c = 0.005, -0.004
+    cx, cy = 225.2, -38.9
+    a = -100.7 - b * cx - c * cy
+    level_path = tmp_path / "deep_level.json"
+    level_path.write_text(
+        json.dumps(
+            {
+                "plane": {"a": a, "b": b, "c": c},
+                "centre": {"x": cx, "y": cy, "z": -100.7},
+                "recommended": {
+                    "DOBOT_TABLET_Z": -100.7,
+                    "DOBOT_PRESS_MM": 0.5,
+                    "DOBOT_Z_MIN": -115.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Refused without DOBOT_Z_MIN (default floor is -80 mm).
+    with pytest.raises(ValueError, match="DOBOT_Z_MIN"):
+        TabletSetup.from_level_file(level_path)
+
+    # Accepted once DOBOT_Z_MIN=-115 is configured, and taps follow the tilted plane below -80 mm.
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    loaded = TabletSetup.from_level_file(level_path)
+    assert loaded.z_min == -115.0
+    assert loaded.surface_z_at(cx, cy) == pytest.approx(-100.7)
+    assert loaded.tap_z_at(245.2, -38.9) == pytest.approx(-100.7 + 0.005 * 20.0 - 0.5)
+
+    device = FakeDevice(start=(cx, cy, -50.0, 0.0))
+    clock = iter(range(10_000))
+    with DobotArm.from_config(
+        tablet=loaded,
+        open_device=lambda port: device,
+        sleep=lambda s: None,
+        clock=lambda: float(next(clock)),
+    ) as arm:
+        arm.tap(245.2, -38.9)
+    assert device.moves[1] == (245.2, -38.9, pytest.approx(-101.1))
 
 
 def test_dobot_z_min_defaults_and_env_isolation(monkeypatch):
