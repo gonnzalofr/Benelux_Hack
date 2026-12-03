@@ -15,6 +15,8 @@ same PR and tell the other person.
 ## Flow
 
 1. Someone calls `POST /api/next` (C's robot loop, or the page itself in "finger mode").
+   Finger mode is **off** by default, so the robot loop is the only caller. Turn it on with the
+   checkbox or by opening `/?finger=1`.
 2. The page polls `GET /api/current` about 3 times a second and redraws when `trial_id` changes.
 3. When the screen is touched, the page sends `POST /api/tap`.
 4. A and C read results with `GET /api/taps` or straight from `results/taps.csv`.
@@ -52,9 +54,14 @@ Reply:
 {"ok": true, "error": {"dx": 0.02, "dy": -0.01, "dist": 0.0224}}
 ```
 `error` = touch minus target, in normalised units. A tap with an old `trial_id` is still saved.
+A tap sent with `trial_id` 0 (the sender saw no target) is saved with empty target and error
+columns, and `error` is `null`, even if a trial has started since.
+**One tap per trial:** a second tap with the same `trial_id` (not 0) is not saved; the reply is
+HTTP 409 `{"ok": false, "message": "..."}`. The page also ignores touches until the next target.
 
 ### `GET /api/taps`
-All saved taps as a JSON list, newest last. Optional `?since=TRIAL_ID` returns only later trials.
+Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
+Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for `?since=-1`.
 
 ## `results/taps.csv` (gitignored)
 

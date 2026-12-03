@@ -104,7 +104,7 @@ sends every touch to the server, which saves it to `results/taps.csv`.
 
 1. GitHub Desktop: **Fetch origin**, **Pull**.
 2. `conda activate lerobot`, then `pip install flask`.
-3. Start the server: `python app/server.py`. Open `http://localhost:5000/` and click: a row
+3. Start the server: `python app/server.py`. Open `http://localhost:5000/?finger=1` and click: a row
    appears in `results/taps.csv`.
 4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/` on the tablet.
    If it doesn't load, allow Python through the Windows firewall (private networks).
