@@ -12,12 +12,14 @@ Then copy `.env.example` to `.env`, fill it in, and check everything with
 
 - `src/benelux_hack/`: shared code. `config.py` reads ports and hosts from `.env`; `safety.py`
   has `safe_robot()` (torque off on exit, error or Ctrl+C) and the conservative motion default.
-- `scripts/`: command-line tools, starting with `doctor.py`.
+  `arm.py` is the backend-neutral SO-101 interface; `sim.py` implements it in MuJoCo.
+- `scripts/`: command-line tools: `doctor.py`, and the simulation demo `sim_pick_place.py`.
 - `tests/`: pytest, run in CI.
 
 - [Hackathon day brief](docs/BRIEF.md): the challenge, judging criteria, the two arms and the suggested workflow.
 - [Proposed ideas](docs/PROPOSED_IDEAS.md): project starting points from the organisers.
 - [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
+- [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
 - [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
 ## Contributing
