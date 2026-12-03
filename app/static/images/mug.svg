@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
+  <!-- Mug seen from above. Grab point: the handle at (1000, 500). -->
+  <rect x="920" y="462" width="130" height="76" rx="30" fill="#e8e8e8"/>
+  <rect x="955" y="485" width="70" height="30" rx="12" fill="#111"/>
+  <circle cx="760" cy="500" r="175" fill="#e8e8e8"/>
+  <circle cx="760" cy="500" r="145" fill="#6b4226"/>
+</svg>

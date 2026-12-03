@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
+  <!-- Key seen from above. Grab point: the round end (bow) at (590, 500). -->
+  <rect x="640" y="476" width="440" height="48" fill="#d4af37"/>
+  <rect x="950" y="520" width="40" height="55" fill="#d4af37"/>
+  <rect x="1020" y="520" width="40" height="40" fill="#d4af37"/>
+  <circle cx="580" cy="500" r="115" fill="#d4af37"/>
+  <circle cx="530" cy="500" r="32" fill="#111"/>
+</svg>

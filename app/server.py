@@ -43,6 +43,7 @@ CSV_COLUMNS = [
     "screen_w",
     "screen_h",
     "server_time",
+    "angle_deg",
 ]
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -51,7 +52,11 @@ from benelux_hack import config  # noqa: E402  (needs the src/ path above)
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 
 # The trial shown right now. trial_id 0 means "nothing shown yet".
-current = {"trial_id": 0, "object": None, "image": None, "target": None}
+current = {"trial_id": 0, "object": None, "image": None, "target": None, "angle": 0}
+
+# Width / height of the tablet screen. The page tells us when it polls /api/current.
+# We need it to rotate the grab point exactly like the page rotates the picture.
+screen_aspect: float | None = None
 
 # Trials that already got their tap. One tap per trial: a quick double tap is ignored.
 tapped_trials: set[int] = set()
@@ -64,6 +69,22 @@ lock = threading.Lock()
 def load_objects() -> list[dict]:
     """Read app/objects.json: the photos and their grab points."""
     return json.loads(OBJECTS_FILE.read_text(encoding="utf-8"))
+
+
+def max_angle() -> float:
+    """Largest random rotation in degrees (APP_MAX_ANGLE in .env, default 180; 0 turns it off)."""
+    return float(config.get("APP_MAX_ANGLE") or 180)
+
+
+def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
+    """Where the normalised point (x, y) ends up when the picture turns `angle` degrees clockwise
+    around the screen centre. `aspect` = screen width / height (the screen is not square)."""
+    a = math.radians(angle)
+    # Distance from the centre, measured in screen heights so both axes use the same unit.
+    px, py = (x - 0.5) * aspect, y - 0.5
+    rx = px * math.cos(a) - py * math.sin(a)
+    ry = px * math.sin(a) + py * math.cos(a)
+    return {"x": round(0.5 + rx / aspect, 5), "y": round(0.5 + ry, 5)}
 
 
 def save_tap(row: dict) -> None:
@@ -85,26 +106,39 @@ def index():
 
 @app.get("/api/current")
 def get_current():
-    """The trial being shown now (the page polls this)."""
+    """The trial being shown now (the page polls this, sending its screen size as ?w=..&h=..)."""
+    global screen_aspect
+    w, h = request.args.get("w", type=float), request.args.get("h", type=float)
+    if w and h:
+        screen_aspect = w / h
     with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
         return jsonify(current)
 
 
 @app.post("/api/next")
 def next_trial():
-    """Start a new trial with a random (or chosen) object."""
+    """Start a new trial with a random (or chosen) object, turned by a random angle."""
     objects = load_objects()
-    wanted = (request.get_json(silent=True) or {}).get("object")
+    body = request.get_json(silent=True) or {}
+    wanted = body.get("object")
     choices = [o for o in objects if o["object"] == wanted] if wanted else objects
     if not choices:
         return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
     obj = random.choice(choices)
+    # Turn the picture by a random angle so the grab point lands somewhere new each time.
+    # Only when there is a picture and we know the screen shape (else the target would be wrong).
+    angle = 0.0
+    if obj.get("image") and screen_aspect:
+        limit = max_angle()
+        angle = float(body.get("angle", round(random.uniform(-limit, limit), 1)))
+    target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, screen_aspect or 1.0)
     with lock:
         current.update(
             trial_id=current["trial_id"] + 1,
             object=obj["object"],
             image=f"/static/images/{obj['image']}" if obj.get("image") else None,
-            target={"x": obj["grab"]["x"], "y": obj["grab"]["y"]},
+            target=target,
+            angle=angle,
         )
         return jsonify(current)
 
@@ -124,6 +158,7 @@ def tap():
         # Read the shared trial once, so a /api/next in the middle can't change it under us.
         target = current["target"]
         object_name = current["object"]
+        angle = current["angle"]
         if not trial_id or target is None:
             # trial_id 0 = the sender saw no target: save the touch, but there is no error.
             target, object_name = {"x": None, "y": None}, None
@@ -152,6 +187,7 @@ def tap():
             "screen_w": screen_px.get("w"),
             "screen_h": screen_px.get("h"),
             "server_time": datetime.now().astimezone().isoformat(),
+            "angle_deg": angle,
         }
     )
     error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}

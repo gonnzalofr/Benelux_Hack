@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
+  <!-- Pen seen from above, tilted 25 degrees. Grab point: the body at (700, 500) before the tilt. -->
+  <g transform="rotate(-25 800 500)">
+    <rect x="440" y="480" width="50" height="40" rx="10" fill="#1d3f7a"/>
+    <rect x="480" y="478" width="600" height="44" rx="8" fill="#2a6fdb"/>
+    <polygon points="1080,478 1140,500 1080,522" fill="#e0c9a6"/>
+    <rect x="520" y="468" width="160" height="12" rx="4" fill="#c9d3e3"/>
+  </g>
+</svg>

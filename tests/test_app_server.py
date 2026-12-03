@@ -54,3 +54,37 @@ def test_double_tap_saves_one_row(server):
     assert client.post("/api/tap", json=tap).status_code == 200
     assert client.post("/api/tap", json=tap).status_code == 409
     assert len(client.get("/api/taps").get_json()) == 1
+
+
+def test_every_object_has_its_picture(server):
+    for obj in server.load_objects():
+        assert (server.STATIC_DIR / "images" / obj["image"]).exists()
+
+
+def test_no_rotation_until_screen_size_is_known(server):
+    client = server.app.test_client()
+    trial = client.post("/api/next", json={"object": "mug"}).get_json()
+    assert trial["angle"] == 0
+    assert trial["target"] == {"x": 0.625, "y": 0.5}
+
+
+def test_grab_point_turns_with_the_picture(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")  # the page reports a 16:10 screen
+    # Mug handle is 200 px right of centre (on a 1600 px wide screen). Turned 90 degrees
+    # clockwise it must be 200 px below the centre: y = 0.5 + 200 / 1000.
+    trial = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    assert trial["target"]["x"] == pytest.approx(0.5)
+    assert trial["target"]["y"] == pytest.approx(0.7)
+
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.7}})
+    row = client.get("/api/taps").get_json()[-1]
+    assert float(row["angle_deg"]) == 90 and float(row["dist"]) == pytest.approx(0)
+
+
+def test_random_angle_keeps_target_on_screen(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1280&h=800")
+    for _ in range(200):
+        t = client.post("/api/next").get_json()["target"]
+        assert 0.05 < t["x"] < 0.95 and 0.05 < t["y"] < 0.95
