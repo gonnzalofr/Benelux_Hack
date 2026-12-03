@@ -1,0 +1,483 @@
+"""VLM grab-point targets, transient tap retries and --level-file wiring for the tap bench."""
+
+import importlib.util
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from test_bench_app import GRABS, FakeApp, _load_run_tap_bench
+
+from benelux_hack import config
+from benelux_hack.bench import NoCorrection, TrialLog, real_tablet
+from benelux_hack.bench_app import (
+    PHOTO_ASPECT,
+    AppClient,
+    SimTapper,
+    Trial,
+    VLMTargetResolver,
+    norm_to_mm,
+    rotate_norm_point,
+    run_app_trial_with_retries,
+)
+from benelux_hack.bench_sim import SimTablet, nominal_frame
+from benelux_hack.dobot import DobotError, WorkspaceError
+from benelux_hack.vlm_grab import GrabPrediction, VLMError, VLMGrabClient
+
+REPO = Path(__file__).resolve().parents[1]
+SERVER = REPO / "app" / "server.py"
+STATIC = REPO / "app" / "static"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ImageApp(FakeApp):
+    """FakeApp whose trials show a turned picture, like app/server.py on a known screen shape."""
+
+    def __init__(self, angle: float = 25.0, aspect: float = 1.44, image: str | None = None):
+        super().__init__()
+        self.angle, self.aspect = angle, aspect
+        self.image = image or "/static/images/mug.svg"
+
+    def handle(self, method, path, body=None):
+        reply = super().handle(method, path, body)
+        if path == "/api/next":
+            return {**reply, "image": self.image, "angle": self.angle, "aspect": self.aspect}
+        return reply
+
+
+def _client_for(app) -> AppClient:
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = app.handle
+    return client
+
+
+class FakeVLM:
+    """Stands in for VLMGrabClient: a fixed grab point, or an exception, per call."""
+
+    def __init__(self, point=(0.6, 0.4), error: BaseException | None = None):
+        self.point, self.error = point, error
+        self.calls: list[tuple[str, str]] = []
+
+    def predict_image_bytes(self, image_bytes, object_name="object", prompt=None, mime=""):
+        self.calls.append((object_name, mime))
+        if self.error is not None:
+            raise self.error
+        return GrabPrediction(*self.point, object_name, "fake", 12.0, "fake-model")
+
+
+def _trial(**kw) -> Trial:
+    defaults = dict(
+        trial_id=1,
+        target=(0.5, 0.5),
+        object="mug",
+        image="/static/images/mug.svg",
+        angle=30.0,
+        aspect=1.44,
+    )
+    return Trial(**{**defaults, **kw})
+
+
+# -- rotation parity -------------------------------------------------------------------------
+
+
+def test_rotate_norm_point_matches_app_server_rotate_point():
+    pytest.importorskip("flask")
+    server = _load("rotation_parity_server", SERVER)
+    assert server.PHOTO_ASPECT == PHOTO_ASPECT
+    for point in [(0.5, 0.5), (0.625, 0.5), (0.2, 0.8), (0.0, 1.0), (0.4434, 0.5423)]:
+        for angle in [-45.0, -12.5, 0.0, 7.0, 30.0, 90.0, 180.0]:
+            for aspect in [0.69, 1.0, 1.44, 1.6, 2.1]:
+                expected = server.rotate_point(*point, angle, aspect)
+                assert rotate_norm_point(point, angle, aspect) == (expected["x"], expected["y"])
+    # aspect None: the server falls back to PHOTO_ASPECT (`aspect or PHOTO_ASPECT`).
+    expected = server.rotate_point(0.3, 0.7, 15.0, PHOTO_ASPECT)
+    assert rotate_norm_point((0.3, 0.7), 15.0, None) == (expected["x"], expected["y"])
+
+
+@pytest.mark.parametrize(
+    ("point", "angle", "aspect"),
+    [((float("nan"), 0.5), 0.0, 1.6), ((0.5, 0.5), float("inf"), 1.6), ((0.5, 0.5), 0.0, 0.0)],
+)
+def test_rotate_norm_point_rejects_non_finite_inputs(point, angle, aspect):
+    with pytest.raises(ValueError):
+        rotate_norm_point(point, angle, aspect)
+
+
+def test_next_trial_reads_image_angle_and_aspect_and_ignores_bad_values():
+    app = ImageApp(angle=12.5, aspect=1.44)
+    trial = _client_for(app).next_trial()
+    assert (trial.image, trial.angle, trial.aspect) == ("/static/images/mug.svg", 12.5, 1.44)
+
+    for bad in [{"angle": "x", "aspect": -1}, {"angle": True, "aspect": float("nan")}]:
+        client = AppClient("http://fake", sleep=lambda s: None)
+        client._call = lambda m, p, b=None, bad=bad: (
+            {"trial_id": 1, "object": "mug", "target": {"x": 0.5, "y": 0.5}, "image": "", **bad}
+            if p == "/api/next"
+            else []
+        )
+        trial = client.next_trial()
+        assert (trial.image, trial.angle, trial.aspect) == (None, 0.0, None)
+
+
+# -- resolver --------------------------------------------------------------------------------
+
+
+def test_resolver_rotates_caches_per_object_and_rasterizes_repo_svgs():
+    vlm = FakeVLM(point=(0.6, 0.4))
+    resolver = VLMTargetResolver(vlm, static_dir=STATIC)
+    first = resolver.resolve(_trial(angle=30.0))
+    second = resolver.resolve(_trial(trial_id=2, angle=-20.0))
+    assert first.used_vlm and not first.cached
+    assert second.used_vlm and second.cached
+    assert first.target == rotate_norm_point((0.6, 0.4), 30.0, 1.44)
+    assert second.target == rotate_norm_point((0.6, 0.4), -20.0, 1.44)
+    assert len(vlm.calls) == 1  # one query for the mug, the second trial is a cache hit
+    resolver.resolve(_trial(trial_id=3, object="key", image="/static/images/key.svg"))
+    assert len(vlm.calls) == 2
+    # Pillow (or cairosvg) turns the SVG into a PNG a GPU backend can decode.
+    pytest.importorskip("PIL")
+    assert vlm.calls[0] == ("mug", "image/png")
+    assert (resolver.queries, resolver.cache_hits, resolver.fallbacks) == (2, 1, 0)
+
+
+def test_resolver_without_cache_queries_every_trial():
+    vlm = FakeVLM()
+    resolver = VLMTargetResolver(vlm, static_dir=STATIC, cache=False)
+    for k in range(3):
+        assert resolver.resolve(_trial(trial_id=k + 1)).used_vlm
+    assert len(vlm.calls) == 3 and resolver.cache_hits == 0
+
+
+@pytest.mark.parametrize(
+    ("vlm", "trial", "reason"),
+    [
+        (FakeVLM(error=VLMError("Cannot reach VLM server")), _trial(), "Cannot reach"),
+        (FakeVLM(error=TimeoutError("timed out")), _trial(), "timed out"),
+        (FakeVLM(error=RuntimeError("backend bug")), _trial(), "backend bug"),
+        (FakeVLM(point=(0.98, 0.02)), _trial(angle=45.0, aspect=0.7), "outside"),
+        (FakeVLM(), _trial(image=None), "no image"),
+        (FakeVLM(), _trial(image="/static/images/missing.svg"), "not found"),
+        (FakeVLM(), _trial(image="/static/../server.py"), "not found"),  # no path escape
+    ],
+)
+def test_resolver_falls_back_to_the_app_target(vlm, trial, reason):
+    resolver = VLMTargetResolver(vlm, static_dir=STATIC)
+    res = resolver.resolve(trial)
+    assert res.target == trial.target and not res.used_vlm
+    assert reason in res.fallback_reason
+    assert resolver.fallbacks == 1 and resolver.vlm_used == 0
+
+
+def test_resolver_does_not_swallow_ctrl_c():
+    resolver = VLMTargetResolver(FakeVLM(error=KeyboardInterrupt()), static_dir=STATIC)
+    with pytest.raises(KeyboardInterrupt):
+        resolver.resolve(_trial())
+
+
+class _ImageHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        if self.path != "/static/images/remote.png":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.end_headers()
+        self.wfile.write(b"\x89PNG fake")
+
+    def log_message(self, *args):
+        pass
+
+
+def _serve(handler) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_resolver_fetches_images_missing_locally_from_the_app(tmp_path):
+    server = _serve(_ImageHandler)
+    try:
+        vlm = FakeVLM()
+        resolver = VLMTargetResolver(
+            vlm, app_url=f"http://127.0.0.1:{server.server_port}/", static_dir=tmp_path
+        )
+        assert resolver.resolve(_trial(image="/static/images/remote.png")).used_vlm
+        assert vlm.calls == [("mug", "image/png")]
+        assert not resolver.resolve(_trial(image="/static/images/gone.png")).used_vlm
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _StallingVLM(BaseHTTPRequestHandler):
+    """Accepts the request, then never answers in time."""
+
+    def do_POST(self):  # noqa: N802
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        time.sleep(1.0)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_real_vlm_client_timeout_falls_back_quickly():
+    server = _serve(_StallingVLM)
+    try:
+        client = VLMGrabClient(url=f"http://127.0.0.1:{server.server_port}", timeout_s=0.2)
+        resolver = VLMTargetResolver(client, static_dir=STATIC)
+        started = time.monotonic()
+        res = resolver.resolve(_trial())
+        assert time.monotonic() - started < 0.9
+        assert not res.used_vlm and res.target == (0.5, 0.5)
+        assert "VLMError" in res.fallback_reason
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# -- transient retries -----------------------------------------------------------------------
+
+
+class FlakyTapper:
+    """Raises the given errors on the first taps, then taps like the sim tablet."""
+
+    def __init__(self, client, errors):
+        self.inner = SimTapper(client, SimTablet(nonlinearity_mm=0.0, noise_mm=0.0))
+        self.errors = list(errors)
+        self.taps = 0
+
+    def tap(self, trial_id, command_mm):
+        self.taps += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        self.inner.tap(trial_id, command_mm)
+
+
+def _retry(client, tapper, **kw):
+    kw.setdefault("sleep", lambda s: None)
+    return run_app_trial_with_retries(
+        client, nominal_frame(), NoCorrection(), tapper, timeout=0.1, **kw
+    )
+
+
+def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
+    app = FakeApp()
+    client = _client_for(app)
+    tapper = FlakyTapper(client, [TimeoutError("no touch")])
+    seen = []
+    with TrialLog(tmp_path / "trials.csv") as log:
+        trial, error, retries = _retry(
+            client, tapper, log=log, max_retries=2, on_retry=lambda *a: seen.append(a)
+        )
+    assert retries == 1 and trial.trial_id == 2  # the timed-out trial 1 is abandoned
+    assert error < 5.0
+    assert seen[0][:2] == (1, 2) and isinstance(seen[0][2], TimeoutError)
+    rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2  # header + the one trial that finished
+
+
+def test_retry_is_off_by_default_and_gives_up_after_the_limit():
+    client = _client_for(FakeApp())
+    with pytest.raises(TimeoutError):
+        _retry(client, FlakyTapper(client, [TimeoutError("lost")]))
+    tapper = FlakyTapper(client, [TimeoutError("1"), TimeoutError("2"), TimeoutError("3")])
+    with pytest.raises(TimeoutError, match="3"):
+        _retry(client, tapper, max_retries=2)
+    assert tapper.taps == 3
+
+
+@pytest.mark.parametrize(
+    "error", [WorkspaceError("z below floor"), KeyboardInterrupt(), ValueError("bad")]
+)
+def test_retry_never_retries_safety_errors_or_ctrl_c(error):
+    client = _client_for(FakeApp())
+    tapper = FlakyTapper(client, [error])
+    recovered = []
+    with pytest.raises(type(error)):
+        _retry(client, tapper, max_retries=5, recover=lambda: recovered.append(1))
+    assert tapper.taps == 1 and recovered == []
+
+
+def test_dobot_error_is_retried_only_after_the_arm_recovers():
+    client = _client_for(FakeApp())
+    # Without a recover hook (e.g. the Jetson service) a DobotError is not retried.
+    tapper = FlakyTapper(client, [DobotError("arm did not reach")])
+    with pytest.raises(DobotError):
+        _retry(client, tapper, max_retries=3)
+    assert tapper.taps == 1
+
+    recovered = []
+    tapper = FlakyTapper(client, [DobotError("arm did not reach")])
+    _, _, retries = _retry(client, tapper, max_retries=3, recover=lambda: recovered.append(1))
+    assert retries == 1 and recovered == [1] and tapper.taps == 2
+
+    # If the arm cannot recover, that error ends the run.
+    def broken_recover():
+        raise DobotError("arm did not come to rest")
+
+    tapper = FlakyTapper(client, [DobotError("arm did not reach")])
+    with pytest.raises(DobotError, match="come to rest"):
+        _retry(client, tapper, max_retries=3, recover=broken_recover)
+    assert tapper.taps == 1
+
+
+@pytest.mark.parametrize(
+    "kw", [{"max_retries": -1}, {"max_retries": True}, {"retry_delay_s": float("nan")}]
+)
+def test_retry_rejects_bad_settings(kw):
+    client = _client_for(FakeApp())
+    with pytest.raises(ValueError):
+        _retry(client, FlakyTapper(client, []), **kw)
+
+
+# -- the CLI ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mock_vlm_url():
+    server_mod = _load("vlm_server_for_bench", REPO / "scripts" / "vlm_server.py")
+    server = server_mod.make_server("127.0.0.1", 0, server_mod.create_backend("mock"), quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def _bench_args(tmp_path, *extra):
+    out = ["--tapper", "sim", "--server", "http://fake", "--out", str(tmp_path / "trials.csv")]
+    return [*out, *extra]
+
+
+def test_cli_sim_with_mock_vlm_end_to_end(tmp_path, monkeypatch, capsys, mock_vlm_url):
+    app = ImageApp(angle=20.0, aspect=1.44)
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(script, "AppClient", lambda url: _client_for(app))
+    args = ["--trials", "12", "--bump-at", "6", "--vlm-url", mock_vlm_url, "--vlm-timeout", "5"]
+    assert script.main(_bench_args(tmp_path, *args)) == 0
+    out = capsys.readouterr().out
+    assert "backend=mock" in out
+    assert "VLM targets: 12/12 used (1 queries, 11 cached, 0 fallbacks" in out
+    assert "VLM fallback" not in out
+    rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 13
+    # The logged target is the VLM point turned like the picture, not the app's own grab point.
+    first = dict(zip(rows[0].split(","), rows[1].split(","), strict=True))
+    logged = (float(first["target_x_mm"]), float(first["target_y_mm"]))
+    assert logged != pytest.approx(norm_to_mm(nominal_frame(), GRABS[1]), abs=0.5)
+
+
+def test_cli_vlm_unreachable_falls_back_to_app_targets(tmp_path, monkeypatch, capsys):
+    app = ImageApp()
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(script, "AppClient", lambda url: _client_for(app))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    dead_url = f"http://127.0.0.1:{server.server_port}"
+    server.server_close()  # nothing listens there any more
+    args = ["--trials", "3", "--vlm", "--vlm-url", dead_url, "--vlm-timeout", "0.5"]
+    assert script.main(_bench_args(tmp_path, *args)) == 0
+    out = capsys.readouterr().out
+    assert "unreachable" in out
+    assert out.count("VLM fallback") == 3
+    assert "VLM targets: 0/3 used (0 queries, 0 cached, 3 fallbacks)" in out
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--tap-retries", "-1"], "--tap-retries"),
+        (["--level-file", "x.json"], "--level-file is for --tapper dobot"),
+        (["--vlm-timeout", "0"], "--vlm-timeout"),
+    ],
+)
+def test_cli_rejects_bad_vlm_retry_and_level_flags(tmp_path, capsys, extra, message):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit):
+        script.main(_bench_args(tmp_path, *extra))
+    assert message in capsys.readouterr().err
+
+
+def _level_file(tmp_path, centre=(230.0, 10.0)) -> Path:
+    a, b, c = -50.0, 0.004, -0.01
+    record = {
+        "plane": {"a": a, "b": b, "c": c},
+        "centre": {"x": centre[0], "y": centre[1], "z": a + b * centre[0] + c * centre[1]},
+        "recommended": {"DOBOT_PRESS_MM": 0.5},
+    }
+    path = tmp_path / "tablet_level.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def test_cli_level_file_reaches_the_local_arm_and_the_frame(tmp_path, monkeypatch, capsys):
+    import benelux_hack.dobot as dobot_mod
+
+    script = _load_run_tap_bench()
+    opened = []
+
+    class FakeArm:
+        @classmethod
+        def from_config(cls, **kw):
+            opened.append(kw)
+            return cls()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def tap(self, x, y):
+            raise WorkspaceError("stop after the first tap")
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_URL", raising=False)
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.setenv("TABLET_PPI", "264")
+    monkeypatch.setattr(script, "AppClient", lambda url: _client_for(FakeApp()))
+    monkeypatch.setattr(dobot_mod, "DobotArm", FakeArm)
+    level = _level_file(tmp_path)
+    out_csv = str(tmp_path / "trials.csv")
+    rc = script.main(
+        ["--tapper", "dobot", "--yes", "--trials", "1", "--level-file", str(level)]
+        + ["--server", "http://fake", "--out", out_csv]
+    )
+    assert rc == 1  # the fake arm's WorkspaceError stops the run cleanly
+    tablet = opened[0]["tablet"]
+    assert tablet.plane == pytest.approx((-50.0, 0.004, -0.01))
+    assert tablet.centre_mm == (230.0, 10.0) and tablet.press_mm == 0.5
+    out = capsys.readouterr().out
+    assert "centre=(230.0, 10.0) mm" in out and "Stopped: stop after the first tap" in out
+    frame, _ = script.frame_guess("dobot", centre_mm=(230.0, 10.0))
+    assert frame == real_tablet().frame((230.0, 10.0))
+
+
+def test_cli_level_file_is_refused_for_the_jetson_service_and_when_malformed(
+    tmp_path, monkeypatch, capsys
+):
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setattr(script, "AppClient", lambda url: _client_for(FakeApp()))
+    level = _level_file(tmp_path)
+    monkeypatch.setenv("DOBOT_URL", "http://jetson.invalid:8000")
+    rc = script.main(
+        ["--tapper", "dobot", "--yes", "--level-file", str(level), "--server", "http://fake"]
+    )
+    assert rc == 1 and "requires a local DobotArm" in capsys.readouterr().out
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{}", encoding="utf-8")
+    rc = script.main(["--tapper", "dobot", "--yes", "--level-file", str(bad)])
+    assert rc == 1 and "Bad level file" in capsys.readouterr().out

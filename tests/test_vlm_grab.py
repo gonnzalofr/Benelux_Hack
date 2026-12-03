@@ -20,6 +20,8 @@ from benelux_hack.vlm_grab import (
     default_vlm_url,
     infer_mime,
     parse_grab_point,
+    prepare_image_bytes,
+    rasterize_svg_to_png,
 )
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -651,3 +653,64 @@ def test_server_times_out_stalled_request_body():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+# -- SVG rasterization and preparation -------------------------------------------------------
+
+
+def test_rasterize_svg_handles_repo_objects_and_invalid_inputs():
+    images_dir = Path(__file__).resolve().parents[1] / "app" / "static" / "images"
+    svg_paths = sorted(images_dir.glob("*.svg"))
+    assert len(svg_paths) >= 5
+
+    # Invalid / oversized / out-of-bounds inputs always return None safely.
+    assert rasterize_svg_to_png(b"") is None
+    assert rasterize_svg_to_png(b"<not-svg/>") is None
+    assert rasterize_svg_to_png(b"<svg><broken") is None
+    assert rasterize_svg_to_png(b"<svg/>", width=0) is None
+    assert rasterize_svg_to_png(b"<svg/>", width=99999) is None
+
+    # Non-SVG payloads pass through prepare_image_bytes untouched.
+    raw_png = b"\x89PNG\r\n\x1a\nfake"
+    assert prepare_image_bytes(raw_png, "image/png") == (raw_png, "image/png")
+
+    # When Pillow (or cairosvg) is installed, all repo SVGs rasterize to valid PNGs.
+    try:
+        from PIL import Image
+    except ImportError:
+        pytest.skip("Pillow not installed in this environment")
+
+    import io
+
+    for svg_path in svg_paths:
+        raw = svg_path.read_bytes()
+        png = rasterize_svg_to_png(raw, width=400, height=250)
+        assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(png)) as img:
+            assert img.size == (400, 250)
+            # Every object SVG must draw visible foreground pixels over the #111111 background.
+            extrema = img.getextrema()
+            assert any(hi > 17 for _, hi in extrema), f"{svg_path.name} rendered blank"
+
+        prepared, mime = prepare_image_bytes(raw, "image/svg+xml")
+        assert mime == "image/png"
+        assert prepared.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_prepare_image_bytes_falls_back_to_svg_when_no_rasterizer(monkeypatch):
+    import benelux_hack.vlm_grab as vlm_mod
+
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"/>'
+    monkeypatch.setattr(vlm_mod, "rasterize_svg_to_png", lambda *_a, **_kw: None)
+    data, mime = prepare_image_bytes(svg, "image/svg+xml")
+    assert data == svg
+    assert mime == "image/svg+xml"
+
+
+def test_client_predict_file_accepts_repo_svg(mock_vlm_server):
+    base_url, _ = mock_vlm_server
+    client = VLMGrabClient(url=base_url)
+    mug_svg = Path(__file__).resolve().parents[1] / "app" / "static" / "images" / "mug.svg"
+    pred = client.predict_file(mug_svg, object_name="mug")
+    assert pred.label == "mug"
+    assert 0.2 <= pred.x <= 0.8 and 0.2 <= pred.y <= 0.8
