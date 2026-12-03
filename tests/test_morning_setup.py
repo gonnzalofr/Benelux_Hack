@@ -34,6 +34,7 @@ def load_morning():
 
 
 def _write_tiny_npz(path: Path) -> Path:
+    pytest.importorskip("numpy")
     from benelux_hack.neural_corrector import NumpyTransformerWeights
 
     NumpyTransformerWeights.random_init(

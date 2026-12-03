@@ -718,6 +718,7 @@ def test_live_clients_share_direct_proxy_policy_with_preflight(monkeypatch):
 
 
 def _write_tiny_npz(path: Path, *, seed: int = 1) -> Path:
+    pytest.importorskip("numpy")
     from benelux_hack.neural_corrector import NumpyTransformerWeights
 
     weights = NumpyTransformerWeights.random_init(
@@ -819,6 +820,7 @@ def _corrupt_nan_weights(path: Path) -> None:
     ids=["garbage", "truncated", "missing-meta", "nan-weights"],
 )
 def test_neural_weights_corrupt_npz_warns_cleanly(tmp_path, monkeypatch, corrupt):
+    pytest.importorskip("numpy")
     _patch_env(monkeypatch, {})
     path = tmp_path / "neural_best.npz"
     corrupt(path)

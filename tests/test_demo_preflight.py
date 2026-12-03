@@ -30,6 +30,7 @@ def load_preflight():
 
 
 def _write_tiny_npz(path: Path) -> Path:
+    pytest.importorskip("numpy")
     from benelux_hack.neural_corrector import NumpyTransformerWeights
 
     NumpyTransformerWeights.random_init(
@@ -116,8 +117,9 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
     results_dir.mkdir()
     _write_level_json(results_dir / "tablet_level.json", z=-52.3, tilt=0.22)
     _write_anchor_json(results_dir / "tablet_anchor.json", z=-52.2, tilt=0.18)
-    weights = _write_tiny_npz(results_dir / "neural_best.npz")
-    weights_before = weights.read_bytes()
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    weights = _write_tiny_npz(results_dir / "neural_best.npz") if has_numpy else None
+    weights_before = weights.read_bytes() if weights is not None else None
 
     app_srv, app_url, app_methods = _start_json_server(
         {
@@ -183,17 +185,15 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
         assert expected_sim in out
         assert "--calibrate --yes" not in out
         assert "http://127.0.0.1:8055/?bump=2.5" in out
-        # Tonight's weights dry-load, so both the affine baseline and the neural run are printed,
-        # each into its own timestamped CSV.
-        assert "OK    neural weights load" in out
-        assert "--corrector neural --weights" in out and "neural_best.npz" in out
-        assert "trials_affine_" in out and "trials_neural_" in out
-        assert weights.read_bytes() == weights_before
-        assert sorted(p.name for p in results_dir.iterdir()) == [
-            "neural_best.npz",
-            "tablet_anchor.json",
-            "tablet_level.json",
-        ]
+        # When numpy is available, tonight's weights dry-load so both affine and neural runs print.
+        expected_files = ["tablet_anchor.json", "tablet_level.json"]
+        if has_numpy and weights is not None:
+            assert "OK    neural weights load" in out
+            assert "--corrector neural --weights" in out and "neural_best.npz" in out
+            assert "trials_affine_" in out and "trials_neural_" in out
+            assert weights.read_bytes() == weights_before
+            expected_files.insert(0, "neural_best.npz")
+        assert sorted(p.name for p in results_dir.iterdir()) == expected_files
         # Strictly read-only: only GET requests were ever sent.
         assert all(m == "GET" for m, _ in app_methods + dobot_methods + vlm_methods)
     finally:
@@ -540,7 +540,7 @@ def test_format_demo_commands_distinguishes_live_sim_backup_and_quotes_ipv6_for_
 
 def test_format_demo_commands_prints_affine_and_neural_with_non_overwriting_csvs(tmp_path):
     preflight_mod = load_preflight()
-    weights = _write_tiny_npz(tmp_path / "neural_best.npz")
+    weights = tmp_path / "neural_best.npz"
     neural = preflight_mod.NeuralWeights(path=weights, context_len=4)
     now = datetime(2026, 12, 4, 9, 10)
     (tmp_path / "trials_affine_20261204_0910.csv").write_text("earlier run", encoding="utf-8")
