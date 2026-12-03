@@ -84,7 +84,7 @@ def test_calibrate_intrinsics_recovers_K(screen, tmp_path):
 
 
 def test_calibrate_intrinsics_needs_views():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError), pytest.warns(UserWarning, match="only 0 board corners"):
         v.calibrate_intrinsics([np.full((480, 640), 255, np.uint8)], SPEC)
 
 
@@ -171,3 +171,129 @@ def test_detect_marker_centre():
     # and the located marker maps back to the right screen pixel through ray_plane
     hit = v.ray_plane(INTR, LEFT, centre)
     assert v.screen_mm_to_px(SPEC, hit[0], hit[1]) == pytest.approx((x0 + 150, y0 + 150), abs=3)
+
+
+# -- degenerate and mismatched inputs (review of PR #32) -------------------------------------
+
+ONE_ROW = np.arange(SPEC.squares[0] - 1)  # the 8 corners of the top row
+
+
+def test_view_problem():
+    two_rows = np.arange(2 * (SPEC.squares[0] - 1))
+    assert v.view_problem(two_rows, SPEC, 6) is None
+    assert "along a line" in v.view_problem(ONE_ROW, SPEC, 6)
+    assert "only 5" in v.view_problem(np.arange(5), SPEC, 6)
+    column = np.arange(SPEC.squares[1] - 1) * (SPEC.squares[0] - 1)
+    assert "along a line" in v.view_problem(column, SPEC, 4)
+
+
+def only_one_row(monkeypatch, which=lambda k: True):
+    """Make `detect` keep only the top row of corners for the calls where which(k) is true."""
+    real, calls = v.detect, []
+
+    def detect(image, spec, refine_win=3):
+        px, ids = real(image, spec, refine_win)
+        calls.append(None)
+        if which(len(calls) - 1):
+            keep = np.isin(ids, ONE_ROW)
+            return px[keep], ids[keep]
+        return px, ids
+
+    monkeypatch.setattr(v, "detect", detect)
+
+
+def test_camera_pose_single_row_raises_not_nan(screen, monkeypatch):
+    img = v.render_screen(screen, SPEC, INTR, LEFT)
+    only_one_row(monkeypatch)
+    with pytest.raises(ValueError, match="along a line"):
+        v.camera_pose(img, INTR, SPEC)
+
+
+def test_calibrate_intrinsics_skips_bad_views(screen, monkeypatch):
+    images = [v.render_screen(screen, SPEC, INTR, p) for p in calibration_views()]
+    only_one_row(monkeypatch, which=lambda k: k == 0)
+    with pytest.warns(UserWarning) as record:
+        intr = v.calibrate_intrinsics([None, *images], SPEC)
+    assert intr.n_views == len(images) - 1
+    assert len(record) == 2 and "unreadable" in str(record[0].message)
+    assert "along a line" in str(record[1].message)
+    assert abs(intr.K[0, 0] / F - 1) < 0.01
+
+
+def test_calibrate_intrinsics_rejects_mixed_sizes(screen):
+    img = v.render_screen(screen, SPEC, INTR, LEFT)
+    with pytest.raises(ValueError, match="calibration is for"):
+        v.calibrate_intrinsics([img, cv2.resize(img, (640, 360))], SPEC)
+
+
+def test_camera_pose_rejects_other_image_size(screen):
+    small = cv2.resize(v.render_screen(screen, SPEC, INTR, LEFT), (640, 480))
+    with pytest.raises(ValueError, match="640x480"):
+        v.camera_pose(small, INTR, SPEC)
+
+
+def test_camera_pose_frames_averages_and_reports_spread(screen):
+    rng = np.random.default_rng(2)
+    clean = v.render_screen(screen, SPEC, INTR, LEFT)
+    frames = [
+        np.clip(clean + rng.normal(0, 4, clean.shape), 0, 255).astype(np.uint8) for _ in range(5)
+    ]
+    blank = np.full_like(clean, 255)
+    pose, spread, used = v.camera_pose_frames([blank, *frames], INTR, SPEC)
+    assert used == 5
+    assert np.linalg.norm(pose.center - LEFT.center) < 1.0
+    assert 0 <= spread < 2.0 and pose.rms < 0.5
+    with pytest.raises(ValueError, match="no usable frame"):
+        v.camera_pose_frames([blank], INTR, SPEC)
+
+
+def test_save_creates_the_folder(tmp_path):
+    path = tmp_path / "new" / "cam1_intrinsics.json"
+    INTR.save(path)
+    assert v.Intrinsics.load(path).image_size == (1920, 1080)
+
+
+def test_sharpness_prefers_the_sharp_image(screen):
+    img = v.render_screen(screen, SPEC, INTR, LEFT)
+    assert v.sharpness(img) > 2 * v.sharpness(cv2.GaussianBlur(img, (9, 9), 3))
+
+
+TOP = v.look_at(CENTRE + [0, 120, -500], CENTRE)
+
+
+def test_triangulate_rejects_same_camera_twice():
+    p = CENTRE + [10, 20, -30]
+    obs = [(INTR, LEFT, v.project(INTR, LEFT, p)[0])] * 2
+    with pytest.raises(ValueError, match="same camera"):
+        v.triangulate(obs)
+
+
+def test_triangulate_rejects_point_behind_cameras():
+    obs = [(INTR, LEFT, (200.0, 540.0)), (INTR, RIGHT, (1720.0, 540.0))]
+    with pytest.raises(ValueError, match="behind"):
+        v.triangulate(obs)
+
+
+def test_triangulate_robust_reports_agreement():
+    p = CENTRE + [40, -20, -30]
+    obs = [(INTR, pose, v.project(INTR, pose, p)[0]) for pose in (LEFT, RIGHT, TOP)]
+    result = v.triangulate_robust(obs)
+    assert result.used == (0, 1, 2) and result.reproj_px.max() < 1e-3
+    assert np.linalg.norm(result.xyz - p) < 1e-3
+
+
+def test_triangulate_robust_drops_an_outlier_with_three_cameras():
+    p = CENTRE + [40, -20, -30]
+    obs = [(INTR, pose, v.project(INTR, pose, p)[0]) for pose in (LEFT, RIGHT, TOP)]
+    obs[1] = (INTR, RIGHT, obs[1][2] + [200, 150])  # a glare spot taken for the marker
+    result = v.triangulate_robust(obs)
+    assert result.used == (0, 2)
+    assert np.linalg.norm(result.xyz - p) < 1e-3
+
+
+def test_triangulate_robust_refuses_two_cameras_that_disagree():
+    p = CENTRE + [40, -20, -30]
+    obs = [(INTR, pose, v.project(INTR, pose, p)[0]) for pose in (LEFT, RIGHT)]
+    obs[1] = (INTR, RIGHT, obs[1][2] + [200, 150])
+    with pytest.raises(ValueError, match="disagree"):
+        v.triangulate_robust(obs, max_reproj_px=10)
