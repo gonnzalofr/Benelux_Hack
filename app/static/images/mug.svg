@@ -1,7 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
-  <!-- Mug seen from above. Grab point: the handle at (1000, 500). -->
-  <rect x="920" y="462" width="130" height="76" rx="30" fill="#e8e8e8"/>
-  <rect x="955" y="485" width="70" height="30" rx="12" fill="#111"/>
-  <circle cx="760" cy="500" r="175" fill="#e8e8e8"/>
-  <circle cx="760" cy="500" r="145" fill="#6b4226"/>
+  <!-- Ceramic mug of coffee seen from above. Grab point: the handle at (1000, 500). -->
+  <defs>
+    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="14"/></filter>
+    <radialGradient id="rim" cx="40%" cy="35%" r="70%">
+      <stop offset="0" stop-color="#ffffff"/><stop offset=".7" stop-color="#e9e4dc"/><stop offset="1" stop-color="#b9b2a6"/>
+    </radialGradient>
+    <radialGradient id="coffee" cx="58%" cy="62%" r="65%">
+      <stop offset="0" stop-color="#7a4a2a"/><stop offset=".75" stop-color="#4a2a16"/><stop offset="1" stop-color="#2b170b"/>
+    </radialGradient>
+    <linearGradient id="handle" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbf8f3"/><stop offset="1" stop-color="#c8c1b5"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#sh)" fill="#000" opacity=".45">
+    <circle cx="785" cy="530" r="178"/><path fill-rule="evenodd" d="M969 490 H1036 A34 34 0 0 1 1070 524 V536 A34 34 0 0 1 1036 570 H969 A34 34 0 0 1 935 536 V524 A34 34 0 0 1 969 490 Z M986 514 H1030 A14 14 0 0 1 1044 528 V532 A14 14 0 0 1 1030 546 H986 A14 14 0 0 1 972 532 V528 A14 14 0 0 1 986 514 Z"/>
+  </g>
+  <!-- Handle: a rounded ring. fill-rule evenodd cuts out the hole so the table shows through. -->
+  <path fill-rule="evenodd" fill="url(#handle)" stroke="#a9a196" stroke-width="3"
+        d="M949 460 H1016 A34 34 0 0 1 1050 494 V506 A34 34 0 0 1 1016 540 H949 A34 34 0 0 1 915 506 V494 A34 34 0 0 1 949 460 Z
+           M966 484 H1010 A14 14 0 0 1 1024 498 V502 A14 14 0 0 1 1010 516 H966 A14 14 0 0 1 952 502 V498 A14 14 0 0 1 966 484 Z"/>
+  <circle cx="760" cy="500" r="178" fill="url(#rim)" stroke="#a9a196" stroke-width="3"/>
+  <circle cx="760" cy="500" r="148" fill="url(#coffee)"/>
+  <circle cx="760" cy="500" r="148" fill="none" stroke="#2b170b" stroke-width="6" opacity=".5"/>
+  <ellipse cx="712" cy="452" rx="58" ry="22" transform="rotate(-35 712 452)" fill="#fff" opacity=".22"/>
+  <path d="M635 395 A163 163 0 0 1 816 347" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" opacity=".8"/>
 </svg>

@@ -1,6 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
-  <!-- Spoon seen from above. Grab point: the handle at (600, 500). -->
-  <rect x="440" y="482" width="460" height="36" rx="18" fill="#cfcfcf"/>
-  <ellipse cx="1010" cy="500" rx="125" ry="88" fill="#dcdcdc"/>
-  <ellipse cx="1015" cy="500" rx="95" ry="64" fill="#bdbdbd"/>
+  <!-- Stainless steel spoon seen from above. Grab point: the handle at (600, 500). -->
+  <defs>
+    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="14"/></filter>
+    <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbfbfc"/><stop offset=".5" stop-color="#bfc4ca"/><stop offset="1" stop-color="#7a8088"/>
+    </linearGradient>
+    <radialGradient id="bowl" cx="62%" cy="65%" r="70%">
+      <stop offset="0" stop-color="#f3f5f7"/><stop offset=".5" stop-color="#aab0b7"/><stop offset="1" stop-color="#6c727a"/>
+    </radialGradient>
+  </defs>
+  <g fill="#000" opacity=".35" filter="url(#sh)">
+    <path d="M455 506 Q470 490 520 492 L905 506 L905 534 L520 548 Q470 550 455 534 Z"/>
+    <ellipse cx="1030" cy="525" rx="128" ry="90"/>
+  </g>
+  <path d="M440 485 Q455 470 505 472 L900 488 Q915 500 900 512 L505 528 Q455 530 440 515 Q430 500 440 485 Z" fill="url(#steel)" stroke="#7a8088" stroke-width="2"/>
+  <ellipse cx="1010" cy="500" rx="128" ry="90" fill="url(#steel)" stroke="#7a8088" stroke-width="2"/>
+  <ellipse cx="1014" cy="500" rx="108" ry="72" fill="url(#bowl)"/>
+  <ellipse cx="975" cy="470" rx="48" ry="16" transform="rotate(-12 975 470)" fill="#fff" opacity=".7"/>
+  <path d="M470 486 Q490 478 520 479 L880 492" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" opacity=".8"/>
 </svg>
