@@ -117,15 +117,54 @@ def frame_guess(
     return frame, tablet.px(CALIBRATION_INSET_MM)
 
 
+def _load_neural_corrector(
+    weights: Path | str,
+    *,
+    max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+    max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+) -> Corrector:
+    """Load `.npz` or `.pt` weights into a safety-guarded `NeuralCorrector`."""
+    from benelux_hack.neural_corrector import NeuralCorrector
+
+    weights_path = Path(weights)
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"neural weights file not found: {weights_path}")
+    suffix = weights_path.suffix.lower()
+    if suffix == ".npz":
+        return NeuralCorrector.from_npz(
+            weights_path,
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
+    if suffix == ".pt":
+        return NeuralCorrector.from_pt(
+            weights_path,
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
+    raise ValueError(
+        f"unsupported neural weights format {weights_path.suffix!r} (expected .npz or .pt)"
+    )
+
+
 def make_corrector(
     name: str,
     frame: TabletFrame,
     jump_mm: float = 2.0,
     max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
     max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+    weights: Path | None = None,
 ) -> Corrector:
     w, h = frame.size_px
     centre = frame.to_mm((w / 2, h / 2))
+    if name == "neural":
+        if weights is None:
+            raise ValueError("--weights is required when --corrector neural is used")
+        return _load_neural_corrector(
+            weights,
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
     if name in ("map", "affine"):
         base = AffineCorrector(
             centre=centre,
@@ -172,6 +211,7 @@ def run(
     vlm_resolver: VLMTargetResolver | None = None,
     retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
     stats: dict[str, int] | None = None,
+    corrector: Corrector | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
     if frame is None or inset_px is None:
@@ -181,13 +221,15 @@ def run(
         print("Calibrated the tablet frame from 4 corner taps.")
         if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
             print(f"Saved it to {frame.save()}")
-    corrector = make_corrector(
-        args.corrector,
-        frame,
-        jump_mm=args.jump_mm,
-        max_correction_mm=args.max_correction_mm,
-        max_outlier_mm=args.max_outlier_mm,
-    )
+    if corrector is None:
+        corrector = make_corrector(
+            args.corrector,
+            frame,
+            jump_mm=args.jump_mm,
+            max_correction_mm=args.max_correction_mm,
+            max_outlier_mm=args.max_outlier_mm,
+            weights=getattr(args, "weights", None),
+        )
     max_retries = getattr(args, "tap_retries", 0)
     errors: list[float] = []
     last_id = None
@@ -289,7 +331,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tapper", choices=("sim", "dobot"), required=True)
     parser.add_argument("--server", default=default_url(), help="app URL (env APP_URL)")
     parser.add_argument("--trials", type=int, default=40)
-    parser.add_argument("--corrector", choices=("map", "affine", "offset", "none"), default="map")
+    parser.add_argument(
+        "--corrector", choices=("map", "affine", "offset", "neural", "none"), default="map"
+    )
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        default=None,
+        help="path to .npz or .pt weights file (required for --corrector neural)",
+    )
     parser.add_argument(
         "--jump-mm",
         type=float,
@@ -300,7 +350,9 @@ def main(argv: list[str] | None = None) -> int:
         "--max-correction-mm",
         type=float,
         default=DEFAULT_MAX_CORRECTION_MM,
-        help="clamp |command - target| to this many mm for map/affine/offset (unused by none)",
+        help=(
+            "clamp |command - target| to this many mm for map/affine/offset/neural (unused by none)"
+        ),
     )
     parser.add_argument(
         "--max-outlier-mm",
@@ -308,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_OUTLIER_MM,
         help=(
             "ignore touches farther than this many mm from the command "
-            "for map/affine/offset (unused by none)"
+            "for map/affine/offset/neural (unused by none)"
         ),
     )
     parser.add_argument("--calibrate", action="store_true", help="4-corner frame fit first")
@@ -366,6 +418,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{flag} must be a finite number > 0")
     if args.tap_retries < 0:
         parser.error("--tap-retries must be >= 0")
+    if args.corrector == "neural" and args.weights is None:
+        parser.error("--weights is required when --corrector neural is used")
+    if args.weights is not None and args.corrector != "neural":
+        parser.error("--weights is only valid with --corrector neural")
     if args.tapper == "dobot" and args.bump_at is not None:
         parser.error("--bump-at is for --tapper sim (bump the real table by hand)")
     if args.tapper == "sim" and args.level_file is not None:
@@ -402,6 +458,21 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         print(f"Bad tablet frame settings: {error}")
         return 1
+
+    preloaded_corrector: Corrector | None = None
+    if args.corrector == "neural":
+        try:
+            preloaded_corrector = make_corrector(
+                args.corrector,
+                frame,
+                jump_mm=args.jump_mm,
+                max_correction_mm=args.max_correction_mm,
+                max_outlier_mm=args.max_outlier_mm,
+                weights=args.weights,
+            )
+        except (FileNotFoundError, ImportError, RuntimeError, ValueError) as error:
+            print(f"Bad neural weights: {error}")
+            return 1
 
     client = AppClient(args.server)
     try:
@@ -458,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
                 inset_px=inset_px,
                 vlm_resolver=vlm_resolver,
                 stats=run_stats,
+                corrector=preloaded_corrector,
             )
         else:
             try:
@@ -477,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
                     inset_px=inset_px,
                     vlm_resolver=vlm_resolver,
                     stats=run_stats,
+                    corrector=preloaded_corrector,
                 )
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
