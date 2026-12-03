@@ -134,6 +134,24 @@ python scripts/train_neural_corrector.py \
   --hf-repo your-org/your-model --push-hf
 ```
 
+## Running Through `scripts/run_tap_bench.py`
+
+Pass `--corrector neural --weights <path>` directly to `scripts/run_tap_bench.py` (works with both
+pure-NumPy `.npz` and PyTorch `.pt` checkpoints). `run_tap_bench.py` forwards `--max-correction-mm`
+(default `15 mm`) and `--max-outlier-mm` (default `25 mm`) into `NeuralCorrector`, validates and
+preloads the weights before opening the arm, and enforces `isfinite()` guards on inputs, loaded
+weights, and predicted commands (`REVIEW.md` rule 3):
+
+```bash
+# Simulated bench (no hardware)
+python scripts/run_tap_bench.py --tapper sim --corrector neural \
+  --weights results/neural_corrector/best.npz --trials 60 --bump-at 30
+
+# Real Dobot (after DOBOT_TABLET_Z check; add --calibrate on first run)
+python scripts/run_tap_bench.py --tapper dobot --corrector neural \
+  --weights results/neural_corrector/best.npz --trials 40 --calibrate --yes
+```
+
 ## Loading Trained Weights on the Demo Laptop
 
 Drop `best.npz` (or `best.pt`) straight into any `bench.run_trial` loop — no GPU or PyTorch

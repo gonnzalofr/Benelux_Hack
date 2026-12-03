@@ -934,3 +934,200 @@ def test_push_artifacts_to_hf_validates_generation_and_commits_atomically(tmp_pa
     assert len(commits) == 1
     paths_in_repo = {op.path_in_repo for op in commits[0]["operations"]}  # type: ignore[attr-defined]
     assert paths_in_repo == {"best.npz", "best.pt", "best_summary.json", "eval_log.csv"}
+
+
+# -- scripts/run_tap_bench.py --corrector neural --weights integration -----------------------
+
+
+def _load_run_tap_bench_module():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_tap_bench.py"
+    spec = importlib.util.spec_from_file_location("run_tap_bench_neural_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_run_tap_bench_make_corrector_neural_enforces_safety_guards(tmp_path):
+    np = pytest.importorskip("numpy")
+    from benelux_hack.bench import DEFAULT_MAX_CORRECTION_MM, DEFAULT_MAX_OUTLIER_MM, distance
+    from benelux_hack.bench_sim import nominal_frame
+
+    script = _load_run_tap_bench_module()
+    frame = nominal_frame()
+
+    # Build a valid .npz whose final layer outputs a huge delta (> 50 mm) to verify clamping.
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=7
+    )
+    weights.params["correction_head.2.bias"] = np.array([10.0, -10.0], dtype=np.float32)
+    npz_path = tmp_path / "huge.npz"
+    weights.save_npz(npz_path)
+
+    default_corr = script.make_corrector("neural", frame, weights=npz_path)
+    assert isinstance(default_corr, NeuralCorrector)
+    assert default_corr.max_correction_mm == DEFAULT_MAX_CORRECTION_MM
+    assert default_corr.max_outlier_mm == DEFAULT_MAX_OUTLIER_MM
+
+    target = (220.0, 0.0)
+    cmd = default_corr.command(target)
+    assert all(math.isfinite(v) for v in cmd)
+    assert distance(target, cmd) == pytest.approx(DEFAULT_MAX_CORRECTION_MM, rel=1e-4)
+
+    # Custom tighter bounds and isfinite() guards on out-of-distribution inputs/touches.
+    tight = script.make_corrector(
+        "neural", frame, max_correction_mm=3.5, max_outlier_mm=10.0, weights=npz_path
+    )
+    assert distance(target, tight.command(target)) == pytest.approx(3.5, rel=1e-4)
+    tight.update(target, (target[0] + 15.0, target[1]))  # > 10 mm outlier
+    tight.update(target, (float("nan"), 0.0))  # non-finite touch
+    tight.update((float("inf"), 0.0), target)  # non-finite command
+    assert tight.skipped_outliers == 3
+    assert tight.history_len == 0
+    nan_target = (float("nan"), 0.0)
+    assert math.isnan(tight.command(nan_target)[0])
+
+
+def test_run_tap_bench_make_corrector_neural_validation_and_pt(tmp_path):
+    from benelux_hack.bench_sim import nominal_frame
+
+    script = _load_run_tap_bench_module()
+    frame = nominal_frame()
+
+    with pytest.raises(ValueError, match="--weights is required"):
+        script.make_corrector("neural", frame)
+    with pytest.raises(FileNotFoundError, match="not found"):
+        script.make_corrector("neural", frame, weights=tmp_path / "missing.npz")
+    bad_ext = tmp_path / "model.txt"
+    bad_ext.write_text("not weights", encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported neural weights format"):
+        script.make_corrector("neural", frame, weights=bad_ext)
+
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from benelux_hack.neural_corrector import InContextCorrectorNet
+
+    model = InContextCorrectorNet(d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4)
+    pt_path = tmp_path / "tiny.pt"
+    torch.save(
+        {
+            "model_config": model.model_config(),
+            "model_state_dict": model.state_dict(),
+            "centre_mm": [220.0, 0.0],
+        },
+        pt_path,
+    )
+    corr = script.make_corrector(
+        "neural", frame, max_correction_mm=5.0, max_outlier_mm=12.0, weights=pt_path
+    )
+    assert isinstance(corr, NeuralCorrector)
+    assert corr.max_correction_mm == 5.0
+    assert corr.max_outlier_mm == 12.0
+    cmd = corr.command((220.0, 0.0))
+    assert all(math.isfinite(v) for v in cmd)
+
+
+def test_run_tap_bench_cli_neural_validation_and_dobot_preflight(tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench_module()
+
+    with pytest.raises(SystemExit) as missing_w:
+        script.main(["--tapper", "sim", "--corrector", "neural"])
+    assert missing_w.value.code == 2
+
+    with pytest.raises(SystemExit) as wrong_c:
+        script.main(["--tapper", "sim", "--corrector", "map", "--weights", str(tmp_path / "a.npz")])
+    assert wrong_c.value.code == 2
+
+    def fail_open():
+        raise AssertionError("open_dobot() must not run when neural weights fail preflight")
+
+    monkeypatch.setattr(script, "open_dobot", fail_open)
+    rc = script.main(
+        [
+            "--tapper",
+            "dobot",
+            "--yes",
+            "--corrector",
+            "neural",
+            "--weights",
+            str(tmp_path / "missing.npz"),
+            "--server",
+            "http://unused",
+        ]
+    )
+    assert rc == 1
+    assert "Bad neural weights" in capsys.readouterr().out
+
+
+def test_run_tap_bench_cli_sim_with_neural_npz(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    from urllib.parse import parse_qs, urlparse
+
+    from benelux_hack.bench_app import AppClient
+
+    script = _load_run_tap_bench_module()
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=11
+    )
+    npz_path = tmp_path / "best.npz"
+    weights.save_npz(npz_path)
+
+    grabs = [(0.30, 0.45), (0.65, 0.35), (0.50, 0.70)]
+    state: dict[str, object] = {"trial_id": 0, "target": None, "rows": []}
+
+    def handle(method: str, path: str, body: dict | None = None):
+        url = urlparse(path)
+        if (method, url.path) == ("POST", "/api/next"):
+            tid = int(state["trial_id"]) + 1  # type: ignore[arg-type]
+            state["trial_id"] = tid
+            target = dict(zip("xy", grabs[tid % len(grabs)], strict=True))
+            state["target"] = target
+            return {"trial_id": tid, "object": "mug", "target": target}
+        if (method, url.path) == ("GET", "/api/current"):
+            return {"trial_id": state["trial_id"], "target": state["target"]}
+        if (method, url.path) == ("POST", "/api/tap"):
+            assert body is not None
+            touch = body["touch"]
+            rows: list[dict[str, str]] = state["rows"]  # type: ignore[assignment]
+            rows.append(
+                {
+                    "trial_id": str(body["trial_id"]),
+                    "touch_x": str(touch["x"]),
+                    "touch_y": str(touch["y"]),
+                }
+            )
+            return {"ok": True}
+        if (method, url.path) == ("GET", "/api/taps"):
+            since = int(parse_qs(url.query).get("since", ["0"])[0])
+            rows = state["rows"]  # type: ignore[assignment]
+            return [r for r in rows if int(r["trial_id"]) > since]
+        raise AssertionError(f"unexpected {method} {path}")
+
+    fake_client = AppClient("http://fake", sleep=lambda _s: None)
+    fake_client._call = handle
+    monkeypatch.setattr(script, "AppClient", lambda _url: fake_client)
+
+    out_csv = tmp_path / "trials.csv"
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--corrector",
+            "neural",
+            "--weights",
+            str(npz_path),
+            "--max-correction-mm",
+            "15.0",
+            "--max-outlier-mm",
+            "25.0",
+            "--trials",
+            "10",
+            "--bump-at",
+            "5",
+            "--out",
+            str(out_csv),
+        ]
+    )
+    assert rc == 0
+    lines = out_csv.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 11  # header + 10 trials
