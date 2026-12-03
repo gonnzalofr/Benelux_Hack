@@ -154,7 +154,7 @@ app's log, in normalised units) row for row.
 - `--tapper dobot`: `DobotArm.from_config()` taps and the page on the tablet POSTs the touch.
   Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
   Ctrl+C (or any error) halts it and lifts the stylus.
-- `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
+- `--server` (default: `APP_URL` from env or `.env`, else `http://127.0.0.1:<APP_PORT or 5000>`),
   `--corrector map|affine|offset|none` (default map), `--calibrate` (4 corner taps, each one app
   trial, before the run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
 - `--jump-mm` (default 2.0, bump-reset threshold; raise if the stylus is noisier than ~0.3 mm),

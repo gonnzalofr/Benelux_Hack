@@ -9,12 +9,14 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from benelux_hack import config
 from benelux_hack.bench import AffineCorrector, MapCorrector, NoCorrection, TrialLog
 from benelux_hack.bench_app import (
     AppClient,
     AppError,
     SimTapper,
     calibrate_via_app,
+    default_url,
     mm_to_norm,
     norm_to_mm,
     norm_to_px,
@@ -107,6 +109,16 @@ def test_sim_touch_reported_normalised_lands_back_on_the_command():
 
 
 # -- client ----------------------------------------------------------------------------------
+
+
+def test_default_url_uses_ipv4_loopback(monkeypatch):
+    env: dict[str, str] = {}
+    monkeypatch.setattr(config, "get", lambda name: env.get(name))
+    assert default_url() == "http://127.0.0.1:5000"
+    env["APP_PORT"] = "5055"
+    assert default_url() == "http://127.0.0.1:5055"
+    env["APP_URL"] = "http://192.168.1.5:5000"
+    assert default_url() == "http://192.168.1.5:5000"
 
 
 def test_wait_for_tap_skips_taps_left_from_an_earlier_server_run(app, client):
