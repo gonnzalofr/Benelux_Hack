@@ -100,10 +100,13 @@ chart's **Uncorrected** and **Corrected** numbers (last 20 taps). Those two are
 
 ### 4. Live bump test, twice (10:00)
 
-Reload the chart with the fitted threshold, `http://127.0.0.1:8050/?bump=J`, then:
+Put the fitted threshold in a variable (the number is step 3's `recommended_jump_mm`; `3.0` is
+only an example), reload the chart with the same number, e.g. `http://127.0.0.1:8050/?bump=3.0`,
+then run:
 
 ```powershell
-python scripts/run_tap_bench.py --tapper dobot --trials 200 --calibrate --corrector affine --jump-mm J --delay 3 --yes
+$J = 3.0   # replace with recommended_jump_mm from step 3
+python scripts/run_tap_bench.py --tapper dobot --trials 200 --calibrate --corrector affine --jump-mm $J --delay 3 --yes
 ```
 
 - Wait for **at least 15 taps** before bumping: the chart marks no bump before tap 10 or within
@@ -121,7 +124,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 200 --calibrate --correc
     more than 25 mm off.
 - Pass: red bump line, then the rolling mean back under the green 1 mm line. The flag says after
   how many taps: that is `[REAL_RECOVERY_TAPS]`.
-- If the chart marks bumps nobody made, raise `J` in both places (`--jump-mm` and `?bump=`).
+- If the chart marks bumps nobody made, raise `$J` and the chart's `?bump=` to the same number.
 
 ### 5. Optional: VLM and Jetson cameras (10:45)
 
@@ -137,7 +140,8 @@ Only once steps 1–4 pass. Neither is needed for the demo.
   ```powershell
   gcloud compute ssh <VM> --zone <ZONE> --project <PROJECT_ID> -- -N -L 8090:127.0.0.1:8090
   curl.exe http://127.0.0.1:8090/health
-  python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --jump-mm J --vlm --yes
+  $J = 3.0   # same value as step 4; set it again in a new terminal
+  python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --jump-mm $J --vlm --yes
   ```
 
   With `--vlm` the bench asks the model for each object's grab point and falls back to the app's
