@@ -13,5 +13,6 @@ Two people build this together. Keep their parts consistent:
   The humans are beginners, so comment the code in plain words.
 - Repo rules apply: see `REVIEW.md` (no secrets, no hard-coded ports or devices, ruff clean).
   Run `ruff check .` and `ruff format .` before committing Python.
-- Test without the robot: run the server, open the page, tap with a finger, and check that a row
-  appears in `results/taps.csv`.
+- Test without the robot: run the server, open `http://localhost:5000/?finger=1` (port `5000` is
+  the default; replace it with `APP_PORT` if configured differently) — or tick "finger mode", which
+  is off by default — tap with a finger, and check that a row appears in `results/taps.csv`.

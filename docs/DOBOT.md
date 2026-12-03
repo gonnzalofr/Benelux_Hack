@@ -22,7 +22,9 @@ Coordinates are the Dobot's own frame in millimetres: x forward from the base, y
 2. **Find the port.** Power the arm on, plug in USB, then look in Device Manager > Ports (COM & LPT),
    or run `python -m serial.tools.list_ports -v`. Close DobotStudio first: only one program can
    hold the port.
-3. **Library**, inside the venv: `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
+3. **Library**, inside your Python environment (`conda activate lerobot` or your `.venv`):
+   `pip install "pyserial>=3.5"` (already installed with LeRobot, required in a Dobot-only `.venv`),
+   then `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
    pins `pyserial==3.4`, LeRobot needs `pyserial>=3.5`, and pydobot works with 3.5.
 4. **`.env`:** set `DOBOT_PORT=COMx` (see `.env.example`). The code never guesses a port.
 5. **Check it:** `python scripts/dobot_check.py` connects, prints the pose and disconnects.
@@ -235,9 +237,9 @@ python scripts/dobot_grid_test.py --draw --yes  # cross at P1, then one dot per 
 ## What pydobot (1.3.2) does and does not do
 
 - `Dobot(port, verbose=False)` (which `dobot.py` does not call, see below) opens the port at
-  115200 baud, starts and clears the command queue,
-  sets its own **fast** speed defaults and reads the pose. It sends no motion command;
-  `DobotArm` lowers the speed straight after.
+  115200 baud, starts and clears the command queue, sets its own **fast** speed defaults and reads
+  the pose. It sends no motion command, though `DobotArm` bypasses it (see startup order below) so
+  slow speeds are set before the queue starts.
 - `move_to(x, y, z, r, wait=False)` queues a straight-line (MOVL) move. Its `wait=True` polls with
   no timeout, so an alarm would hang forever; `DobotArm` polls the pose with a timeout instead.
 - `pose()` returns `(x, y, z, r, j1, j2, j3, j4)`; `speed(velocity=100., acceleration=100.)`;
