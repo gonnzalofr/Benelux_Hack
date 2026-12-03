@@ -204,7 +204,9 @@ def test_run_id_is_in_every_trial_reply_and_tap_row(server):
     row = client.get("/api/taps").get_json()[-1]
     assert row["run_id"] == server.RUN_ID
     header = server.TAPS_FILE.read_text(encoding="utf-8").splitlines()[0]
-    assert header.split(",") == server.CSV_COLUMNS and header.endswith(",angle_deg,run_id")
+    assert header.split(",") == server.CSV_COLUMNS and header.endswith(
+        ",angle_deg,run_id,bg,light_deg,light"
+    )
 
 
 def test_bench_first_trial_does_not_time_out_after_old_csv_archive(server):
@@ -317,3 +319,85 @@ def test_foreign_run_tap_does_not_block_current_run_tap_in_either_order(server):
         ("3", "", False),
         ("3", server.RUN_ID, True),
     ]
+
+
+def test_every_trial_gets_a_scene_and_it_is_saved(server):
+    client = server.app.test_client()
+    seen = set()
+    for _ in range(100):
+        scene = client.post("/api/next").get_json()["scene"]
+        assert scene["bg"] in server.BACKGROUNDS
+        assert 0 <= scene["light_deg"] <= 360 and 0 <= scene["light"] <= 1
+        seen.add(scene["bg"])
+    assert len(seen) > 3  # it really is random
+
+    trial = client.post("/api/next", json={"bg": "wood", "light_deg": 90, "light": 1}).get_json()
+    assert trial["scene"] == {"bg": "wood", "light_deg": 90, "light": 1}
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}})
+    row = client.get("/api/taps").get_json()[-1]
+    assert (row["bg"], float(row["light_deg"]), float(row["light"])) == ("wood", 90, 1)
+
+
+def test_bad_scene_is_refused(server):
+    client = server.app.test_client()
+    assert client.post("/api/next", json={"bg": "lava"}).status_code == 400
+    assert client.post("/api/next", json={"light": 2}).status_code == 400
+    assert client.post("/api/next", json={"light_deg": "x"}).status_code == 400
+
+
+def test_fixed_scene_when_random_is_off(server, monkeypatch):
+    monkeypatch.setenv("APP_RANDOM_SCENE", "0")
+    client = server.app.test_client()
+    assert client.post("/api/next").get_json()["scene"] == server.DEFAULT_SCENE
+
+
+def test_manual_settings_are_used_by_every_next(server):
+    client = server.app.test_client()
+    reply = client.get("/api/settings").get_json()
+    assert all(v is None for v in reply["settings"].values())  # random by default
+    assert "wood" in reply["backgrounds"] and "mug" in reply["objects"]
+
+    client.post("/api/settings", json={"object": "key", "bg": "wood", "light": 0.5})
+    for _ in range(10):
+        trial = client.post("/api/next").get_json()  # the robot loop sends no body
+        assert trial["object"] == "key"
+        assert trial["scene"]["bg"] == "wood" and trial["scene"]["light"] == 0.5
+
+    client.post("/api/settings", json={"object": None, "bg": ""})  # back to random
+    objects = {client.post("/api/next").get_json()["object"] for _ in range(50)}
+    assert len(objects) > 1
+
+
+def test_bad_settings_are_refused(server):
+    client = server.app.test_client()
+    assert client.post("/api/settings", json={"bg": "lava"}).status_code == 400
+    assert client.post("/api/settings", json={"object": "banana"}).status_code == 400
+    assert client.post("/api/settings", json={"angle": "x"}).status_code == 400
+    assert client.post("/api/settings", json={"colour": "red"}).status_code == 400
+    assert all(v is None for v in client.get("/api/settings").get_json()["settings"].values())
+
+
+def test_random_next_never_repeats_consecutive_object(server):
+    client = server.app.test_client()
+    prev = None
+    for _ in range(100):
+        obj = client.post("/api/next").get_json()["object"]
+        assert obj != prev
+        prev = obj
+
+
+def test_uniform_scaling_keeps_grab_point_aligned_on_portrait_and_wide_screens(server):
+    client = server.app.test_client()
+    # Portrait iPad (800x1000, aspect 0.8): 16:10 SVG fits to 800x500 centred on screen.
+    # Mug grab (0.625, 0.5) is 100 px right of centre; rotated 90 deg CW -> 100 px below centre.
+    client.get("/api/current?w=800&h=1000")
+    t0 = client.post("/api/next", json={"object": "mug", "angle": 0}).get_json()
+    assert t0["target"] == {"x": pytest.approx(0.625), "y": pytest.approx(0.5)}
+    t90 = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    assert t90["target"] == {"x": pytest.approx(0.5), "y": pytest.approx(0.6)}
+
+    # Wide screen (2000x1000, aspect 2.0): 16:10 SVG fits to 1600x1000 centred on screen.
+    # Mug grab (0.625, 0.5) is 200 px right of centre -> x = 1200 / 2000 = 0.6.
+    client.get("/api/current?w=2000&h=1000")
+    tw = client.post("/api/next", json={"object": "mug", "angle": 0}).get_json()
+    assert tw["target"] == {"x": pytest.approx(0.6), "y": pytest.approx(0.5)}
