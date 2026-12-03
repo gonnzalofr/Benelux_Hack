@@ -88,3 +88,56 @@ with TrialLog() as log:
 
 `jump_mm` (2 mm) assumes taps repeat within about 0.3 mm. If the real stylus is noisier, raise it,
 or every noisy tap restarts the learning.
+
+## Run against the tablet app
+
+`scripts/run_tap_bench.py` runs the same loop through the tablet app (`app/server.py`, contract in
+`app/API.md`). Start the app first (`python app/server.py`), then from the repo root:
+
+```bash
+python scripts/run_tap_bench.py --tapper sim --trials 60 --bump-at 30   # no hardware at all
+python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes   # moves the arm
+```
+
+Each trial: `POST /api/next` gives a target (normalised) -> mm -> `corrector.command` -> tap ->
+the touch is saved by the app -> `GET /api/taps?since=` reads it back -> mm -> `corrector.update` ->
+one row in `results/trials.csv`. Its `trial_id` is the app's, so it joins `results/taps.csv` (the
+app's log, in normalised units) row for row.
+
+- `--tapper sim`: `SimTablet` decides where the stylus lands and the script POSTs that touch to
+  `/api/tap` exactly as the page does, so the server, its CSV and the loop all run for real.
+  `--bump-at N` knocks the simulated tablet before trial N; `--seed` picks the sim's noise.
+- `--tapper dobot`: `DobotArm.from_config()` taps and the page on the tablet POSTs the touch.
+  Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
+  Ctrl+C (or any error) halts it and lifts the stylus.
+- `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
+  `--corrector affine|offset|none`, `--calibrate` (4 corner taps, each one app trial, before the
+  run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+
+**Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
+y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just
+`(x * w, y * h)` with `frame.size_px`; the flip onto the arm's axes (screen down = arm -x, screen
+right = arm -y) is inside the frame's affine map. The pixel size is only a unit: the browser's CSS
+pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever unit is used.
+
+**Before a real run:**
+- Untick **finger mode** on the page. It calls `/api/next` by itself 0.8 s after every touch, which
+  steals the loop's trials (the script warns when trial ids jump).
+- Open the page full screen and keep it that way: the touch is normalised by the browser viewport,
+  so showing or hiding the address bar changes the mapping. Calibrate after the last layout change.
+- The tablet must be roughly where the frame guess puts it (`bench_sim.nominal_frame`: a
+  1920 x 1200, 218 x 136 mm screen centred 220 mm in front of the base, top edge away from the arm)
+  so the corner taps land on the screen; `--calibrate` then fits the real pose.
+
+Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
+
+| corrector | first 10 | 10 before bump | bump peak | last 10 |
+|---|---|---|---|---|
+| none | 3.93 | 3.52 | 7.72 | 7.44 |
+| **affine** | 1.00 | 0.47 | 4.19 | 0.38 |
+| affine + `--calibrate` | 0.59 | 0.46 | 3.75 | 0.47 |
+
+The affine corrector is back under 1 mm by the third tap after the bump (4.19, 1.43, 0.62 mm).
+These numbers are better than the table above because the app only shows 3 targets (the grab
+points in `app/objects.json`), so the corrector only has to get 3 points right; spread the grab
+points out for a fairer test.
