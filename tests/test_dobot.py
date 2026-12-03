@@ -1,0 +1,185 @@
+import pytest
+
+from benelux_hack.dobot import (
+    DobotArm,
+    DobotError,
+    TabletSetup,
+    Workspace,
+    WorkspaceError,
+    tap_waypoints,
+)
+
+TABLET = TabletSetup(surface_z=-50.0, press_mm=1.0, hover_mm=15.0)  # tap z -51, hover z -35
+
+
+class FakeDevice:
+    """Arrives instantly at every target; records what was sent."""
+
+    def __init__(self, start=(200.0, 0.0, 0.0, 0.0), fail_on_move=None):
+        self.position = list(start)
+        self.moves = []
+        self.calls = []
+        self.fail_on_move = fail_on_move
+        self.closed = False
+        self.index = 0
+
+    def pose(self):
+        return (*self.position, 0.0, 0.0, 0.0, 0.0)
+
+    def move_to(self, x, y, z, r):
+        if self.fail_on_move is not None and len(self.moves) == self.fail_on_move:
+            self.fail_on_move = None
+            raise KeyboardInterrupt
+        self.moves.append((x, y, z))
+        self.position = [x, y, z, r]
+
+    def speed(self, velocity, acceleration):
+        self.calls.append(("speed", velocity, acceleration))
+
+    def home(self):
+        self.position = [250.0, 0.0, 50.0, 0.0]
+        self.index += 1
+        return self.index
+
+    def queue_index(self):
+        return self.index
+
+    def halt(self):
+        self.calls.append("halt")
+
+    def close(self):
+        self.closed = True
+
+
+def make_arm(device, **kwargs):
+    kwargs.setdefault("tablet", TABLET)
+    clock = iter(range(10_000))
+    return DobotArm(
+        port="FAKE",
+        open_device=lambda port: device,
+        sleep=lambda s: None,
+        clock=lambda: float(next(clock)),
+        **kwargs,
+    )
+
+
+def test_workspace_rejects_points_outside_box_floor_and_reach():
+    ws = Workspace()
+    ws.check(200.0, 0.0, 10.0, z_floor=0.0)
+    for point in [(100.0, 0.0, 10.0), (200.0, 200.0, 10.0), (200.0, 0.0, 200.0)]:
+        with pytest.raises(WorkspaceError):
+            ws.check(*point, z_floor=0.0)
+    with pytest.raises(WorkspaceError, match="z="):
+        ws.check(200.0, 0.0, -5.0, z_floor=0.0)
+    with pytest.raises(WorkspaceError, match="reach"):
+        ws.check(290.0, 140.0, 10.0, z_floor=0.0)
+
+
+def test_tap_z_is_the_floor_and_nothing_moves_when_a_target_is_out_of_bounds():
+    device = FakeDevice()
+    with make_arm(device) as arm:
+        with pytest.raises(WorkspaceError):
+            arm.move_to(200.0, 0.0, TABLET.tap_z - 0.5)
+        with pytest.raises(WorkspaceError):
+            arm.tap(100.0, 0.0)
+        assert device.moves == []
+
+
+def test_uncalibrated_arm_refuses_to_tap_and_keeps_the_default_floor():
+    device = FakeDevice()
+    with make_arm(device, tablet=None) as arm:
+        with pytest.raises(DobotError, match="DOBOT_TABLET_Z"):
+            arm.tap(200.0, 0.0)
+        with pytest.raises(WorkspaceError):
+            arm.move_to(200.0, 0.0, -1.0)
+    assert device.moves == []
+
+
+def test_tap_sequence_is_hover_press_lift():
+    device = FakeDevice()
+    with make_arm(device) as arm:
+        arm.tap(220.0, 10.0)
+    assert device.moves == tap_waypoints(220.0, 10.0, TABLET)
+    assert device.moves == [(220.0, 10.0, -35.0), (220.0, 10.0, -51.0), (220.0, 10.0, -35.0)]
+    assert device.closed
+
+
+def test_tap_lifts_straight_up_first_when_the_stylus_is_low():
+    device = FakeDevice(start=(200.0, 0.0, -45.0, 0.0))
+    with make_arm(device) as arm:
+        arm.tap(220.0, 10.0)
+    assert device.moves[0] == (200.0, 0.0, -35.0)
+    assert device.moves[1:] == tap_waypoints(220.0, 10.0, TABLET)
+
+
+def test_connect_sets_the_slow_default_speed_and_fast_is_opt_in():
+    device = FakeDevice()
+    with make_arm(device):
+        pass
+    assert device.calls[0] == ("speed", 25.0, 25.0)
+    with pytest.raises(ValueError, match="fast=True"):
+        make_arm(FakeDevice(), speed=80.0)
+    make_arm(FakeDevice(), speed=80.0, fast=True)
+
+
+def test_refuses_to_move_from_a_folded_unhomed_pose():
+    device = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))  # what a fresh, un-homed Magician reports
+    with make_arm(device) as arm:
+        with pytest.raises(DobotError, match="Home the arm"):
+            arm.move_to(200.0, 0.0, 0.0)
+    assert device.moves == []
+    assert device.closed
+
+
+def test_home_waits_for_the_queue_then_allows_moves():
+    device = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))
+    with make_arm(device) as arm:
+        assert arm.home().x == 250.0
+        arm.move_to(200.0, 0.0, 0.0)
+    assert device.moves == [(200.0, 0.0, 0.0)]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_error_mid_tap_halts_lifts_to_hover_and_closes(error):
+    device = FakeDevice()
+    with pytest.raises(error), make_arm(device) as arm:
+        arm.tap(220.0, 10.0)  # goes down to the tablet
+        device.position = [220.0, 10.0, TABLET.tap_z, 0.0]  # pretend it stuck at the bottom
+        raise error
+    assert "halt" in device.calls
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)
+    assert device.closed
+
+
+def test_ctrl_c_during_the_press_still_lifts_and_closes():
+    device = FakeDevice()
+    with pytest.raises(KeyboardInterrupt), make_arm(device) as arm:
+        device.fail_on_move = 2  # Ctrl+C while sending the lift after the press
+        arm.tap(220.0, 10.0)
+    assert device.calls[-1] == "halt"
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)
+    assert device.closed
+
+
+def test_timeout_raises_instead_of_hanging():
+    class StuckDevice(FakeDevice):
+        def move_to(self, x, y, z, r):
+            self.moves.append((x, y, z))  # alarm: accepted but never executed
+
+    device = StuckDevice()
+    with pytest.raises(DobotError, match="did not reach"), make_arm(device) as arm:
+        arm.move_to(220.0, 0.0, 0.0)
+    assert device.closed
+
+
+def test_tablet_setup_rejects_deep_presses_and_low_hover():
+    with pytest.raises(ValueError):
+        TabletSetup(surface_z=-50.0, press_mm=10.0)
+    with pytest.raises(ValueError):
+        TabletSetup(surface_z=-50.0, hover_mm=1.0)
+
+
+def test_port_comes_from_config(monkeypatch):
+    monkeypatch.setenv("DOBOT_PORT", "port-from-env")
+    arm = DobotArm.from_config(tablet=None)
+    assert arm.port == "port-from-env"
