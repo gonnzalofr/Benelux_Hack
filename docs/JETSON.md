@@ -15,7 +15,9 @@ plug into a laptop. Every Wendy doc is also available offline: `wendy docs <path
 
 ## Internet
 
-The Jetson needs internet to pull images and models. Join the venue's open network:
+The Jetson needs internet to pull images and models. First check that `wendy discover` shows
+our device's name over the USB adapter (an unenrolled device can't prove its identity), then
+join the venue's open network, which sends no password:
 `wendy device wifi connect --ssid WLAN-PUB --allow-unverified-device`. Undo it with
 `wendy device wifi forget`.
 

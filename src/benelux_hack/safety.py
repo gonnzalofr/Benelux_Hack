@@ -2,10 +2,9 @@
 
 Usage with any LeRobot `Robot`:
 
-    config = SO101FollowerConfig(port=require("ROBOT_FOLLOWER_PORT"),
-                                 max_relative_target=SAFE_MAX_RELATIVE_TARGET)
+    config = SO101FollowerConfig(port=require("ROBOT_FOLLOWER_PORT"))
     with safe_robot(make_robot_from_config(config)) as robot:
-        ...  # Ctrl+C or any exception still ends in robot.disconnect()
+        ...  # Ctrl+C or any exception still ends with the motors' torque off
 """
 
 from collections.abc import Iterator
@@ -19,13 +18,29 @@ SAFE_MAX_RELATIVE_TARGET = 5.0
 
 @contextmanager
 def safe_robot(robot: Any) -> Iterator[Any]:
-    """Connect `robot`, yield it, and always disconnect it (torque off) on exit, error or Ctrl+C."""
+    """Connect `robot`, yield it, and always turn torque off and release it, even on Ctrl+C.
+
+    Applies SAFE_MAX_RELATIVE_TARGET when the config leaves the motion limit unset.
+    The helper owns the connection: don't pass a robot that is already connected.
+    """
     config = getattr(robot, "config", None)
     if getattr(config, "disable_torque_on_disconnect", True) is False:
         raise ValueError("Refusing to run with disable_torque_on_disconnect=False.")
-    robot.connect()
+    if hasattr(config, "max_relative_target") and config.max_relative_target is None:
+        config.max_relative_target = SAFE_MAX_RELATIVE_TARGET
     try:
+        robot.connect()
         yield robot
     finally:
-        if robot.is_connected:
-            robot.disconnect()
+        _stop(robot)
+
+
+def _stop(robot: Any) -> None:
+    if robot.is_connected:
+        robot.disconnect()
+        return
+    # A connect() that failed halfway (calibration, cameras, motor setup) can leave the serial
+    # port open with torque on while the robot reports "not connected". Close the bus directly.
+    bus = getattr(robot, "bus", None)
+    if bus is not None and bus.is_connected:
+        bus.disconnect(disable_torque=True)
