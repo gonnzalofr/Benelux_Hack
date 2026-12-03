@@ -38,10 +38,12 @@ execution (calibration, error model, before/after numbers), build in public (a t
 - Dobot Magician driver with safety defaults and homing (#21, Daniel; Gonzalo owns the arm) and the
   required tablet-height check before a real run (#30, Gonzalo).
 - Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime).
+- Visual 2D simulator and real-to-sim fit `bench_fit.py` (#34, Gonzalo).
+- Top-down object pictures with a random rotation (#33, Tuana).
 
 **In review:** #32 cameras: two C920s calibrated on a ChArUco board shown on the iPad (Daniel,
-draft until run on hardware). #34 visual simulator and real-to-sim fit `bench_fit.py` (Gonzalo).
-#33 top-down object pictures with random rotation (Tuana).
+draft until run on hardware). #36 arm-only Dobot grid test, #37 the real bench assumes the iPad
+11", #38 docs polish and `docs/REVIEW_OF_APPROACH.md`.
 
 **Next:**
 
