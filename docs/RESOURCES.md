@@ -8,7 +8,7 @@ Track: **Embodied, with northstar**. Build a physical AI demo on ElRobot arms (a
 
 Sponsors to keep in mind: Hugging Face, NormaCore (the company behind ElRobot), ElevenLabs (voice), Avular.
 
-The event page has no judging criteria, submission rules or detailed programme yet. Ask the organisers on the Luma page.
+Judging criteria and the track challenge are in the organisers' [brief](BRIEF.md), and starting points are in [PROPOSED_IDEAS.md](PROPOSED_IDEAS.md). The event page still has no detailed programme or submission rules. Ask the organisers on the Luma page.
 
 ## 1. The core stack: LeRobot (learn this first)
 
