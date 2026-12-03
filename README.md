@@ -33,7 +33,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   `bench.py` is the tap bench core (tablet frame, correctors, trial log); `bench_sim.py` simulates it.
   `dobot.py` drives the Dobot Magician for the tap bench (`DobotArm.tap(x_mm, y_mm)`).
 - `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
-  `--yes`), the simulation demos `sim_pick_place.py` and `sim_tap_bench.py`, and the live chart
+  `--yes`), `tablet_probe.py` (the arm finds the iPad's glass height, docs/DOBOT.md), the
+  simulation demos `sim_pick_place.py` and `sim_tap_bench.py`, and the live chart
   `live_chart.py` and `push_results_hf.py`.
 - `chart/`: the live chart page; `space/`: its Hugging Face Space card.
 - `app/`: Task B tablet test app (Flask server + one HTML page). Contract in `app/API.md`.
