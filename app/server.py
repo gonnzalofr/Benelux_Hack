@@ -46,7 +46,16 @@ CSV_COLUMNS = [
     "server_time",
     "angle_deg",
     "run_id",
+    "bg",
+    "light_deg",
+    "light",
 ]
+
+# Backgrounds the page knows how to draw (CSS in index.html). Keep in sync with app/API.md.
+BACKGROUNDS = ["plain", "white", "black", "green", "wood", "metal", "cloth", "concrete"]
+
+# The scene when random scenes are off (APP_RANDOM_SCENE=0): plain table, light from the top-left.
+DEFAULT_SCENE = {"bg": "plain", "light_deg": 315.0, "light": 0.6}
 
 # How many past trials the server remembers, so a late tap is scored against its own trial.
 TRIAL_HISTORY_SIZE = 1000
@@ -55,6 +64,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
 # When this server started (ISO 8601). trial_id starts again at 1 after a restart, so the page and
 # the robot loop compare run_id to notice a restart even when a trial_id repeats.
@@ -71,6 +81,7 @@ current = {
     "angle": 0,
     "aspect": None,
     "run_id": RUN_ID,
+    "scene": dict(DEFAULT_SCENE),
 }
 
 # Width / height of the tablet screen. The page tells us when it polls /api/current.
@@ -81,9 +92,14 @@ screen_aspect: float | None = None
 # a quick double tap is ignored, while a late tap from an earlier server run never blocks this run.
 tapped_trials: set[tuple[str, int]] = set()
 
-# The last TRIAL_HISTORY_SIZE trials: trial_id -> {"target", "object", "angle"}. A tap is scored
-# against its own trial from here, so a late tap (sent after the next trial started) is still right.
+# The last TRIAL_HISTORY_SIZE trials: trial_id -> {"target", "object", "angle", "scene"}. A tap is
+# scored against its own trial from here, so a late tap is still scored and tagged with its scene.
 trial_history: OrderedDict[int, dict] = OrderedDict()
+
+# Manual settings from the page's gear panel (or POST /api/settings). None = random.
+# Every POST /api/next uses these, so the robot loop gets them too without changing its code.
+SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle"]
+settings: dict = dict.fromkeys(SETTING_NAMES)
 
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
@@ -93,6 +109,56 @@ lock = threading.Lock()
 def load_objects() -> list[dict]:
     """Read app/objects.json: the photos and their grab points."""
     return json.loads(OBJECTS_FILE.read_text(encoding="utf-8"))
+
+
+def parse_number(
+    name: str, value: object, low: float | None = None, high: float | None = None
+) -> float:
+    """Turn a JSON value into a finite float (rejecting booleans), or raise ValueError."""
+    if isinstance(value, bool):
+        number = math.nan
+    else:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            number = math.nan
+    if low is not None and high is not None:
+        if not low <= number <= high:
+            raise ValueError(f"{name} {value!r} must be a number from {low} to {high}")
+    elif not math.isfinite(number):
+        raise ValueError(f"{name} {value!r} is not a number")
+    return number
+
+
+def parse_json_object(label: str) -> dict:
+    """Read an optional JSON object body. Empty counts as {}; malformed JSON raises ValueError."""
+    if not request.get_data(as_text=True).strip():
+        return {}
+    raw = request.get_json(silent=True)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} body must be a JSON object")
+    return raw
+
+
+def pick_scene(body: dict) -> dict:
+    """Background and light for a new trial: random each time (unless APP_RANDOM_SCENE=0),
+    and anything given in the POST /api/next body wins. Raises ValueError on a bad value."""
+    if config.get("APP_RANDOM_SCENE") == "0":
+        scene = dict(DEFAULT_SCENE)
+    else:
+        scene = {
+            "bg": random.choice(BACKGROUNDS),
+            "light_deg": round(random.uniform(0, 360), 1),  # where the light comes from
+            "light": round(random.uniform(0.2, 1.0), 2),  # 0 = dim, 1 = bright sun
+        }
+    if "bg" in body:
+        if body["bg"] not in BACKGROUNDS:
+            raise ValueError(f"bg {body['bg']!r} is not one of {BACKGROUNDS}")
+        scene["bg"] = body["bg"]
+    for key, low, high in (("light_deg", 0, 360), ("light", 0, 1)):
+        if key in body:
+            scene[key] = parse_number(key, body[key], low, high)
+    return scene
 
 
 def max_angle() -> float:
@@ -107,12 +173,19 @@ def max_angle() -> float:
     return limit
 
 
+# All object SVGs use viewBox="0 0 1600 1000" (16:10), fitted uniformly (object-fit: contain).
+PHOTO_ASPECT = 1.6
+
+
 def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
-    """Where the normalised point (x, y) ends up when the picture turns `angle` degrees clockwise
-    around the screen centre. `aspect` = screen width / height (the screen is not square)."""
+    """Where the normalised SVG point (x, y) ends up on a screen of shape `aspect` (= w / h)
+    when the 16:10 picture is fitted uniformly (`object-fit: contain`) and turned `angle` degrees
+    clockwise around the screen centre."""
     a = math.radians(angle)
-    # Distance from the centre, measured in screen heights so both axes use the same unit.
-    px, py = (x - 0.5) * aspect, y - 0.5
+    # Uniformly fit the 16:10 SVG inside the screen: in screen-height units, the fitted picture is
+    # (PHOTO_ASPECT * scale) wide by (1.0 * scale) tall.
+    scale = min(aspect / PHOTO_ASPECT, 1.0)
+    px, py = (x - 0.5) * PHOTO_ASPECT * scale, (y - 0.5) * scale
     rx = px * math.cos(a) - py * math.sin(a)
     ry = px * math.sin(a) + py * math.cos(a)
     return {"x": round(0.5 + rx / aspect, 5), "y": round(0.5 + ry, 5)}
@@ -155,7 +228,9 @@ def save_tap(row: dict) -> None:
 @app.get("/")
 def index():
     """The tablet page."""
-    return send_from_directory(STATIC_DIR, "index.html")
+    res = send_from_directory(STATIC_DIR, "index.html", max_age=0)
+    res.headers["Cache-Control"] = "no-store"
+    return res
 
 
 @app.get("/api/current")
@@ -164,44 +239,105 @@ def get_current():
     global screen_aspect
     w, h = request.args.get("w", type=float), request.args.get("h", type=float)
     with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
-        if w and h and w > 0 and h > 0:
+        if w and h and math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0:
             screen_aspect = w / h
         return jsonify(current)
+
+
+def check_settings(new: dict, names: list[str] | None = None) -> dict:
+    """Return the settings in `new` (None or "" = random), or raise ValueError on a bad value."""
+    unknown = set(new) - set(SETTING_NAMES)
+    if unknown:
+        raise ValueError(f"unknown setting(s) {sorted(unknown)}; known: {SETTING_NAMES}")
+    clean = {k: (None if v in (None, "") else v) for k, v in new.items()}
+    if names is None:
+        names = [o["object"] for o in load_objects()]
+    if clean.get("object") is not None and clean["object"] not in names:
+        raise ValueError(f"object {clean['object']!r} is not one of {names}")
+    # pick_scene checks bg, light_deg and light for us.
+    scene_part = {k: v for k, v in clean.items() if k in ("bg", "light_deg", "light")}
+    parsed_scene = pick_scene({k: v for k, v in scene_part.items() if v is not None})
+    for key in ("light_deg", "light"):
+        if clean.get(key) is not None:
+            clean[key] = parsed_scene[key]
+    if clean.get("angle") is not None:
+        clean["angle"] = parse_number("angle", clean["angle"])
+    return clean
+
+
+@app.get("/api/settings")
+def get_settings():
+    """The manual settings (None = random) and the possible choices."""
+    names = [o["object"] for o in load_objects()]
+    with lock:
+        return jsonify({"settings": dict(settings), "objects": names, "backgrounds": BACKGROUNDS})
+
+
+@app.post("/api/settings")
+def set_settings():
+    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again."""
+    try:
+        raw = parse_json_object("settings")
+        names = [o["object"] for o in load_objects()]
+        clean = check_settings(raw, names)
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    with lock:
+        settings.update(clean)
+        snapshot = dict(settings)
+    return jsonify({"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS})
 
 
 @app.post("/api/next")
 def next_trial():
     """Start a new trial with a random (or chosen) object, turned by a random angle."""
     objects = load_objects()
-    body = request.get_json(silent=True) or {}
-    wanted = body.get("object")
-    choices = [o for o in objects if o["object"] == wanted] if wanted else objects
-    if not choices:
-        return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
-    obj = random.choice(choices)
-    # Turn the picture by a random angle so the grab point lands somewhere new each time.
-    # Only when there is a picture and we know the screen shape (else the target would be wrong).
+    try:
+        raw = parse_json_object("request")
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    # Hold `lock` across reading the previous object, picking the next one, and committing the
+    # trial so overlapping requests can never pick the same random object twice in a row.
+    # Nothing called inside this block (max_angle, pick_scene, rotate_point, archive_old_taps)
+    # acquires `lock`.
     with lock:
+        chosen = {k: v for k, v in settings.items() if v is not None}
+        body = {**chosen, **raw}
+        previous_object = current["object"]
         aspect = screen_aspect
-    angle = 0.0
-    if obj.get("image") and aspect:
-        try:
-            limit = max_angle()
-        except ValueError as error:
-            return jsonify({"ok": False, "message": str(error)}), 500
+        wanted = body.get("object")
+        if wanted not in (None, ""):
+            choices = [o for o in objects if o["object"] == wanted]
+        else:
+            # Random pick: never repeat the same object twice in a row (unless only one exists).
+            choices = [o for o in objects if o["object"] != previous_object] or objects
+        if not choices:
+            return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
+        obj = random.choice(choices)
+        requested_angle = None
         if "angle" in body:
             try:
-                angle = float(body["angle"])
-            except (TypeError, ValueError):
-                angle = math.nan
-            if not math.isfinite(angle):
-                return jsonify(
-                    {"ok": False, "message": f"angle {body['angle']!r} is not a number"}
-                ), 400
-        else:
-            angle = round(random.uniform(-limit, limit), 1)
-    target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or 1.0)
-    with lock:
+                requested_angle = parse_number("angle", body["angle"])
+            except ValueError as error:
+                return jsonify({"ok": False, "message": str(error)}), 400
+        # Turn the picture by a random angle so the grab point lands somewhere new each time.
+        # Only when there is a picture and we know the screen shape (else target would be wrong).
+        angle = 0.0
+        if obj.get("image") and aspect:
+            try:
+                limit = max_angle()
+            except ValueError as error:
+                return jsonify({"ok": False, "message": str(error)}), 500
+            if requested_angle is not None:
+                angle = requested_angle
+            else:
+                angle = round(random.uniform(-limit, limit), 1)
+        target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or PHOTO_ASPECT)
+        # Background and light source, so we can test the arm under different looks and shadows.
+        try:
+            scene = pick_scene(body)
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 400
         archive_old_taps()
         current.update(
             trial_id=current["trial_id"] + 1,
@@ -209,12 +345,14 @@ def next_trial():
             image=f"/static/images/{obj['image']}" if obj.get("image") else None,
             target=target,
             angle=angle,
-            aspect=aspect if angle else None,
+            aspect=aspect,
+            scene=scene,
         )
         trial_history[current["trial_id"]] = {
             "target": target,
             "object": obj["object"],
             "angle": angle,
+            "scene": scene,
         }
         while len(trial_history) > TRIAL_HISTORY_SIZE:
             trial_history.popitem(last=False)  # forget the oldest trial
@@ -242,19 +380,22 @@ def tap():
         no_target = {"x": None, "y": None}
         if not trial_id:
             # trial_id 0 = the sender saw no target: save the touch, but there is no error.
-            target, object_name, angle = no_target, None, 0.0
+            target, object_name, angle, scene = no_target, None, 0.0, {}
             dx = dy = dist = None
         elif trial is None:
             # A trial this server run doesn't know (server restarted, or too old): save the touch
             # with empty target and error columns, and say why in the reply.
-            target, object_name, angle = no_target, None, None
+            target, object_name, angle, scene = no_target, None, None, {}
             dx = dy = dist = None
             note = (
                 f"trial {trial_id} is unknown to this server run (restarted, or more than "
                 f"{TRIAL_HISTORY_SIZE} trials ago): tap saved without target or error"
             )
         else:
-            target, object_name, angle = trial["target"], trial["object"], trial["angle"]
+            target = trial["target"]
+            object_name = trial["object"]
+            angle = trial["angle"]
+            scene = trial.get("scene", {})
             dx = touch["x"] - target["x"]
             dy = touch["y"] - target["y"]
             dist = math.hypot(dx, dy)
@@ -278,6 +419,9 @@ def tap():
                 "server_time": datetime.now().astimezone().isoformat(),
                 "angle_deg": angle,
                 "run_id": sender_run,
+                "bg": scene.get("bg"),
+                "light_deg": scene.get("light_deg"),
+                "light": scene.get("light"),
             }
         )
         # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
