@@ -7,8 +7,10 @@ from benelux_hack.bench import (
     LOG_COLUMNS,
     Affine,
     AffineCorrector,
+    MapCorrector,
     MeanOffsetCorrector,
     NoCorrection,
+    ResidualMap,
     TrialLog,
     calibrate,
     distance,
@@ -85,6 +87,52 @@ def test_affine_corrector_recovers_after_bump():
 def test_mean_offset_corrector_removes_a_pure_offset():
     tablet = SimTablet(offset_mm=(4.0, -3.0), rotation_deg=0.0, scale=1.0, nonlinearity_mm=0.0)
     assert mean(tap_errors(tablet, MeanOffsetCorrector(), 40)[-20:]) < 1.0
+
+
+def map_corrector():
+    grid = ResidualMap(*nominal_frame().bounds_mm())
+    return MapCorrector(AffineCorrector(centre=CENTRE_MM), grid)
+
+
+def test_residual_map_is_bilinear_between_centres_and_flat_outside():
+    grid = ResidualMap((0.0, 0.0), (20.0, 10.0), cells=(2, 1))  # centres at x = 5 and x = 15
+    grid.values = [[1.0, 0.0], [3.0, 2.0]]
+    assert grid.value((10.0, 5.0)) == pytest.approx((2.0, 1.0))  # halfway
+    assert grid.value((-50.0, 5.0)) == pytest.approx((1.0, 0.0))  # held at the edge value
+    assert grid.value((99.0, 99.0)) == pytest.approx((3.0, 2.0))
+
+
+def test_residual_map_learns_a_constant_error():
+    grid = ResidualMap((0.0, 0.0), (100.0, 100.0), cells=(4, 4))
+    points = random.Random(0)
+    for _ in range(400):
+        grid.update((points.uniform(0, 100), points.uniform(0, 100)), (0.8, -0.5))
+    assert grid.value((50.0, 50.0)) == pytest.approx((0.8, -0.5), abs=0.01)
+
+
+def test_residual_map_rejects_bad_shapes():
+    with pytest.raises(ValueError):
+        ResidualMap((0.0, 0.0), (0.0, 10.0))
+    with pytest.raises(ValueError):
+        ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(0, 3))
+
+
+def test_map_corrector_beats_affine_on_the_arm_error_field():
+    def tablet():
+        return SimTablet(nonlinearity_mm=1.0)
+
+    affine = tap_errors(tablet(), AffineCorrector(centre=CENTRE_MM), 400)
+    mapped = tap_errors(tablet(), map_corrector(), 400)
+    assert mean(mapped[-100:]) < mean(affine[-100:]) - 0.1
+
+
+def test_map_corrector_recovers_after_bump_and_keeps_the_map():
+    corrector = map_corrector()
+    errors = tap_errors(SimTablet(), corrector, 360, bump_at=300)
+    learned = [list(v) for v in corrector.map.values]
+    assert max(errors[300:303]) > 2.0  # the bump is visible
+    assert mean(errors[300 + RECOVERY_TAPS : 340]) < 1.0
+    assert any(abs(v) > 0.1 for cell in learned for v in cell)  # the map survived the bump
 
 
 def test_trial_log_writes_plan_columns(tmp_path):

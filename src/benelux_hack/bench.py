@@ -133,6 +133,12 @@ class TabletFrame:
         i = inset_px
         return [(i, i), (w - i, i), (w - i, h - i), (i, h - i)]
 
+    def bounds_mm(self) -> tuple[Point, Point]:
+        """The screen's bounding box in the arm frame: (min x, min y), (max x, max y)."""
+        corners = [self.to_mm(p) for p in self.corners_px()]
+        xs, ys = [p[0] for p in corners], [p[1] for p in corners]
+        return (min(xs), min(ys)), (max(xs), max(ys))
+
 
 def calibrate(
     tap_px: Callable[[Point], Point], guess: TabletFrame, inset_px: float = 100.0
@@ -207,6 +213,7 @@ class AffineCorrector:
         self.theta_x = [0.0, 0.0, 0.0]  # error_x = theta_x . (u, v, 1)
         self.theta_y = [0.0, 0.0, 0.0]
         self.cov = self._prior_cov()
+        self.taps_since_reset = 0  # 0 = just started or just bumped; the model is still settling
 
     def _prior_cov(self) -> list[list[float]]:
         return [[self.prior if i == j else 0.0 for j in range(3)] for i in range(3)]
@@ -234,6 +241,8 @@ class AffineCorrector:
     def update(self, command: Point, touch: Point) -> None:
         if distance(self.predict(command), touch) > self.jump_mm:
             self.cov = self._prior_cov()
+            self.taps_since_reset = 0
+        self.taps_since_reset += 1
         phi = self._features(command)
         p_phi = [_dot(row, phi) for row in self.cov]
         gain_den = self.forgetting + _dot(phi, p_phi)
@@ -246,6 +255,117 @@ class AffineCorrector:
             [(self.cov[i][j] - gain[i] * p_phi[j]) / self.forgetting for j in range(3)]
             for i in range(3)
         ]
+
+
+class ResidualMap:
+    """A coarse grid of the leftover error (mm, x and y) over a rectangle of the arm plane.
+
+    The rectangle `lo`..`hi` is split into `cells` (nx, ny) cells; each cell centre holds an error
+    vector and the map is bilinear between centres. Outside the centres it holds the edge value
+    (no extrapolation), so a tap off the grid gets the nearest learned error, never a runaway one.
+    `update` fits the map to one measured residual: each of the (up to) 4 surrounding centres moves
+    by its bilinear weight over the weight it has seen so far, a running mean per centre. Once a
+    centre has seen `memory` taps' worth of weight it starts forgetting the oldest ones, so the map
+    still follows slow changes (temperature, wear) but is not moved much by any single tap.
+    """
+
+    def __init__(
+        self, lo: Point, hi: Point, cells: tuple[int, int] = (5, 8), memory: float = 100.0
+    ) -> None:
+        if hi[0] <= lo[0] or hi[1] <= lo[1]:
+            raise ValueError("need lo < hi on both axes")
+        if cells[0] < 1 or cells[1] < 1 or memory <= 0:
+            raise ValueError("need at least one cell per axis and memory > 0")
+        self.lo, self.hi, self.cells, self.memory = lo, hi, cells, memory
+        n = cells[0] * cells[1]
+        self.values: list[list[float]] = [[0.0, 0.0] for _ in range(n)]
+        self.weights = [0.0] * n
+
+    @staticmethod
+    def _axis(t: float, lo: float, hi: float, n: int) -> tuple[int, int, float]:
+        """Cell centres on either side of `t` along one axis, and the weight of the upper one."""
+        pos = (t - lo) / (hi - lo) * n - 0.5  # in cell units: centre i sits at pos == i
+        if pos <= 0:
+            return 0, 0, 0.0
+        if pos >= n - 1:
+            return n - 1, n - 1, 0.0
+        i = int(pos)
+        return i, i + 1, pos - i
+
+    def _stencil(self, p: Point) -> dict[int, float]:
+        """Cell index -> bilinear weight for point `p` (weights sum to 1)."""
+        i0, i1, fx = self._axis(p[0], self.lo[0], self.hi[0], self.cells[0])
+        j0, j1, fy = self._axis(p[1], self.lo[1], self.hi[1], self.cells[1])
+        ny = self.cells[1]
+        stencil: dict[int, float] = {}
+        for i, wx in ((i0, 1 - fx), (i1, fx)):
+            for j, wy in ((j0, 1 - fy), (j1, fy)):
+                if wx * wy > 0:
+                    k = i * ny + j
+                    stencil[k] = stencil.get(k, 0.0) + wx * wy
+        return stencil
+
+    def value(self, p: Point) -> Point:
+        """The learned error at `p` (mm)."""
+        ex = ey = 0.0
+        for k, w in self._stencil(p).items():
+            ex += w * self.values[k][0]
+            ey += w * self.values[k][1]
+        return (ex, ey)
+
+    def update(self, p: Point, residual: Point) -> None:
+        """Move the map at `p` towards the measured `residual`."""
+        miss = _sub(residual, self.value(p))
+        for k, w in self._stencil(p).items():
+            self.weights[k] = min(self.weights[k] + w, self.memory)
+            gain = w / self.weights[k]
+            self.values[k][0] += gain * miss[0]
+            self.values[k][1] += gain * miss[1]
+
+
+class MapCorrector:
+    """Fast + slow correction: an `AffineCorrector` for the pose, a `ResidualMap` for the rest.
+
+    The affine part (offset, rotation, scale) changes when the tablet is bumped and re-learns in a
+    few taps. What it cannot express, the arm's position-dependent error (link lengths, gear
+    eccentricity), is stable, so the map averages it over hundreds of taps. The map is indexed by
+    the command, i.e. in arm coordinates, because that error belongs to the arm: a bump moves the
+    tablet, not the arm, so the map stays valid and is kept when the affine part resets.
+
+    Learning splits the error between the two: the affine part learns from the touch with the map's
+    error taken out, and the map learns the leftover of the affine prediction. The map only learns
+    once the affine part has settled (`settle_taps` after a start or a bump), so the large errors
+    of a bump are never written into it. The command inverts both: a few fixed-point steps of
+    `command = affine_inverse(target - map(command))`, which converge because the map is smooth.
+    """
+
+    def __init__(
+        self,
+        base: AffineCorrector,
+        residual_map: ResidualMap,
+        settle_taps: int = 10,
+        iterations: int = 3,
+    ) -> None:
+        self.base = base
+        self.map = residual_map
+        self.settle_taps = settle_taps
+        self.iterations = iterations
+
+    def predict(self, command: Point) -> Point:
+        (bx, by), (mx, my) = self.base.predict(command), self.map.value(command)
+        return (bx + mx, by + my)
+
+    def command(self, target: Point) -> Point:
+        command = self.base.command(target)
+        for _ in range(self.iterations):
+            command = self.base.command(_sub(target, self.map.value(command)))
+        return command
+
+    def update(self, command: Point, touch: Point) -> None:
+        leftover = _sub(touch, self.base.predict(command))  # before the affine part learns
+        self.base.update(command, _sub(touch, self.map.value(command)))
+        if self.base.taps_since_reset > self.settle_taps:
+            self.map.update(command, leftover)
 
 
 class TrialLog:
