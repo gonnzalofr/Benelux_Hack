@@ -2,7 +2,7 @@
 
 Our team's Jetson runs WendyOS and is managed with the [Wendy CLI](https://docs.wendy.dev)
 (`wendy`). Use it for on-device inference (a small VLM, a detector or the policy). The arms still
-plug into a laptop. Every Wendy doc is also available offline: `wendy docs <path>`.
+plug into a laptop; the Dobot can also run from the Jetson ([DOBOT_ON_JETSON.md](DOBOT_ON_JETSON.md)). Every Wendy doc is also available offline: `wendy docs <path>`.
 
 ## Connect
 

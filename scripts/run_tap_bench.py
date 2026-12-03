@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from benelux_hack import config  # noqa: E402
 from benelux_hack.bench import (  # noqa: E402
     CALIBRATION_INSET_MM,
     DEFAULT_LOG,
@@ -47,7 +48,8 @@ from benelux_hack.dobot import DobotError, WorkspaceError  # noqa: E402
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
-  - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md),
+  - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md), or, for the arm on
+    the Jetson, DOBOT_URL is set and the service runs with them (docs/DOBOT_ON_JETSON.md),
   - since DOBOT_TABLET_Z last changed, `python scripts/dobot_check.py --tap 220 0 --yes`
     has stopped the stylus just above the glass (not touching) and its test tap registered,
   - the tablet sits where the frame guess puts it (an iPad 11", 264 ppi or TABLET_PPI, landscape,
@@ -57,10 +59,23 @@ DOBOT_WARNING = """\
 Ctrl+C stops the arm and lifts the stylus."""
 
 
+def open_dobot():
+    """The arm on the Jetson's Dobot service if DOBOT_URL is set, else the one on this laptop."""
+    if config.get("DOBOT_URL"):
+        from benelux_hack.remote_dobot import RemoteDobotArm
+
+        arm = RemoteDobotArm.from_config()
+        print(f"Dobot service at {arm.url}")
+        return arm
+    from benelux_hack.dobot import DobotArm  # pydobot only needed here
+
+    return DobotArm.from_config()
+
+
 class DobotTapper:
     """The real arm taps; the page on the tablet POSTs the touch."""
 
-    def __init__(self, arm) -> None:  # a benelux_hack.dobot.DobotArm, already opened
+    def __init__(self, arm) -> None:  # a DobotArm or RemoteDobotArm, already opened
         self.arm = arm
 
     def tap(self, trial_id: int, command_mm: tuple[float, float]) -> None:
@@ -111,10 +126,14 @@ def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
     """Check all 4 calibration corners against the arm's workspace before any tap."""
     from benelux_hack.dobot import tap_waypoints
 
+    corners = [frame.to_mm(corner_px) for corner_px in frame.corners_px(inset_px)]
+    if hasattr(arm, "check_tap"):
+        for x, y in corners:
+            arm.check_tap(x, y)
+        return
     if arm.tablet is None:
         raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
-    for corner_px in frame.corners_px(inset_px):
-        x, y = frame.to_mm(corner_px)
+    for x, y in corners:
         for point in tap_waypoints(x, y, arm.tablet):
             arm.check(*point)
 
@@ -250,13 +269,11 @@ def main(argv: list[str] | None = None) -> int:
                 args, client, SimTapper(client, tablet), tablet, frame=frame, inset_px=inset_px
             )
         else:
-            from benelux_hack.dobot import DobotArm  # pydobot only needed here
-
             try:
-                arm = DobotArm.from_config()
+                arm = open_dobot()
                 if args.calibrate:
                     check_calibration_plan(frame, inset_px, arm)
-            except (DobotError, ValueError) as error:
+            except (DobotError, RuntimeError, ValueError) as error:
                 print(f"Refusing: {error}")
                 return 1
             with arm:  # leaving it (also on Ctrl+C) stops the arm

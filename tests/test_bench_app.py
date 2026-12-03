@@ -455,3 +455,113 @@ def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch)
     assert (
         script.main(["--tapper", "dobot", "--calibrate", "--yes", "--server", "http://unused"]) == 1
     )
+
+
+def test_main_uses_remote_dobot_when_dobot_url_is_set(client, tmp_path, monkeypatch, capsys):
+    import benelux_hack.dobot as dobot_mod
+    import benelux_hack.remote_dobot as remote_mod
+
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+    used_remote = []
+
+    class FakeRemoteArm:
+        def __init__(self, url):
+            self.url = url
+
+        @classmethod
+        def from_config(cls):
+            return cls(config.require("DOBOT_URL"))
+
+        def __enter__(self):
+            used_remote.append(("enter", self.url))
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            used_remote.append(("exit", exc_type))
+            return False
+
+        def tap(self, x, y):
+            used_remote.append(("tap", x, y))
+            client.post_tap(1, mm_to_norm(frame, (x, y)), frame.size_px)
+
+    def fail_local(*args, **kwargs):
+        raise AssertionError("DobotArm.from_config() must not be called when DOBOT_URL is set")
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setenv("DOBOT_URL", "http://127.0.0.1:8070")
+    monkeypatch.delenv("DOBOT_PORT", raising=False)
+    monkeypatch.delenv("TABLET_PPI", raising=False)
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(remote_mod, "RemoteDobotArm", FakeRemoteArm)
+    monkeypatch.setattr(dobot_mod.DobotArm, "from_config", classmethod(fail_local))
+
+    rc = script.main(
+        [
+            "--tapper",
+            "dobot",
+            "--yes",
+            "--trials",
+            "1",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 0
+    assert used_remote[0] == ("enter", "http://127.0.0.1:8070")
+    assert used_remote[1][0] == "tap"
+    assert used_remote[2] == ("exit", None)
+    assert "Dobot service at http://127.0.0.1:8070" in capsys.readouterr().out
+
+
+def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
+    client, tmp_path, monkeypatch
+):
+    import test_dobot_service as svc_test
+
+    from benelux_hack.remote_dobot import RemoteDobotArm
+
+    script = _load_run_tap_bench()
+    device = svc_test.FakeDevice()
+    service = svc_test.app.DobotService(svc_test.fake_arm(device))
+    server = svc_test.app.make_server(service, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        arm = RemoteDobotArm(url)
+        monkeypatch.setenv("TABLET_PPI", "264")
+        frame, inset_px = script.frame_guess("dobot")
+        script.check_calibration_plan(frame, inset_px, arm)
+        assert device.calls == []  # preflight never opens the serial port
+
+        monkeypatch.setenv("TABLET_PPI", "233.9")
+        frame, inset_px = script.frame_guess("dobot")
+        with pytest.raises(WorkspaceError):
+            script.check_calibration_plan(frame, inset_px, arm)
+        assert device.calls == []
+
+        # Also verify main() refuses bad PPI with DOBOT_URL set without tapping.
+        monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+        monkeypatch.setenv("DOBOT_URL", url)
+        monkeypatch.setattr(script, "AppClient", lambda _url: client)
+        rc = script.main(
+            [
+                "--tapper",
+                "dobot",
+                "--calibrate",
+                "--yes",
+                "--trials",
+                "1",
+                "--server",
+                "http://fake",
+                "--out",
+                str(tmp_path / "trials.csv"),
+            ]
+        )
+        assert rc == 1
+        assert device.calls == []
+    finally:
+        server.shutdown()
+        server.server_close()

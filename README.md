@@ -24,6 +24,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
 - [Visual tap-bench simulator](docs/SIM_VIEW.md): 2D browser visualizer and real-to-sim calibration (`bench_fit.py`).
 - [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults, grid test and tablet calibration.
+- [Dobot on the Jetson](docs/DOBOT_ON_JETSON.md): the arm plugged into the Jetson, driven from the
+  laptop over HTTP (a Wendy app), and how to switch back.
 - [Live chart](docs/LIVE_CHART.md): the demo's accuracy chart and publishing runs to Hugging Face.
 - [GPU VLM grab-point service](docs/GPU_VLM.md): Qwen2.5-VL server on the cloud L4 VM, stdlib client and CLI.
 - [Pitch architecture figure](docs/pitch/README.md): offline interactive isometric diagram for the demo pitch.
@@ -38,7 +40,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   `bench.py` is the tap bench core (tablet frame, correctors, trial log); `bench_sim.py` simulates it;
   `bench_fit.py` fits the simulator from real logs; `bench_app.py` connects the loop to the tablet
   app (`AppClient`, `run_app_trial`). `dobot.py` drives the Dobot Magician for the tap bench
-  (`DobotArm.tap(x_mm, y_mm)`); `vlm_grab.py` is the stdlib client for the GPU VLM service.
+  (`DobotArm.tap(x_mm, y_mm)`); `remote_dobot.py` drives it through the Jetson service in
+  `jetson/dobot_service/`; `vlm_grab.py` is the stdlib client for the GPU VLM service.
 - `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
   `--yes`), `dobot_grid_test.py` (arm-only hover/draw grid test; moves only with `--yes`),
   `tablet_probe.py` (the arm finds the iPad's glass height, docs/DOBOT.md),
