@@ -8,12 +8,16 @@ Standard library only. The page polls /trials.csv about twice a second and redra
 re-read on every request, so it follows the tap bench as it writes (docs/LIVE_CHART.md).
 It also serves the tablet app's own log (/taps.csv), its object list (/objects.json) and the
 object pictures (/images/<file>), so the page can show which object each trial was about.
+/api/pause backs the page's "Pause for Bump" button: GET reads the tap bench's pause state, POST
+{"action": "pause" | "resume"} changes it, from this laptop only (benelux_hack.bump_pause).
 The port comes from --port, else CHART_PORT in the environment or .env, else 8050.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import json
 import sys
 import webbrowser
 from http import HTTPStatus
@@ -22,7 +26,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from benelux_hack import config  # noqa: E402
+from benelux_hack import bump_pause, config  # noqa: E402
 from benelux_hack.bench import DEFAULT_LOG  # noqa: E402
 
 PAGE = config.REPO_ROOT / "chart" / "index.html"
@@ -36,6 +40,15 @@ IMAGE_TYPES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+MAX_POST_BYTES = 256  # {"action": "resume"} is 20 bytes
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
 
 
 def make_server(
@@ -45,11 +58,14 @@ def make_server(
     page: Path = PAGE,
     taps_path: Path = TAPS_LOG,
     app_dir: Path = APP_DIR,
+    pause_path: Path | None = None,
 ) -> ThreadingHTTPServer:
     """An HTTP server for the chart page (/), the tap log (/trials.csv) and, from the tablet app,
-    its log (/taps.csv), object list (/objects.json) and pictures (/images/<file>). Port 0 picks
-    one."""
+    its log (/taps.csv), object list (/objects.json) and pictures (/images/<file>), plus the tap
+    bench's pause state (/api/pause, the file next to `csv_path` unless `pause_path` is given).
+    Port 0 picks one."""
     images = app_dir / "static" / "images"
+    pause_file = pause_path or bump_pause.default_path(csv_path)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
@@ -62,6 +78,17 @@ def make_server(
                 self._send_file(taps_path, "text/csv; charset=utf-8")
             elif path == "/objects.json":
                 self._send_file(app_dir / "objects.json", "application/json")
+            elif path == "/api/pause":
+                try:
+                    status = bump_pause.read_status(pause_file)
+                except (OSError, ValueError) as error:
+                    self._send_json(
+                        {"ok": False, "message": f"pause file unreadable: {error}"},
+                        HTTPStatus.CONFLICT,
+                    )
+                    return
+                control = _is_loopback(self.client_address[0])
+                self._send_json({"ok": True, "control": control, **status.to_json()})
             elif path.startswith("/images/"):
                 # Only a plain file name with a picture extension: no folders, no "..", no drive.
                 name = path.removeprefix("/images/")
@@ -73,9 +100,61 @@ def make_server(
             else:
                 self.send_error(
                     HTTPStatus.NOT_FOUND,
-                    "Not found: the chart serves /, /trials.csv, /taps.csv, /objects.json "
-                    "and /images/<file>",
+                    "Not found: the chart serves /, /trials.csv, /taps.csv, /objects.json, "
+                    "/images/<file> and /api/pause",
                 )
+
+        def do_POST(self) -> None:  # noqa: N802
+            if urlsplit(self.path).path != "/api/pause":
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            refusal = self._refuse_post()
+            if refusal is not None:
+                self._send_json({"ok": False, "message": refusal[1]}, refusal[0])
+                return
+            length = int(self.headers["Content-Length"])
+            try:
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
+                status = bump_pause.request(pause_file, body.get("action"))
+            except LookupError as error:
+                self._send_json({"ok": False, "message": str(error)}, HTTPStatus.CONFLICT)
+                return
+            except (ValueError, OSError) as error:
+                self._send_json({"ok": False, "message": str(error)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "control": True, **status.to_json()})
+
+        def _refuse_post(self) -> tuple[HTTPStatus, str] | None:
+            """Only this laptop's own chart page may pause or resume the arm: loopback client,
+            loopback Host (no DNS rebinding), same Origin, JSON, a small body."""
+            if not _is_loopback(self.client_address[0]):
+                return HTTPStatus.FORBIDDEN, "pause and resume only from the chart laptop"
+            host = (self.headers.get("Host") or "").strip().lower()
+            if urlsplit(f"//{host}").hostname not in LOOPBACK_HOSTS:
+                return HTTPStatus.FORBIDDEN, "Host must be localhost"
+            origin = self.headers.get("Origin")
+            if origin is not None and urlsplit(origin).netloc.lower() != host:
+                return HTTPStatus.FORBIDDEN, "cross-origin POST refused"
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json"
+            raw_len = self.headers.get("Content-Length") or ""
+            if not (raw_len.isascii() and raw_len.isdigit()):  # "²" is a digit to isdigit()
+                return HTTPStatus.LENGTH_REQUIRED, "Content-Length required"
+            if int(raw_len) > MAX_POST_BYTES:
+                return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"body over {MAX_POST_BYTES} bytes"
+            return None
+
+        def _send_json(self, payload: dict, status: HTTPStatus = HTTPStatus.OK) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
 
         def _send_file(self, path: Path, content_type: str) -> None:
             try:
@@ -121,10 +200,23 @@ def main(argv: list[str] | None = None) -> int:
         help="address to listen on; 0.0.0.0 lets other devices on the network open the chart",
     )
     parser.add_argument("--open", action="store_true", help="open the chart in the browser")
+    parser.add_argument(
+        "--pause-file",
+        type=Path,
+        default=None,
+        help="the tap bench's pause state (default: next to --csv, as run_tap_bench.py uses)",
+    )
     args = parser.parse_args(argv)
 
     port = args.port if args.port is not None else default_port()
-    server = make_server(args.host, port, args.csv.resolve(), taps_path=args.taps.resolve())
+    pause_path = args.pause_file.resolve() if args.pause_file is not None else None
+    server = make_server(
+        args.host,
+        port,
+        args.csv.resolve(),
+        taps_path=args.taps.resolve(),
+        pause_path=pause_path,
+    )
     url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:"
     url += str(server.server_address[1]) + "/"
     print(f"Live chart: {url}  (plotting {args.csv})")

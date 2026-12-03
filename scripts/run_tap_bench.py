@@ -4,6 +4,10 @@
     python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
     python scripts/run_tap_bench.py --tapper sim --vlm --trials 12 --bump-at 6  # VLM grab points
 
+The live chart's "Pause for Bump" button pauses the run between trials, with the stylus at hover,
+so the iPad can be moved by hand; Resume carries on with the same log and corrector
+(benelux_hack.bump_pause, docs/DEMO_SCRIPT.md step 4).
+
 Each trial: POST /api/next -> target (normalised) -> mm -> corrector -> tap -> touch from the app
 -> mm -> corrector learns -> one row in results/trials.csv (same trial_id as results/taps.csv).
 `sim`: SimTablet decides where the tap lands and POSTs it to /api/tap as the page would.
@@ -13,6 +17,7 @@ Each trial: POST /api/next -> target (normalised) -> mm -> corrector -> tap -> t
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import sys
 import time
@@ -47,6 +52,7 @@ from benelux_hack.bench_app import (  # noqa: E402
     run_app_trial_with_retries,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
+from benelux_hack.bump_pause import PauseControl, default_path  # noqa: E402
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
 from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
@@ -212,8 +218,13 @@ def run(
     retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
     stats: dict[str, int] | None = None,
     corrector: Corrector | None = None,
+    pause: PauseControl | None = None,
 ) -> list[float]:
-    """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
+    """Calibrate if asked, then run the trials; returns the error (mm) of every trial.
+
+    With `pause`, a pause request from the live chart is honoured between trials (no motion);
+    its file is reset when the trials start and removed when they end, also on Ctrl+C or errors.
+    """
     if frame is None or inset_px is None:
         frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
     if args.calibrate:
@@ -234,8 +245,10 @@ def run(
     errors: list[float] = []
     last_id = None
     total_retries = 0
-    with TrialLog(args.out) as log:
+    with TrialLog(args.out) as log, pause or contextlib.nullcontext():
         for k in range(args.trials):
+            if pause is not None:
+                pause.wait_if_paused(getattr(tapper, "arm", None), simulated=tablet is not None)
             if tablet is not None and k == args.bump_at:
                 tablet.bump()
                 print("-- bump --")
@@ -406,6 +419,15 @@ def main(argv: list[str] | None = None) -> int:
         help="dobot: tablet_level.json from tablet_probe.py (tilted z plane + probed centre)",
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_LOG)
+    parser.add_argument(
+        "--pause-file",
+        type=Path,
+        default=None,
+        help="pause state shared with the live chart's Pause button (default: next to --out)",
+    )
+    parser.add_argument(
+        "--no-pause-control", action="store_true", help="ignore the live chart's Pause button"
+    )
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
     for flag, value in (
@@ -517,6 +539,10 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     run_stats: dict[str, int] = {}
+    pause: PauseControl | None = None
+    if not args.no_pause_control:
+        pause = PauseControl(args.pause_file or default_path(args.out))
+        print(f"Pause for Bump: the live chart's button pauses between trials ({pause.path})")
     try:
         if args.tapper == "sim":
             tablet = SimTablet(seed=args.seed)
@@ -530,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                 vlm_resolver=vlm_resolver,
                 stats=run_stats,
                 corrector=preloaded_corrector,
+                pause=pause,
             )
         else:
             try:
@@ -550,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
                     vlm_resolver=vlm_resolver,
                     stats=run_stats,
                     corrector=preloaded_corrector,
+                    pause=pause,
                 )
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")

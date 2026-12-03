@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import os
@@ -364,6 +365,7 @@ process.stdout.write(JSON.stringify(res));
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"node failed: {proc.stderr}"
@@ -519,3 +521,162 @@ return {
     assert res["afterCancel"] is None
     assert res["protoImgHidden"] is True
     assert res["protoImgSrc"] is None
+
+
+# -- Pause for Bump: /api/pause --------------------------------------------------------------
+
+
+@pytest.fixture
+def pause_server(tap_log):
+    from benelux_hack import bump_pause
+
+    server = load("live_chart").make_server("127.0.0.1", 0, tap_log)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server, bump_pause, bump_pause.default_path(tap_log)  # next to --csv by default
+    server.shutdown()
+    server.server_close()
+
+
+def _pause_call(server, method="GET", body=None, headers=None):
+    port = server.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    sent = {"Host": f"127.0.0.1:{port}"}
+    if body is not None:
+        sent["Content-Type"] = "application/json"
+    sent.update(headers or {})
+    payload = json.dumps(body).encode() if isinstance(body, dict) else body
+    try:
+        conn.request(method, "/api/pause", body=payload, headers=sent)
+        res = conn.getresponse()
+        return res.status, json.loads(res.read() or b"null")
+    finally:
+        conn.close()
+
+
+def test_pause_api_follows_the_bench_and_lets_the_page_pause_and_resume(pause_server):
+    server, bump_pause, path = pause_server
+    status, idle = _pause_call(server)
+    assert (status, idle["state"], idle["control"]) == (200, "idle", True)
+    assert _pause_call(server, "POST", {"action": "pause"})[0] == 409  # no bench running
+    assert not path.exists()
+
+    bump_pause.write_status(path, bump_pause.RUNNING)  # the bench started
+    status, paused = _pause_call(server, "POST", {"action": "pause"})
+    assert (status, paused["state"]) == (200, "pause_requested")
+    bump_pause.write_status(path, bump_pause.PAUSED_SAFE, "stylus at z=-85.0 mm")  # the bench
+    status, safe = _pause_call(server)
+    assert (status, safe["state"], safe["message"]) == (200, "paused_safe", "stylus at z=-85.0 mm")
+    status, resumed = _pause_call(server, "POST", {"action": "resume"})
+    assert (status, resumed["state"]) == (200, "running")
+    assert bump_pause.read_status(path).state == "running"
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "code"),
+    [
+        ({"action": "pause"}, {"Content-Type": "text/plain"}, 415),
+        ({"action": "pause"}, {"Origin": "http://evil.example"}, 403),
+        ({"action": "pause"}, {"Origin": "null"}, 403),
+        # DNS rebinding: evil.example resolving to 127.0.0.1 sends a matching Origin and Host.
+        (
+            {"action": "pause"},
+            {"Host": "evil.example:8050", "Origin": "http://evil.example:8050"},
+            403,
+        ),
+        (b'{"action": "pause", "pad": "' + b"x" * 300 + b'"}', {}, 413),
+        (b"{not json", {}, 400),
+        (b"\xff\xfe", {}, 400),
+        (b"[]", {}, 400),
+        ({"action": "paused_safe"}, {}, 400),  # the page can never claim "safe"
+        ({}, {}, 400),
+    ],
+)
+def test_pause_api_refuses_unsafe_or_malformed_posts(pause_server, body, headers, code):
+    server, bump_pause, path = pause_server
+    bump_pause.write_status(path, bump_pause.RUNNING)
+    if isinstance(body, bytes):
+        headers = {"Content-Type": "application/json", **headers}
+    status, reply = _pause_call(server, "POST", body, headers)
+    assert status == code
+    assert reply["ok"] is False
+    assert bump_pause.read_status(path).state == "running"  # unchanged
+
+
+def test_pause_api_accepts_the_same_origin_page_on_localhost(pause_server):
+    server, bump_pause, path = pause_server
+    bump_pause.write_status(path, bump_pause.RUNNING)
+    port = server.server_address[1]
+    headers = {"Host": f"localhost:{port}", "Origin": f"http://localhost:{port}"}
+    status, reply = _pause_call(server, "POST", {"action": "pause"}, headers)
+    assert (status, reply["state"]) == (200, "pause_requested")
+
+
+def test_pause_api_needs_content_length_and_reports_a_bad_file(pause_server):
+    server, _, path = pause_server
+    port = server.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/api/pause", skip_host=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        assert conn.getresponse().status == 411
+    finally:
+        conn.close()
+    headers = {"Content-Type": "application/json", "Content-Length": "²"}  # isdigit() only
+    assert _pause_call(server, "POST", b"{}", headers)[0] == 411
+    path.write_bytes(b"garbage")
+    status, reply = _pause_call(server)
+    assert status == 409
+    assert "unreadable" in reply["message"]
+
+
+def test_pause_api_control_is_for_loopback_clients_only():
+    chart = load("live_chart")
+    assert chart._is_loopback("127.0.0.1")
+    assert chart._is_loopback("::1")
+    assert not chart._is_loopback("192.168.1.20")
+    assert not chart._is_loopback("not-an-ip")
+
+
+def test_pause_button_shows_the_benchs_state_and_hides_without_a_bench():
+    snippet = r"""
+const btn = __els.pauseBtn;
+const out = {};
+showPause(null);
+out.none = btn.hidden;
+showPause({ state: "idle", control: true });
+out.idle = btn.hidden;
+for (const state of ["running", "pause_requested", "paused_safe", "paused_unverified"]) {
+  showPause({ state, control: true, message: "m" });
+  out[state] = { hidden: btn.hidden, text: btn.textContent, cls: btn.className,
+    disabled: btn.disabled };
+}
+showPause({ state: "running", control: false });
+out.remote = { disabled: btn.disabled, title: btn.title };
+out.pauseUrl = PAUSE_URL;
+return out;
+"""
+    res = _run_chart_js("", snippet)
+    assert res["none"] is True
+    assert res["idle"] is True  # no bench running: no button
+    assert res["running"] == {
+        "hidden": False,
+        "text": "Pause for Bump",
+        "cls": "pause-btn",
+        "disabled": False,
+    }
+    assert res["pause_requested"]["text"] == "Pausing after current tap…"
+    assert res["pause_requested"]["cls"] == "pause-btn pausing"
+    assert res["paused_safe"]["text"] == "PAUSED AT HOVER — SAFE TO MOVE IPAD — Click to Resume"
+    assert res["paused_safe"]["cls"] == "pause-btn safe"
+    assert "NOT VERIFIED SAFE" in res["paused_unverified"]["text"]
+    assert res["paused_unverified"]["cls"] == "pause-btn unverified"
+    assert res["remote"]["disabled"] is True
+    assert "laptop running the chart" in res["remote"]["title"]
+    assert res["pauseUrl"] == "api/pause"
+
+
+def test_pause_button_is_off_on_a_static_copy_of_the_chart():
+    res = _run_chart_js("?csv=https://example.org/trials.csv", "return { url: PAUSE_URL };")
+    assert res["url"] is None
