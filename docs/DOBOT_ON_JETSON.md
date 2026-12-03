@@ -194,9 +194,12 @@ token is configured):
 2. **Measure `DOBOT_TABLET_Z`:** lay the tablet flat, lower the stylus onto the glass by hand (as in
    [DOBOT.md](DOBOT.md)), and read the pose: `curl.exe http://<host>:8070/pose`. A new tablet height
    means deploying again (step 2 above) before running the approach check or tapping.
-3. **Approach check before the first tap:** send `POST /move` to
-   `{"x": 220, "y": 0, "z": DOBOT_TABLET_Z + 3}` (substitute the measured number). The stylus should
-   stop just above the glass, not touching. Then send `POST /stop`.
+3. **Approach check before the first tap:** first lift the stylus straight up clear of the glass
+   (inside the workspace box, to hover height `DOBOT_TABLET_Z + 15`, either by hand with the unlock
+   button or with a vertical `POST /move` at the current `x, y`). Then move sideways at hover height
+   with `POST /move` to `{"x": 220, "y": 0, "z": DOBOT_TABLET_Z + 15}`, and descend straight down
+   with `POST /move` to `{"x": 220, "y": 0, "z": DOBOT_TABLET_Z + 3}` (substitute the measured
+   number). The stylus should stop just above the glass, not touching. Then send `POST /stop`.
 
 ## Safety
 
