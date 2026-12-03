@@ -30,3 +30,10 @@ def test_tap_is_saved_with_error(server):
 
     rows = client.get("/api/taps").get_json()
     assert len(rows) == 1 and rows[0]["object"] == "mug"
+
+
+def test_tap_before_first_target_is_valid_json(server):
+    client = server.app.test_client()
+    reply = client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
+    assert reply.get_json() == {"ok": True, "error": None}
+    assert len(client.get("/api/taps").get_json()) == 1

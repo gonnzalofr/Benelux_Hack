@@ -106,10 +106,14 @@ def tap():
     touch = data["touch"]
     # A tap might arrive for an old trial; it is still saved, against the current target.
     # TODO (server owner): keep a history of targets so old trial_ids use their own target.
-    target = current["target"] or {"x": math.nan, "y": math.nan}
-    dx = touch["x"] - target["x"]
-    dy = touch["y"] - target["y"]
-    dist = math.hypot(dx, dy)
+    target = current["target"] or {"x": None, "y": None}
+    if current["target"] is None:
+        # No target shown yet (trial 0): save the touch, but there is no error to compute.
+        dx = dy = dist = None
+    else:
+        dx = touch["x"] - target["x"]
+        dy = touch["y"] - target["y"]
+        dist = math.hypot(dx, dy)
     touch_px = data.get("touch_px", {})
     screen_px = data.get("screen_px", {})
     save_tap(
@@ -120,9 +124,9 @@ def tap():
             "target_y": target["y"],
             "touch_x": touch["x"],
             "touch_y": touch["y"],
-            "dx": round(dx, 5),
-            "dy": round(dy, 5),
-            "dist": round(dist, 5),
+            "dx": None if dx is None else round(dx, 5),
+            "dy": None if dy is None else round(dy, 5),
+            "dist": None if dist is None else round(dist, 5),
             "touch_px_x": touch_px.get("x"),
             "touch_px_y": touch_px.get("y"),
             "screen_w": screen_px.get("w"),
@@ -130,7 +134,8 @@ def tap():
             "server_time": datetime.now().astimezone().isoformat(),
         }
     )
-    return jsonify({"ok": True, "error": {"dx": dx, "dy": dy, "dist": dist}})
+    error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}
+    return jsonify({"ok": True, "error": error})
 
 
 @app.get("/api/taps")
@@ -138,7 +143,7 @@ def taps():
     """All saved taps (optionally only trials after ?since=TRIAL_ID)."""
     if not TAPS_FILE.exists():
         return jsonify([])
-    since = request.args.get("since", type=int, default=0)
+    since = request.args.get("since", type=int, default=-1)
     with TAPS_FILE.open(newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
     return jsonify(rows)

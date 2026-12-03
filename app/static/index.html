@@ -60,6 +60,11 @@
       try {
         const res = await fetch("/api/current");
         const data = await res.json();
+        // Finger mode and nothing shown yet: ask the server for the first target.
+        if (data.trial_id === 0 && $("fingerMode").checked) {
+          await fetch("/api/next", { method: "POST" });
+          return;
+        }
         if (data.trial_id !== trial.trial_id) { trial = data; draw(); }
         $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "");
       } catch (e) {
@@ -91,7 +96,9 @@
         }),
       });
       const reply = await res.json();
-      $("status").textContent = "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen";
+      $("status").textContent = reply.error
+        ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
+        : "tap saved (no target yet)";
 
       if ($("fingerMode").checked) {
         setTimeout(async () => { await fetch("/api/next", { method: "POST" }); poll(); }, 800);

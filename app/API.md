@@ -52,6 +52,7 @@ Reply:
 {"ok": true, "error": {"dx": 0.02, "dy": -0.01, "dist": 0.0224}}
 ```
 `error` = touch minus target, in normalised units. A tap with an old `trial_id` is still saved.
+If no target is shown yet (`trial_id` 0), the tap is saved with empty error columns and `error` is `null`.
 
 ### `GET /api/taps`
 All saved taps as a JSON list, newest last. Optional `?since=TRIAL_ID` returns only later trials.
