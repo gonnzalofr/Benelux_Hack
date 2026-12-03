@@ -342,6 +342,8 @@ def test_cli_exits_cleanly_on_dobot_and_workspace_errors(
         def tap(self, x, y):
             raise error
 
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("TABLET_PPI", raising=False)
     monkeypatch.setattr(script, "AppClient", lambda url: client)
     monkeypatch.setattr(dobot_mod, "DobotArm", FakeArm)
     rc = script.main(
@@ -360,3 +362,42 @@ def test_cli_exits_cleanly_on_dobot_and_workspace_errors(
     assert rc == 1
     assert exited_with == [type(error)]
     assert f"Stopped: {error}" in capsys.readouterr().out
+
+
+def test_dobot_guess_is_the_ipad_and_sim_keeps_its_tablet(monkeypatch):
+    script = _load_run_tap_bench()
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    assert frame.size_px == (2360, 1640)
+    assert inset_px * 25.4 / 264 == pytest.approx(19.0)
+    frame, inset_px = script.frame_guess("sim")
+    assert frame == nominal_frame()
+    assert inset_px == 100.0
+
+
+def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch):
+    from benelux_hack.dobot import DobotArm, TabletSetup
+
+    script = _load_run_tap_bench()
+    arm = DobotArm(port="FAKE", tablet=TabletSetup(surface_z=-50.0))
+
+    # Default iPad 11" (264 ppi) passes preflight cleanly.
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    script.check_calibration_plan(frame, inset_px, arm)
+
+    # Low TABLET_PPI pushes near corners below x=150: refused before any tap or app trial.
+    monkeypatch.setenv("TABLET_PPI", "233.9")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(WorkspaceError):
+        script.check_calibration_plan(frame, inset_px, arm)
+
+    # Huge TABLET_PPI typo (e.g. 2640) makes inset >= h/2: refused instead of inverted taps.
+    monkeypatch.setenv("TABLET_PPI", "2640")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(ValueError, match="inset"):
+        script.check_calibration_plan(frame, inset_px, arm)
+    # main() also rejects it before contacting the server or opening the arm.
+    assert (
+        script.main(["--tapper", "dobot", "--calibrate", "--yes", "--server", "http://unused"]) == 1
+    )

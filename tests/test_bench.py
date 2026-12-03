@@ -1,9 +1,12 @@
 import csv
+import math
 import random
 
 import pytest
 
 from benelux_hack.bench import (
+    CALIBRATION_INSET_MM,
+    IPAD_11,
     LOG_COLUMNS,
     Affine,
     AffineCorrector,
@@ -14,9 +17,11 @@ from benelux_hack.bench import (
     TrialLog,
     calibrate,
     distance,
+    real_tablet,
     run_trial,
 )
 from benelux_hack.bench_sim import CENTRE_MM, SimTablet, nominal_frame
+from benelux_hack.dobot import Workspace, WorkspaceError
 
 RECOVERY_TAPS = 5  # the affine corrector is back under 1 mm this many taps after a bump
 
@@ -251,3 +256,90 @@ def test_affine_corrector_singular_matrix_falls_back_to_target():
 
     corrector.theta_x[:] = [-corrector.scale * (1.0 - 1e-7), 0.0, 5.0]  # |det| < 1e-6
     assert corrector.command(target) == target
+
+
+def test_ipad_geometry():
+    assert IPAD_11.mm_per_px == pytest.approx(25.4 / 264)
+    assert IPAD_11.size_mm == pytest.approx((227.1, 157.8), abs=0.05)
+    frame = IPAD_11.frame()
+    w, h = frame.size_px
+    assert frame.to_mm((w / 2, h / 2)) == pytest.approx((220.0, 0.0))
+    # Screen top (y px = 0) is away from the arm, screen right is arm -y.
+    assert frame.to_mm((0.0, 0.0)) == pytest.approx((220.0 + 157.8 / 2, 227.1 / 2), abs=0.05)
+
+
+def test_ipad_calibration_corners_are_inside_the_dobot_workspace():
+    frame = IPAD_11.frame()
+    workspace = Workspace()
+    corners = [frame.to_mm(p) for p in frame.corners_px(IPAD_11.px(CALIBRATION_INSET_MM))]
+    for x, y in corners:
+        workspace.check(x, y, 0.0, z_floor=-80.0)
+    # Without the inset, both the far corners (reach 320 > 310 mm) and the near corners
+    # (x = 141 < 150 mm) fall outside the workspace: the inset is load-bearing for both.
+    raw_corners = [frame.to_mm(p) for p in frame.corners_px()]
+    for x, y in raw_corners[:2]:  # top-left and top-right (far corners)
+        with pytest.raises(WorkspaceError, match="reach"):
+            workspace.check(x, y, 0.0, z_floor=-80.0)
+    for x, y in raw_corners[2:]:  # bottom-right and bottom-left (near corners)
+        with pytest.raises(WorkspaceError, match="x="):
+            workspace.check(x, y, 0.0, z_floor=-80.0)
+
+
+def test_ipad_calibration_fits_offset_rotation_and_scale():
+    guess = IPAD_11.frame()
+    # Real tablet shifted by (8, -6) mm, rotated 3 deg, 1.5% scale error.
+    angle = math.radians(3.0)
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    scale = 1.015
+    cx, cy = CENTRE_MM
+
+    def real_touch_px(cmd_mm):
+        dx, dy = cmd_mm[0] - cx - 8.0, cmd_mm[1] - cy + 6.0
+        local = (cx + (cos_a * dx + sin_a * dy) / scale, cy + (-sin_a * dx + cos_a * dy) / scale)
+        return guess.to_px(local)
+
+    fitted = calibrate(real_touch_px, guess, inset_px=IPAD_11.px(CALIBRATION_INSET_MM))
+    for test_cmd in ((180.0, -50.0), (220.0, 0.0), (265.0, 60.0)):
+        assert fitted.to_mm(real_touch_px(test_cmd)) == pytest.approx(test_cmd, abs=1e-6)
+
+
+def test_corners_px_and_tablet_geometry_reject_invalid_values():
+    frame = IPAD_11.frame()
+    with pytest.raises(ValueError, match="inset"):
+        frame.corners_px(-1.0)
+    with pytest.raises(ValueError, match="inset"):
+        frame.corners_px(frame.size_px[1] / 2)  # collapses opposite edges
+    with pytest.raises(ValueError, match="inset"):
+        frame.corners_px(float("nan"))
+
+    from benelux_hack.bench import TabletGeometry
+
+    with pytest.raises(ValueError, match="size"):
+        TabletGeometry((0, 100), 0.1)
+    with pytest.raises(ValueError, match="pitch"):
+        TabletGeometry((100, 100), 0.0)
+    with pytest.raises(ValueError, match="pitch"):
+        TabletGeometry((100, 100), float("inf"))
+
+
+def test_real_tablet_reads_tablet_ppi(monkeypatch, tmp_path):
+    from benelux_hack import config
+
+    # Point config at a missing .env so this laptop's .env never leaks into the test.
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("TABLET_PPI", raising=False)
+    assert real_tablet() == IPAD_11
+    monkeypatch.setenv("TABLET_PPI", "132")
+    tablet = real_tablet()
+    assert tablet.size_px == IPAD_11.size_px
+    assert tablet.mm_per_px == pytest.approx(25.4 / 132)
+    for bad, pattern in (
+        ("lots", "TABLET_PPI"),
+        ("-1", "ppi"),
+        ("0", "ppi"),
+        ("nan", "ppi"),
+        ("inf", "ppi"),
+    ):
+        monkeypatch.setenv("TABLET_PPI", bad)
+        with pytest.raises(ValueError, match=pattern):
+            real_tablet()

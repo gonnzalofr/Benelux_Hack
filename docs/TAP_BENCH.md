@@ -33,7 +33,11 @@ the tap is done, so a chart can re-read the file live.
     `AffineCorrector` (fast correction) and `MapCorrector` (fast + slow correction, the one to use;
     both below). `ResidualMap` is the grid the slow correction learns.
   - `TrialLog` writes `results/trials.csv`; `run_trial()` is one tap: command, tap, learn, log.
-- `src/benelux_hack/bench_sim.py`: `SimTablet`, a 10.1" tablet (1920 x 1200 px, 218 x 136 mm)
+  - `TabletGeometry`: a screen's pixel grid and pitch, and `.frame()` for the guess of where it
+    sits (centred at `TABLET_CENTRE_MM` = 220 mm in front of the base). `IPAD_11` is the demo
+    tablet; `real_tablet()` is that iPad with `TABLET_PPI` from env or `.env` if set.
+- `src/benelux_hack/bench_sim.py`: `SimTablet`, a 10.1" tablet (1920 x 1200 px, 218 x 136 mm;
+  the real bench uses the iPad, see below, the simulator keeps this one so its numbers stay put)
   centred 220 mm in front of a Dobot-sized arm. A tap lands at the command plus a mounting error
   (3.6 mm offset, 1.5 deg rotation, 1 % scale), the arm's own position-dependent error (a smooth
   field of about 1 mm fixed in the arm frame, from link-length and base-gear errors; a bump does not
@@ -177,9 +181,20 @@ pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever un
   when trial ids jump).
 - Open the page full screen and keep it that way: the touch is normalised by the browser viewport,
   so showing or hiding the address bar changes the mapping. Calibrate after the last layout change.
-- The tablet must be roughly where the frame guess puts it (`bench_sim.nominal_frame`: a
-  1920 x 1200, 218 x 136 mm screen centred 220 mm in front of the base, top edge away from the arm)
-  so the corner taps land on the screen; `--calibrate` then fits the real pose.
+- The tablet must be roughly where the frame guess puts it so the corner taps land on the screen;
+  `--calibrate` then fits the real pose. **What the real path assumes** (`--tapper dobot`,
+  `bench.real_tablet()`): an iPad (A16) 11-inch, 2360 x 1640 px at 264 ppi (0.0962 mm/px, a
+  227.1 x 157.8 mm screen), flat, landscape, centred 220 mm in front of the base, screen top away
+  from the arm. Set `TABLET_PPI` in `.env` for another density (the pixel grid stays 2360 x 1640;
+  the app reports normalised touches, so only the mm size matters). `--tapper sim` keeps the
+  simulator's 10.1" tablet.
+- The calibration corners are 19 mm in from each edge (`CALIBRATION_INSET_MM`): at x 160-280 mm,
+  y +-94.5 mm, reach <= 296 mm, inside the Dobot's workspace box (x 150-300, |y| <= 150) and radial
+  reach limit (reach <= 310 mm). App targets must satisfy both limits: on the iPad, the near edge is
+  at x = 141 mm (the strip within ~9 mm of the edge nearest the arm is below x = 150), and the two
+  far corners sit at (298.9, +-113.5) mm with reach 320 mm > 310 mm (clipping ~31 mm along the top
+  edge and ~10 mm down each side edge, with only ~1 mm margin to x = 300). Keep app targets well
+  inside both the near edge and the far corners.
 
 Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
 
