@@ -49,7 +49,8 @@ app sees no GPU at all:
 ```
 
 `wendy project entitlements add gpu` adds it for you. WendyOS is on JetPack 7.2 (CUDA 13), so pick
-PyTorch wheels or base images built for JetPack 7.2 or later.
+PyTorch wheels or base images built for JetPack 7.2. A build for a newer JetPack or CUDA can need
+driver features 7.2 lacks: check `wendy device info` for the installed version first.
 
 ## Training goes elsewhere
 
