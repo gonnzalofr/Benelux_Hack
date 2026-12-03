@@ -22,6 +22,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shlex
 import statistics
 import subprocess
@@ -427,6 +428,20 @@ def check_app_and_screen(
     return base_url
 
 
+def _quote_shell_arg(value: str, *, windows: bool | None = None) -> str:
+    """Quote a CLI argument safely across POSIX shells, PowerShell, and Windows cmd.exe."""
+    if shlex.quote(value) == value:
+        return value
+    # Plain IPv6 URLs like http://[::1]:5000 contain no $, `, \, ", %, or whitespace, so double
+    # quotes work identically in bash/zsh, PowerShell, and Windows cmd.exe.
+    if re.fullmatch(r"[A-Za-z0-9._:/\-\[\]]+", value):
+        return f'"{value}"'
+    is_win = (os.name == "nt") if windows is None else windows
+    if is_win:
+        return f'"{value.replace(chr(34), chr(92) + chr(34))}"'
+    return shlex.quote(value)
+
+
 def format_demo_commands(
     *,
     jump_mm: float = DEFAULT_JUMP_MM,
@@ -441,7 +456,7 @@ def format_demo_commands(
     """
     port = _chart_port() if chart_port is None else chart_port
     jump = f"{jump_mm:g}"
-    server_flag = f" --server {shlex.quote(server_url)}" if server_url else ""
+    server_flag = f" --server {_quote_shell_arg(server_url)}" if server_url else ""
     lines = [
         f"Friday Demo v1 commands (--corrector affine, matching --jump-mm {jump} & ?bump={jump}):",
         "  1. Tablet app (if not running):",
@@ -453,8 +468,9 @@ def format_demo_commands(
         "     approach check, clear workspace, and iPad fullscreen with finger mode off):",
         f"     python scripts/run_tap_bench.py --tapper dobot --corrector affine "
         f"--jump-mm {jump} --trials {trials} --calibrate{server_flag}",
-        "  4. Sim backup on the tablet app (zero hardware; overwrites results/trials.csv —",
-        "     use `python scripts/demo_preflight.py --rehearse` for an isolated offline check):",
+        "  4. Sim backup on the tablet app (zero hardware; advances app trials, appends to",
+        "     results/taps.csv, and overwrites results/trials.csv — use",
+        "     `python scripts/demo_preflight.py --rehearse` to preserve live results):",
         f"     python scripts/run_tap_bench.py --tapper sim --corrector affine "
         f"--jump-mm {jump} --trials 60 --bump-at 30{server_flag}",
     ]
@@ -664,6 +680,36 @@ def _load_app_server_module(taps_file: Path, board_file: Path) -> Any:
     return module
 
 
+def _cleanup_rehearsal_proc(proc: subprocess.Popen[str]) -> None:
+    """Terminate/reap a rehearsal child process and close its pipes without raising."""
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError as error:
+                print(f"WARN  could not terminate rehearsal child: {error}")
+            try:
+                proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError as error:
+                    print(f"WARN  could not kill rehearsal child: {error}")
+                try:
+                    proc.communicate(timeout=5.0)
+                except (subprocess.TimeoutExpired, OSError) as error:
+                    print(f"WARN  rehearsal child did not exit cleanly: {error}")
+            except OSError as error:
+                print(f"WARN  could not reap rehearsal child: {error}")
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 def run_rehearsal(
     *,
     trials: int = REHEARSE_TRIALS,
@@ -789,18 +835,7 @@ def run_rehearsal(
                 return 130
             finally:
                 if proc is not None:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.communicate(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.communicate(timeout=5.0)
-                    else:
-                        if proc.stdout is not None:
-                            proc.stdout.close()
-                        if proc.stderr is not None:
-                            proc.stderr.close()
+                    _cleanup_rehearsal_proc(proc)
         finally:
             try:
                 if server_started:

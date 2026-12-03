@@ -413,13 +413,23 @@ def test_rehearse_end_to_end_offline_leaves_no_repo_artifacts(capsys):
     assert after == before
 
 
-def test_rehearsal_strips_proxy_env_and_closes_server_if_proc_cleanup_fails(monkeypatch):
+def test_rehearsal_strips_proxy_env_and_preserves_exit_code_if_proc_cleanup_fails(
+    monkeypatch, capsys
+):
     pytest.importorskip("flask")
     import subprocess
 
     preflight_mod = load_preflight()
     captured_env: dict[str, str] = {}
     server_events: list[str] = []
+    closed_pipes: list[str] = []
+
+    class FakePipe:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed_pipes.append(self.name)
 
     class FakeHttp:
         server_port = 54321
@@ -433,42 +443,74 @@ def test_rehearsal_strips_proxy_env_and_closes_server_if_proc_cleanup_fails(monk
         def server_close(self) -> None:
             server_events.append("close")
 
-    class FailingTerminateProc:
-        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
-            captured_env.update(kwargs["env"])
-            self.returncode = None
-            self.stdout = None
-            self.stderr = None
+    def _make_failing_proc(first_exc: BaseException):
+        class FailingTerminateProc:
+            def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+                captured_env.update(kwargs["env"])
+                self.returncode = None
+                self.stdout = FakePipe("stdout")
+                self.stderr = FakePipe("stderr")
+                self._calls = 0
 
-        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
-            raise subprocess.TimeoutExpired(cmd=["sim"], timeout=timeout or 1.0)
+            def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                self._calls += 1
+                if self._calls == 1:
+                    raise first_exc
+                return ("", "")
 
-        def poll(self) -> int | None:
-            return None
+            def poll(self) -> int | None:
+                return None
 
-        def terminate(self) -> None:
-            raise OSError("cannot terminate child")
+            def terminate(self) -> None:
+                raise OSError("cannot terminate child")
+
+        return FailingTerminateProc
 
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
     monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
     monkeypatch.setattr("werkzeug.serving.make_server", lambda *_a, **_kw: FakeHttp())
     monkeypatch.setattr(preflight_mod, "_wait_server_ready", lambda _url: None)
-    monkeypatch.setattr(preflight_mod.subprocess, "Popen", FailingTerminateProc)
 
-    with pytest.raises(OSError, match="cannot terminate child"):
-        preflight_mod.run_rehearsal(timeout_s=0.1)
-
+    # Timeout + terminate OSError must still return 1, close pipes, and shut down the server.
+    monkeypatch.setattr(
+        preflight_mod.subprocess,
+        "Popen",
+        _make_failing_proc(subprocess.TimeoutExpired(cmd=["sim"], timeout=0.1)),
+    )
+    rc_timeout = preflight_mod.run_rehearsal(timeout_s=0.1)
+    out_timeout = capsys.readouterr().out
+    assert rc_timeout == 1
+    assert "cannot terminate child" in out_timeout
     assert not any(k.lower() in {"http_proxy", "https_proxy", "all_proxy"} for k in captured_env)
     assert "127.0.0.1" in captured_env.get("NO_PROXY", "")
+    assert closed_pipes == ["stdout", "stderr"]
+    assert server_events == ["shutdown", "close"]
+
+    # Ctrl+C + terminate OSError must preserve exit code 130, close pipes, and shut down server.
+    server_events.clear()
+    closed_pipes.clear()
+    monkeypatch.setattr(preflight_mod.subprocess, "Popen", _make_failing_proc(KeyboardInterrupt()))
+    rc_interrupt = preflight_mod.run_rehearsal(timeout_s=0.1)
+    capsys.readouterr()
+    assert rc_interrupt == 130
+    assert closed_pipes == ["stdout", "stderr"]
     assert server_events == ["shutdown", "close"]
 
 
-def test_format_demo_commands_distinguishes_live_sim_backup_from_rehearse():
+def test_format_demo_commands_distinguishes_live_sim_backup_and_quotes_ipv6_for_all_shells():
     preflight_mod = load_preflight()
     text = preflight_mod.format_demo_commands(
         jump_mm=2.0, trials=40, chart_port=8050, server_url="http://127.0.0.1:5000"
     )
     assert "--server http://127.0.0.1:5000" in text
+    assert "results/taps.csv" in text
     assert "results/trials.csv" in text
     assert "--rehearse" in text
+
+    # IPv6 URLs must use double quotes (safe in bash/zsh, PowerShell, and Windows cmd.exe).
+    ipv6_text = preflight_mod.format_demo_commands(
+        jump_mm=2.0, trials=40, chart_port=8050, server_url="http://[::1]:5000"
+    )
+    assert '--server "http://[::1]:5000"' in ipv6_text
+    assert "'http://[::1]:5000'" not in ipv6_text

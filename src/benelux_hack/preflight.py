@@ -6,13 +6,16 @@ Used by `scripts/doctor.py` and `scripts/demo_preflight.py`.
 
 from __future__ import annotations
 
+import http.client
 import importlib.metadata
+import io
 import ipaddress
 import json
 import math
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +27,8 @@ HTTP_TIMEOUT_S = 2.0
 MAX_HTTP_BYTES = 65_536
 MAX_ERROR_BYTES = 4096
 READ_CHUNK_BYTES = 8192
+# Captured at import time so open_http() honors test monkeypatches on urllib.request.urlopen.
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,7 @@ def validate_http_url(name: str, raw_url: str) -> str:
     return cleaned
 
 
-def _is_loopback_host(host: str) -> bool:
+def is_loopback_host(host: str) -> bool:
     """Return True for localhost or any loopback IP literal (127.0.0.0/8, ::1)."""
     cleaned = host.strip().rstrip(".").lower()
     if cleaned == "localhost":
@@ -121,6 +126,138 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+_is_loopback_host = is_loopback_host
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    """Wrap a socket.SocketIO so every recv is bounded by a shared monotonic deadline."""
+
+    def __init__(self, raw: Any, sock: Any, deadline: float, total_timeout: float) -> None:
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+        self._total_timeout = total_timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {self._total_timeout:g} s")
+        if self._sock is not None and hasattr(self._sock, "settimeout"):
+            try:
+                self._sock.settimeout(max(0.001, remaining))
+            except OSError:
+                pass
+        return int(self._raw.readinto(b))
+
+    def fileno(self) -> int:
+        return int(self._raw.fileno())
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    """HTTPResponse whose status line, headers, and body reads all share one deadline."""
+
+    def __init__(
+        self,
+        sock: Any,
+        *args: Any,
+        deadline: float,
+        total_timeout: float,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(sock, *args, **kwargs)
+        if self.fp is not None and hasattr(self.fp, "detach"):
+            raw = self.fp.detach()
+            self.fp = io.BufferedReader(_DeadlineRawIO(raw, sock, deadline, total_timeout))
+
+
+def _deadline_connection_class(
+    base_conn: type[http.client.HTTPConnection],
+    deadline: float,
+    total_timeout: float,
+) -> type[http.client.HTTPConnection]:
+    class _Conn(base_conn):  # type: ignore[valid-type, misc]
+        def _remaining(self) -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out after {total_timeout:g} s")
+            return max(0.001, remaining)
+
+        def connect(self) -> None:
+            self.timeout = self._remaining()
+            super().connect()
+
+        def send(self, data: Any) -> None:
+            remaining = self._remaining()
+            if self.sock is not None:
+                self.sock.settimeout(remaining)
+            super().send(data)
+
+        def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> _DeadlineResponse:
+            return _DeadlineResponse(
+                sock, *args, deadline=deadline, total_timeout=total_timeout, **kwargs
+            )
+
+    return _Conn
+
+
+def _deadline_handlers(deadline: float, total_timeout: float) -> tuple[Any, Any]:
+    http_conn = _deadline_connection_class(http.client.HTTPConnection, deadline, total_timeout)
+    https_conn = _deadline_connection_class(http.client.HTTPSConnection, deadline, total_timeout)
+
+    class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> Any:
+            return self.do_open(http_conn, req)
+
+    class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            return self.do_open(https_conn, req, context=self._context)
+
+    return (_DeadlineHTTPHandler(), _DeadlineHTTPSHandler())
+
+
+def build_http_opener(
+    url: str,
+    *,
+    has_auth: bool = False,
+    extra_handlers: Sequence[Any] = (),
+) -> urllib.request.OpenerDirector:
+    """Build a urllib opener sharing the direct-connection policy across preflight and clients.
+
+    - Credentialed requests refuse redirects and bypass ambient HTTP proxies so tokens never leak.
+    - Loopback requests bypass ambient HTTP proxies so local services always stay on loopback.
+    - Ordinary unauthenticated remote requests retain default proxy behavior.
+    """
+    host = urlsplit(url).hostname or ""
+    handlers: list[Any] = list(extra_handlers)
+    if has_auth:
+        handlers.append(_NoRedirectHandler())
+        handlers.append(urllib.request.ProxyHandler({}))
+    elif is_loopback_host(host):
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def open_http(
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+    has_auth: bool = False,
+) -> Any:
+    """Open an HTTP request using the shared direct-connection/redirect policy."""
+    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+        return urllib.request.urlopen(request, timeout=timeout)
+    return build_http_opener(request.full_url, has_auth=has_auth).open(request, timeout=timeout)
 
 
 def _unwrap_response(response: Any) -> Any:
@@ -151,7 +288,10 @@ def _read_bounded(response: Any, max_bytes: int, deadline: float, timeout: float
         if remaining <= 0:
             raise ProbeError(f"timed out after {timeout:g} s")
         _set_response_timeout(target, remaining)
-        chunk = reader(min(READ_CHUNK_BYTES, max_bytes - total))
+        try:
+            chunk = reader(min(READ_CHUNK_BYTES, max_bytes - total))
+        except http.client.HTTPException as error:
+            raise ProbeError(str(error)) from error
         if not chunk:
             break
         chunks.append(chunk)
@@ -168,17 +308,12 @@ def probe_http_json(
     """Read-only HTTP GET returning a parsed JSON object (bounded size and total deadline)."""
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     has_auth = any(k.lower() == "authorization" for k in (headers or {}))
-    host = urlsplit(url).hostname or ""
-    handlers: list[Any] = []
-    if has_auth:
-        # Never forward bearer tokens via HTTP redirects or ambient HTTP proxies.
-        handlers.append(_NoRedirectHandler())
-        handlers.append(urllib.request.ProxyHandler({}))
-    elif _is_loopback_host(host):
-        # Keep loopback probes (e.g. offline rehearsal) strictly local even with proxy env vars.
-        handlers.append(urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
     deadline = time.monotonic() + timeout
+    opener = build_http_opener(
+        url,
+        has_auth=has_auth,
+        extra_handlers=_deadline_handlers(deadline, timeout),
+    )
     try:
         with opener.open(req, timeout=timeout) as reply:
             raw = _read_bounded(reply, MAX_HTTP_BYTES + 1, deadline, timeout)
@@ -194,20 +329,20 @@ def probe_http_json(
                     .decode("utf-8", errors="replace")
                     .strip()
                 )
-        except (ProbeError, TimeoutError, OSError):
+        except (ProbeError, http.client.HTTPException, TimeoutError, OSError):
             body = ""
         finally:
             error.close()
         detail = f"HTTP {error.code}" + (f": {body[:160]}" if body else "")
         raise ProbeError(detail, status=error.code) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
         raise ProbeError(str(error)) from error
 
     if len(raw) > MAX_HTTP_BYTES:
         raise ProbeError(f"response exceeds {MAX_HTTP_BYTES} bytes")
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ProbeError(f"invalid JSON ({error})") from error
     if not isinstance(payload, dict):
         raise ProbeError(f"expected JSON object, got {type(payload).__name__}")

@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 from benelux_hack import config
 from benelux_hack.dobot import DobotError, Pose, WorkspaceError
+from benelux_hack.preflight import open_http
 
 # Longer than the service's own deadlines (60 s per motion, 120 s for homing), so the service
 # reports a slow motion itself instead of the client giving up first.
@@ -205,7 +206,9 @@ class RemoteDobotArm:
 
         def send() -> None:
             try:
-                with urllib.request.urlopen(request, timeout=timeout_s) as response:
+                with open_http(
+                    request, timeout=timeout_s, has_auth=self._token is not None
+                ) as response:
                     outcome["status"] = response.status
                     outcome["raw"] = response.read(MAX_RESPONSE_BYTES + 1)
             except urllib.error.HTTPError as error:

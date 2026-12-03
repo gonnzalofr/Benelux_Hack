@@ -527,3 +527,176 @@ def test_dobot_url_health_requires_ok_true(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_probe_http_json_enforces_total_deadline_on_slow_headers():
+    stop_trickle = threading.Event()
+
+    class SlowHeaderHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                self.wfile.flush()
+                for idx in range(40):
+                    if stop_trickle.is_set():
+                        break
+                    self.wfile.write(f"X-Slow-{idx}: padding\r\n".encode("ascii"))
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                self.wfile.write(b"Content-Length: 2\r\n\r\n{}")
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHeaderHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(preflight.ProbeError):
+            preflight.probe_http_json(f"http://127.0.0.1:{srv.server_port}/health", timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"slow headers exceeded total deadline ({elapsed:.2f} s)"
+    finally:
+        stop_trickle.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_probe_http_json_converts_http_framing_errors_to_probe_error(monkeypatch):
+    import http.client
+
+    class TruncatedBody:
+        def __enter__(self) -> TruncatedBody:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def read1(self, _n: int = -1) -> bytes:
+            raise http.client.IncompleteRead(b'{"partial":')
+
+        def read(self, _n: int = -1) -> bytes:
+            return self.read1(_n)
+
+        def close(self) -> None:
+            pass
+
+    # Truncated 401 error body preserves HTTP 401 status instead of escaping IncompleteRead.
+    class Fake401Opener:
+        def open(self, req: Any, timeout: float = 2.0) -> Any:
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, TruncatedBody())
+
+    monkeypatch.setattr(preflight.urllib.request, "build_opener", lambda *_args: Fake401Opener())
+    with pytest.raises(preflight.ProbeError) as err401:
+        preflight.probe_http_json("http://127.0.0.1:8070/health", timeout=2.0)
+    assert err401.value.status == 401
+
+    # Truncated 200 body converts IncompleteRead into ProbeError.
+    class Fake200Opener:
+        def open(self, _req: Any, timeout: float = 2.0) -> TruncatedBody:
+            return TruncatedBody()
+
+    monkeypatch.setattr(preflight.urllib.request, "build_opener", lambda *_args: Fake200Opener())
+    with pytest.raises(preflight.ProbeError):
+        preflight.probe_http_json("http://127.0.0.1:8070/health", timeout=2.0)
+
+
+def test_probe_http_json_converts_json_decoder_limits_to_probe_error(monkeypatch):
+    def _make_raw_server(payload_bytes: bytes):
+        class RawHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), RawHandler)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_port}"
+
+    huge_int_srv, huge_int_url = _make_raw_server(b'{"ok": true, "n": ' + b"9" * 5000 + b"}")
+    deep_srv, deep_url = _make_raw_server(b"[" * 5000 + b"]" * 5000)
+    try:
+        # Optional VLM endpoint returning a 5,000-digit integer must produce WARN, not crash.
+        _patch_env(monkeypatch, {"VLM_URL": huge_int_url})
+        rep = preflight.Reporter(quiet=True)
+        preflight.check_vlm_health(rep, timeout=2.0)
+        assert rep.failures == 0
+        assert rep.warnings == 1
+
+        with pytest.raises(preflight.ProbeError, match="invalid JSON"):
+            preflight.probe_http_json(f"{deep_url}/health", timeout=2.0)
+    finally:
+        for srv in (huge_int_srv, deep_srv):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_live_clients_share_direct_proxy_policy_with_preflight(monkeypatch):
+    from benelux_hack.bench_app import AppClient
+    from benelux_hack.dobot import DobotError
+    from benelux_hack.remote_dobot import RemoteDobotArm
+
+    app_srv, app_url, _ = _start_json_server(
+        {"/api/current": (200, {"trial_id": 1, "run_id": "r"})}
+    )
+    dobot_srv, dobot_url, _ = _start_json_server(
+        {"/health": (200, {"ok": True, "connected": False, "busy": False, "fault": None})}
+    )
+    target_srv, target_url, target_seen = _start_json_server({"/steal": (200, {"ok": True})})
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"{target_url}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redir_srv.daemon_threads = True
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    redir_url = f"http://127.0.0.1:{redir_srv.server_port}"
+
+    try:
+        # Broken ambient proxy must NOT break loopback AppClient or RemoteDobotArm calls.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        assert AppClient(app_url, http_timeout_s=2.0).current()["trial_id"] == 1
+        assert RemoteDobotArm(dobot_url, timeout_s=2.0).health()["ok"] is True
+
+        # Credentialed RemoteDobotArm must refuse redirects without forwarding the bearer token.
+        with pytest.raises(DobotError, match="redirect"):
+            RemoteDobotArm(redir_url, timeout_s=2.0, token="top-secret").health()
+        assert target_seen == []
+
+        # Ordinary non-loopback unauthenticated URLs still keep ambient proxy support.
+        seen_handlers: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            preflight.urllib.request,
+            "build_opener",
+            lambda *handlers: seen_handlers.append(handlers),
+        )
+        preflight.build_http_opener("http://192.168.1.50:5000/api/current", has_auth=False)
+        assert not any(
+            isinstance(h, preflight.urllib.request.ProxyHandler) and h.proxies == {}
+            for h in seen_handlers[-1]
+        )
+    finally:
+        for srv in (app_srv, dobot_srv, target_srv, redir_srv):
+            srv.shutdown()
+            srv.server_close()
