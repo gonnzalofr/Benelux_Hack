@@ -63,6 +63,9 @@ screen_aspect: float | None = None
 # Trials that already got their tap. One tap per trial: a quick double tap is ignored.
 tapped_trials: set[int] = set()
 
+# The photo angle of every trial, so a late tap is saved with its own trial's angle.
+trial_angles: dict[int, float] = {}
+
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
 lock = threading.Lock()
@@ -173,6 +176,7 @@ def next_trial():
             angle=angle,
             aspect=aspect if angle else None,
         )
+        trial_angles[current["trial_id"]] = angle
         return jsonify(current)
 
 
@@ -190,7 +194,7 @@ def tap():
         # Read the shared trial once, so a /api/next in the middle can't change it under us.
         target = current["target"]
         object_name = current["object"]
-        angle = current["angle"]
+        angle = trial_angles.get(trial_id, 0.0) if trial_id else 0.0  # trial 0: no photo shown
         if not trial_id or target is None:
             # trial_id 0 = the sender saw no target: save the touch, but there is no error.
             target, object_name = {"x": None, "y": None}, None

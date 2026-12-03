@@ -134,3 +134,15 @@ def test_old_taps_file_is_kept_aside_not_appended_to(server):
     assert client.post("/api/tap", json=tap).status_code == 200
     assert client.get("/api/taps").status_code == 200
     assert len(list(server.TAPS_FILE.parent.glob("taps-old-*.csv"))) == 1
+
+
+def test_a_late_tap_is_saved_with_its_own_trials_angle(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    first = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    client.post("/api/next", json={"object": "mug", "angle": 0})
+    tap = {"trial_id": first["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    client.post("/api/tap", json=tap)  # arrives after trial 2 started
+    client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
+    rows = client.get("/api/taps?since=-1").get_json()
+    assert [(r["trial_id"], float(r["angle_deg"])) for r in rows] == [("1", 90.0), ("0", 0.0)]
