@@ -45,5 +45,5 @@ wandb/
 # Downloaded simulation models (python scripts/fetch_sim_assets.py)
 third_party/
 
-# Task B tap logs
+# Tap logs (Task B app and the tap bench)
 results/
