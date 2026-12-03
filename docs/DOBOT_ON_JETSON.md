@@ -114,7 +114,7 @@ and the laptop pushes the image to the Jetson over the link it already has.
 
    Wendy builds and copies only this folder: `sync_driver.py` copies
    `src/benelux_hack/{__init__,config,dobot}.py` into `vendor/` (gitignored). Run it again after
-   changing `dobot.py` (or check with `python jetson/dobot_service/sync_driver.py --check`).
+   changing `dobot.py` (or check with `python sync_driver.py --check` from this folder).
    `--wait-ready` returns once the readiness probe (TCP port 8070) passes, and fails if the app
    crashes or times out. Expect about 45 s to build and a few seconds to deliver over USB. Ignore
    the CLI's "QEMU emulation" warning: the VM's worker is native arm64.
