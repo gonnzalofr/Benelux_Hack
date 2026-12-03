@@ -217,6 +217,7 @@ let errors = []; // error_mm per tap: how far the touch landed from the target, 
 let raw = [];    // per tap: how far it landed from where the arm was sent, i.e. the arm on its own
 let hover = null; // tap index under the pointer, for the readout
 let layout = null; // the plot's x mapping from the last draw, so hover can invert it
+let csvText = null; // the tap log as last read, to redraw only when it changed
 
 function parseCsv(text) {
   const lines = text.trim().split(/\r?\n/);
@@ -312,6 +313,7 @@ function draw() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
   $("flags").replaceChildren();
+  $("tip").hidden = true; // shown again below when the pointer is on a tap
 
   const fontPx = Math.max(12, Math.min(16, w / 80));
   const pad = { l: fontPx * 3.6, r: 18, t: fontPx * 3.4, b: fontPx * 2.4 };
@@ -401,7 +403,7 @@ function draw() {
 
   // Hover readout: a crosshair on the nearest tap, and the tooltip.
   const tip = $("tip");
-  if (hover === null || hover >= errors.length) { tip.hidden = true; return; }
+  if (hover === null || hover >= errors.length) return;
   g.strokeStyle = css("--border-strong"); g.lineWidth = 1;
   g.beginPath(); g.moveTo(Math.round(X(hover)) + .5, pad.t - 4); g.lineTo(Math.round(X(hover)) + .5, h - pad.b); g.stroke();
   g.fillStyle = css("--surface");
@@ -452,10 +454,11 @@ async function poll() {
     } else if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     } else {
-      const next = parseCsv(await res.text());
-      const fresh = next.errors;
-      if (fresh.length !== errors.length || fresh[fresh.length - 1] !== errors[errors.length - 1]) {
-        const grew = fresh.length > errors.length;
+      const text = await res.text();
+      if (text !== csvText) { // any change to the log, not just a new last row, redraws
+        csvText = text;
+        const next = parseCsv(text);
+        const grew = next.errors.length > errors.length;
         ({ errors, raw } = next);
         updateStats(grew);
         draw();
