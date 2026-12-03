@@ -274,8 +274,10 @@ class ResidualMap:
     ) -> None:
         if hi[0] <= lo[0] or hi[1] <= lo[1]:
             raise ValueError("need lo < hi on both axes")
-        if cells[0] < 1 or cells[1] < 1 or memory <= 0:
-            raise ValueError("need at least one cell per axis and memory > 0")
+        # memory >= 1: one tap adds at most 1 to a cell's weight, so the step `w / weight` in
+        # update() stays <= 1 and never overshoots the measured residual.
+        if cells[0] < 1 or cells[1] < 1 or memory < 1:
+            raise ValueError("need at least one cell per axis and memory >= 1 (taps)")
         self.lo, self.hi, self.cells, self.memory = lo, hi, cells, memory
         n = cells[0] * cells[1]
         self.values: list[list[float]] = [[0.0, 0.0] for _ in range(n)]

@@ -146,3 +146,11 @@ def test_trial_log_writes_plan_columns(tmp_path):
     assert float(rows[0]["command_x_mm"]) == 99.0
     assert float(rows[0]["error_mm"]) == pytest.approx(distance((103.0, 54.0), (100.0, 50.0)))
     assert rows[0]["time"] == "12.500"
+
+
+def test_residual_map_rejects_a_memory_shorter_than_one_tap():
+    with pytest.raises(ValueError, match="memory"):
+        ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(1, 1), memory=0.5)
+    grid = ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(1, 1), memory=1.0)
+    grid.update((5.0, 5.0), (1.0, 0.0))
+    assert grid.value((5.0, 5.0)) == pytest.approx((1.0, 0.0))  # no overshoot
