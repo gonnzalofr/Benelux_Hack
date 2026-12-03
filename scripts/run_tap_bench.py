@@ -21,8 +21,10 @@ from benelux_hack.bench import (  # noqa: E402
     DEFAULT_LOG,
     AffineCorrector,
     Corrector,
+    MapCorrector,
     MeanOffsetCorrector,
     NoCorrection,
+    ResidualMap,
     TabletFrame,
     TrialLog,
 )
@@ -59,9 +61,12 @@ class DobotTapper:
 
 
 def make_corrector(name: str, frame: TabletFrame) -> Corrector:
+    w, h = frame.size_px
+    centre = frame.to_mm((w / 2, h / 2))
+    if name == "map":
+        return MapCorrector(AffineCorrector(centre=centre), ResidualMap(*frame.bounds_mm()))
     if name == "affine":
-        w, h = frame.size_px
-        return AffineCorrector(centre=frame.to_mm((w / 2, h / 2)))
+        return AffineCorrector(centre=centre)
     if name == "offset":
         return MeanOffsetCorrector()
     return NoCorrection()
@@ -114,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tapper", choices=("sim", "dobot"), required=True)
     parser.add_argument("--server", default=default_url(), help="app URL (env APP_URL)")
     parser.add_argument("--trials", type=int, default=40)
-    parser.add_argument("--corrector", choices=("affine", "offset", "none"), default="affine")
+    parser.add_argument("--corrector", choices=("map", "affine", "offset", "none"), default="map")
     parser.add_argument("--calibrate", action="store_true", help="4-corner frame fit first")
     parser.add_argument("--bump-at", type=int, help="sim only: knock the tablet before this trial")
     parser.add_argument("--seed", type=int, default=0, help="sim only")

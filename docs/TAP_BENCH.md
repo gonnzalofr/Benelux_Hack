@@ -12,10 +12,12 @@ python scripts/sim_tap_bench.py                     # 200 taps, bump at tap 100,
 python scripts/sim_tap_bench.py --delay 0.5         # one tap every 0.5 s, to develop the live chart
 python scripts/sim_tap_bench.py --calibrate         # fit the tablet frame from 4 corner taps first
 python scripts/sim_tap_bench.py --plot curve.png    # learning-curve PNG (needs matplotlib)
+python scripts/sim_tap_bench.py --trials 600 --bump-at 300 --window 50   # the slow learning curve
 ```
 
 Other options: `--trials`, `--bump-at`, `--bump-mm`, `--bump-deg`, `--seed`, `--log` (which
-corrector goes to the CSV: `affine`, `offset` or `none`) and `--out`. `results/` is gitignored.
+corrector goes to the CSV: `map` (default), `affine`, `offset` or `none`), `--window` (mean
+error per N taps) and `--out`. `results/` is gitignored.
 
 `results/trials.csv` has the plan's columns: `trial_id, target_x_mm, target_y_mm, command_x_mm,
 command_y_mm, touch_x_mm, touch_y_mm, error_mm, time` (Unix seconds). Each row is flushed as soon as
@@ -27,15 +29,17 @@ the tap is done, so a chart can re-read the file live.
   - `TabletFrame`: tablet px <-> arm mm, an affine map. Affine is enough because the screen and
     the arm's tapping plane are both flat: the map is rotation + translation + pixel pitch + the
     axis flip. `calibrate()` taps near the 4 corners and fits it by least squares.
-  - Correctors: `NoCorrection` (baseline), `MeanOffsetCorrector` (moving average of the offset) and
-    `AffineCorrector` (the one to use, below).
+  - Correctors: `NoCorrection` (baseline), `MeanOffsetCorrector` (moving average of the offset),
+    `AffineCorrector` (fast correction) and `MapCorrector` (fast + slow correction, the one to use;
+    both below). `ResidualMap` is the grid the slow correction learns.
   - `TrialLog` writes `results/trials.csv`; `run_trial()` is one tap: command, tap, learn, log.
 - `src/benelux_hack/bench_sim.py`: `SimTablet`, a 10.1" tablet (1920 x 1200 px, 218 x 136 mm)
   centred 220 mm in front of a Dobot-sized arm. A tap lands at the command plus a mounting error
-  (3.6 mm offset, 1.5 deg rotation, 1 % scale), a smooth nonlinearity (up to 0.4 mm at the edges)
-  and Gaussian noise (0.3 mm per axis). `bump()` shifts it 4 mm in a random direction and turns it
+  (3.6 mm offset, 1.5 deg rotation, 1 % scale), the arm's own position-dependent error (a smooth
+  field of about 1 mm fixed in the arm frame, from link-length and base-gear errors; a bump does not
+  change it) and Gaussian noise (0.3 mm per axis). `bump()` shifts it 4 mm in a random direction and turns it
   1 deg. Seeded, so every run repeats.
-- `scripts/sim_tap_bench.py`: runs all three correctors on the same targets and bump, prints the
+- `scripts/sim_tap_bench.py`: runs all the correctors on the same targets and bump, prints the
   table below and logs one of them.
 
 ## The corrector
@@ -49,6 +53,44 @@ setup has moved: it resets the RLS covariance, so the next 2-3 taps re-learn the
 being averaged against the old one. Without that reset, recovery took about 27 taps at 0.95
 (13 at 0.9), averaged over 30 seeds.
 
+## Slow correction: the residual map
+
+The affine model cannot follow the arm's own error, which changes smoothly across the workspace
+(link lengths, gear eccentricity). `MapCorrector` adds a `ResidualMap`: a coarse grid (5 x 8 cells
+over the screen) of the error the affine model leaves over, bilinear between cell centres and held
+flat outside them. Each cell keeps a running mean with a memory of about 100 taps' worth of weight,
+so it improves over hundreds of taps but still follows slow drift.
+
+- **Indexed in arm coordinates** (by the command), because the error belongs to the arm. A bump
+  moves the tablet, not the arm, so the map stays valid and is kept when the affine part resets.
+- **Learning is split:** the affine part learns from the touch with the map's error taken out; the
+  map learns what the affine prediction leaves over. The map only learns once the affine part has
+  settled (10 taps after a start or a bump), so a bump's big errors are never written into it.
+- **The command inverts both** with 3 fixed-point steps, `command = affine_inverse(target -
+  map(command))`, which converge because the map is smooth.
+
+`python scripts/sim_tap_bench.py --trials 600 --bump-at 300 --window 50` (seed 0), mean error (mm)
+per 50 taps:
+
+| taps | affine | affine + map |
+|---|---|---|
+| 0-49 | 0.81 | 0.88 |
+| 50-99 | 0.58 | 0.53 |
+| 100-149 | 0.59 | 0.47 |
+| 150-199 | 0.53 | 0.43 |
+| 200-249 | 0.63 | 0.45 |
+| 250-299 | 0.49 | 0.38 |
+| 300-349 (bump at 300) | 0.75 | 0.68 |
+| 350-399 | 0.52 | 0.36 |
+| 400-449 | 0.62 | 0.45 |
+| 450-499 | 0.61 | 0.47 |
+| 500-549 | 0.59 | 0.45 |
+| 550-599 | 0.59 | 0.39 |
+
+The affine corrector levels off around 0.6 mm; with the map the error keeps falling to about
+0.4 mm, the noise floor (0.3 mm per axis gives a mean of about 0.38 mm). After the bump the map
+corrector is back under 1 mm in 2 taps (affine: 4), and it keeps its map through the bump.
+
 ## Measured in sim
 
 `python scripts/sim_tap_bench.py` (seed 0, nominal frame, bump at tap 100). Mean error in mm:
@@ -57,17 +99,17 @@ taps to <1 mm = taps after the bump until the next 5 average under 1 mm, final =
 
 | corrector | start | pre-bump | post-bump peak | taps to <1 mm | final |
 |---|---|---|---|---|---|
-| none | 4.22 | 3.67 | 4.58 | never | 2.13 |
-| offset | 2.67 | 1.74 | 5.14 | never | 2.32 |
-| **affine** | 1.41 | **0.35** | 4.66 | **2** | **0.48** |
+| none | 4.23 | 3.62 | 5.34 | never | 2.45 |
+| offset | 2.69 | 2.23 | 5.88 | never | 2.72 |
+| affine | 1.86 | 0.58 | 4.75 | 3 | 0.50 |
+| **map** | 1.86 | **0.42** | **4.54** | **2** | **0.45** |
 
-Averaged over 30 seeds, affine: start 1.34, pre-bump 0.42, post-bump peak 3.98, recovers in 2.3
-taps, final 0.40. The noise alone gives about 0.38 mm (0.3 mm per axis), so that is the floor. The
-mean-offset corrector cannot remove a rotation: 1.5 deg is up to 3 mm at the screen corners.
+The noise alone gives about 0.38 mm (0.3 mm per axis), so that is the floor. The mean-offset
+corrector cannot remove a rotation: 1.5 deg is up to 3 mm at the screen corners.
 
-With `--calibrate` the 4-corner fit absorbs the mounting error, so every corrector starts at about
-0.5 mm and only the bump shows a difference (affine back under 1 mm in 3 taps, offset in 91, none
-never).
+With `--calibrate` the 4-corner fit absorbs the mounting error, so every corrector starts below
+about 1 mm and the bump shows the difference: map back under 1 mm in 1 tap, affine in 4, offset and
+none never (final 0.45 / 0.58 / 1.41 / 4.24 mm).
 
 **For the demo:** if the frame is calibrated right before the demo, the start of the chart is flat
 and the story is the bump. To also show learning from the start, calibrate earlier (or with the
@@ -79,7 +121,9 @@ Swap the simulated tap for the real one; the rest stays:
 
 ```python
 frame = calibrate(tap_px, guess_frame)  # tap_px(mm) moves the arm, returns the touch px
-corrector = AffineCorrector(centre=frame.to_mm((w / 2, h / 2)))
+corrector = MapCorrector(
+    AffineCorrector(centre=frame.to_mm((w / 2, h / 2))), ResidualMap(*frame.bounds_mm())
+)
 with TrialLog() as log:
     for trial_id, target_px in enumerate(targets_px):
         target = frame.to_mm(target_px)
@@ -111,8 +155,8 @@ app's log, in normalised units) row for row.
   Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
   Ctrl+C (or any error) halts it and lifts the stylus.
 - `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
-  `--corrector affine|offset|none`, `--calibrate` (4 corner taps, each one app trial, before the
-  run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+  `--corrector map|affine|offset|none` (default map), `--calibrate` (4 corner taps, each one app
+  trial, before the run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
 
 **Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
 y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just

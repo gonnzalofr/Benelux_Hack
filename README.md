@@ -20,6 +20,7 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
 - [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults and tablet calibration.
+- [Live chart](docs/LIVE_CHART.md): the demo's accuracy chart and publishing runs to Hugging Face.
 - [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
 ## Layout
@@ -30,7 +31,9 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   `bench.py` is the tap bench core (tablet frame, correctors, trial log); `bench_sim.py` simulates it.
   `dobot.py` drives the Dobot Magician for the tap bench (`DobotArm.tap(x_mm, y_mm)`).
 - `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
-  `--yes`), and the simulation demos `sim_pick_place.py` and `sim_tap_bench.py`.
+  `--yes`), the simulation demos `sim_pick_place.py` and `sim_tap_bench.py`, and the live chart
+  `live_chart.py` and `push_results_hf.py`.
+- `chart/`: the live chart page; `space/`: its Hugging Face Space card.
 - `app/`: Task B tablet test app (Flask server + one HTML page). Contract in `app/API.md`.
 - `tests/`: pytest, run in CI.
 
