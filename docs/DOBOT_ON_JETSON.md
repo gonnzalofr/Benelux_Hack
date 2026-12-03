@@ -175,24 +175,28 @@ curl.exe http://127.0.0.1:8070/health
 curl.exe http://127.0.0.1:8070/pose
 ```
 
-After measuring the tablet and running the approach check in [Measure the tablet](#measure-the-tablet)
-below, run the bench as before: `python scripts/run_tap_bench.py --tapper dobot --yes ...`.
+From the repo root (`cd ../..` if still in `jetson/dobot_service`), after homing, measuring the
+tablet and running the approach check in [Measure the tablet](#measure-the-tablet) below, run the
+bench as before: `python scripts/run_tap_bench.py --tapper dobot --yes ...`.
 With `DOBOT_URL` set it prints `Dobot service at ...`, pre-checks calibration corners via
 `POST /check` when `--calibrate` is passed, and taps through the Jetson. The same `--yes` gate and
 warning apply.
 
 ## Measure the tablet
 
-`scripts/dobot_check.py` still talks to a laptop-connected arm only. With the arm on the Jetson
-(include `-H "Authorization: Bearer $env:DOBOT_API_TOKEN"` whenever a token is configured):
+`scripts/dobot_check.py` still talks to a laptop-connected arm only. With the arm on the Jetson,
+run these steps in order (include `-H "Authorization: Bearer $env:DOBOT_API_TOKEN"` whenever a
+token is configured):
 
-- Read the pose to measure `DOBOT_TABLET_Z` (lower the stylus onto the glass by hand, as in
-  [DOBOT.md](DOBOT.md)): `curl.exe http://<host>:8070/pose`.
-- Home: `curl.exe -X POST -H "Content-Type: application/json" -d '{\"confirm\": true}' http://<host>:8070/home`.
-- Approach check before the first tap: `POST /move` to `{"x": 220, "y": 0, "z": DOBOT_TABLET_Z + 3}`.
-  The stylus should stop just above the glass. Then `POST /stop`.
-
-A new tablet height means deploying again (step 2 above).
+1. **Home first** with the tablet out of the way, stylus lifted and hands clear (homing moves every
+   joint without workspace checks, and re-homing shifts `z`):
+   `curl.exe -X POST -H "Content-Type: application/json" -d '{\"confirm\": true}' http://<host>:8070/home`.
+2. **Measure `DOBOT_TABLET_Z`:** lay the tablet flat, lower the stylus onto the glass by hand (as in
+   [DOBOT.md](DOBOT.md)), and read the pose: `curl.exe http://<host>:8070/pose`. A new tablet height
+   means deploying again (step 2 above) before running the approach check or tapping.
+3. **Approach check before the first tap:** send `POST /move` to
+   `{"x": 220, "y": 0, "z": DOBOT_TABLET_Z + 3}` (substitute the measured number). The stylus should
+   stop just above the glass, not touching. Then send `POST /stop`.
 
 ## Safety
 
