@@ -1,7 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
   <!-- Brass key seen from above. Grab point: the round end (bow) at (590, 500). -->
   <defs>
-    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="14"/></filter>
     <linearGradient id="brass" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#fff0a8"/><stop offset=".4" stop-color="#e0b43c"/><stop offset="1" stop-color="#8a6512"/>
     </linearGradient>
@@ -10,10 +9,6 @@
     </radialGradient>
     <mask id="hole"><rect width="1600" height="1000" fill="#fff"/><circle cx="530" cy="500" r="32" fill="#000"/></mask>
   </defs>
-  <g fill="#000" opacity=".4" filter="url(#sh)" mask="url(#hole)">
-    <circle cx="600" cy="525" r="115"/><rect x="660" y="500" width="440" height="50"/>
-    <rect x="970" y="545" width="40" height="55"/><rect x="1040" y="545" width="40" height="40"/>
-  </g>
   <path d="M640 476 H1080 V524 H1060 V560 H1020 V524 H990 V575 H950 V524 H640 Z" fill="url(#brass)" stroke="#7d5a0e" stroke-width="3"/>
   <line x1="660" y1="500" x2="1070" y2="500" stroke="#7d5a0e" stroke-width="4" opacity=".5"/>
   <circle cx="580" cy="500" r="115" fill="url(#bow)" stroke="#7d5a0e" stroke-width="3" mask="url(#hole)"/>

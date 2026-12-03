@@ -44,7 +44,16 @@ CSV_COLUMNS = [
     "screen_h",
     "server_time",
     "angle_deg",
+    "bg",
+    "light_deg",
+    "light",
 ]
+
+# Backgrounds the page knows how to draw (CSS in index.html). Keep in sync with app/API.md.
+BACKGROUNDS = ["plain", "white", "black", "green", "wood", "metal", "cloth", "concrete"]
+
+# The scene when random scenes are off (APP_RANDOM_SCENE=0): plain table, light from the top-left.
+DEFAULT_SCENE = {"bg": "plain", "light_deg": 315.0, "light": 0.6}
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
@@ -54,7 +63,15 @@ app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 # The trial shown right now. trial_id 0 means "nothing shown yet".
 # `aspect` is the screen width / height the target was turned for: the page draws the photo for
 # that shape, so the grab point stays on the target even if the page is resized later.
-current = {"trial_id": 0, "object": None, "image": None, "target": None, "angle": 0, "aspect": None}
+current = {
+    "trial_id": 0,
+    "object": None,
+    "image": None,
+    "target": None,
+    "angle": 0,
+    "aspect": None,
+    "scene": dict(DEFAULT_SCENE),
+}
 
 # Width / height of the tablet screen. The page tells us when it polls /api/current.
 # We need it to rotate the grab point exactly like the page rotates the picture.
@@ -66,6 +83,9 @@ tapped_trials: set[int] = set()
 # The photo angle of every trial, so a late tap is saved with its own trial's angle.
 trial_angles: dict[int, float] = {}
 
+# Background and light of each trial, for the CSV (same idea as trial_angles).
+trial_scenes: dict[int, dict] = {}
+
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
 lock = threading.Lock()
@@ -74,6 +94,33 @@ lock = threading.Lock()
 def load_objects() -> list[dict]:
     """Read app/objects.json: the photos and their grab points."""
     return json.loads(OBJECTS_FILE.read_text(encoding="utf-8"))
+
+
+def pick_scene(body: dict) -> dict:
+    """Background and light for a new trial: random each time (unless APP_RANDOM_SCENE=0),
+    and anything given in the POST /api/next body wins. Raises ValueError on a bad value."""
+    if config.get("APP_RANDOM_SCENE") == "0":
+        scene = dict(DEFAULT_SCENE)
+    else:
+        scene = {
+            "bg": random.choice(BACKGROUNDS),
+            "light_deg": round(random.uniform(0, 360), 1),  # where the light comes from
+            "light": round(random.uniform(0.2, 1.0), 2),  # 0 = dim, 1 = bright sun
+        }
+    if "bg" in body:
+        if body["bg"] not in BACKGROUNDS:
+            raise ValueError(f"bg {body['bg']!r} is not one of {BACKGROUNDS}")
+        scene["bg"] = body["bg"]
+    for key, low, high in (("light_deg", 0, 360), ("light", 0, 1)):
+        if key in body:
+            try:
+                value = float(body[key])
+            except (TypeError, ValueError):
+                value = math.nan
+            if not low <= value <= high:
+                raise ValueError(f"{key} {body[key]!r} must be a number from {low} to {high}")
+            scene[key] = value
+    return scene
 
 
 def max_angle() -> float:
@@ -167,6 +214,11 @@ def next_trial():
         else:
             angle = round(random.uniform(-limit, limit), 1)
     target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or 1.0)
+    # Background and light source, so we can test the arm under different looks and shadows.
+    try:
+        scene = pick_scene(body)
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
     with lock:
         current.update(
             trial_id=current["trial_id"] + 1,
@@ -175,8 +227,10 @@ def next_trial():
             target=target,
             angle=angle,
             aspect=aspect if angle else None,
+            scene=scene,
         )
         trial_angles[current["trial_id"]] = angle
+        trial_scenes[current["trial_id"]] = scene
         return jsonify(current)
 
 
@@ -195,6 +249,7 @@ def tap():
         target = current["target"]
         object_name = current["object"]
         angle = trial_angles.get(trial_id, 0.0) if trial_id else 0.0  # trial 0: no photo shown
+        scene = trial_scenes.get(trial_id, {}) if trial_id else {}
         if not trial_id or target is None:
             # trial_id 0 = the sender saw no target: save the touch, but there is no error.
             target, object_name = {"x": None, "y": None}, None
@@ -224,6 +279,9 @@ def tap():
                 "screen_h": screen_px.get("h"),
                 "server_time": datetime.now().astimezone().isoformat(),
                 "angle_deg": angle,
+                "bg": scene.get("bg"),
+                "light_deg": scene.get("light_deg"),
+                "light": scene.get("light"),
             }
         )
         # Only now, after the row is on disk: if saving failed, the same tap can be sent again.

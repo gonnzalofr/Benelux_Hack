@@ -146,3 +146,33 @@ def test_a_late_tap_is_saved_with_its_own_trials_angle(server):
     client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
     rows = client.get("/api/taps?since=-1").get_json()
     assert [(r["trial_id"], float(r["angle_deg"])) for r in rows] == [("1", 90.0), ("0", 0.0)]
+
+
+def test_every_trial_gets_a_scene_and_it_is_saved(server):
+    client = server.app.test_client()
+    seen = set()
+    for _ in range(100):
+        scene = client.post("/api/next").get_json()["scene"]
+        assert scene["bg"] in server.BACKGROUNDS
+        assert 0 <= scene["light_deg"] <= 360 and 0 <= scene["light"] <= 1
+        seen.add(scene["bg"])
+    assert len(seen) > 3  # it really is random
+
+    trial = client.post("/api/next", json={"bg": "wood", "light_deg": 90, "light": 1}).get_json()
+    assert trial["scene"] == {"bg": "wood", "light_deg": 90, "light": 1}
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}})
+    row = client.get("/api/taps").get_json()[-1]
+    assert (row["bg"], float(row["light_deg"]), float(row["light"])) == ("wood", 90, 1)
+
+
+def test_bad_scene_is_refused(server):
+    client = server.app.test_client()
+    assert client.post("/api/next", json={"bg": "lava"}).status_code == 400
+    assert client.post("/api/next", json={"light": 2}).status_code == 400
+    assert client.post("/api/next", json={"light_deg": "x"}).status_code == 400
+
+
+def test_fixed_scene_when_random_is_off(server, monkeypatch):
+    monkeypatch.setenv("APP_RANDOM_SCENE", "0")
+    client = server.app.test_client()
+    assert client.post("/api/next").get_json()["scene"] == server.DEFAULT_SCENE

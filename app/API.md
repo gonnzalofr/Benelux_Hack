@@ -30,7 +30,8 @@ Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
 The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
-{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6}
+{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6,
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
@@ -47,6 +48,22 @@ is on screen now. The angle is random between `-APP_MAX_ANGLE` and `+APP_MAX_ANG
 default 180; set `APP_MAX_ANGLE=0` to turn rotation off; a value that is not a number >= 0 makes
 `POST /api/next` answer HTTP 500 with a message). It is `0` when the object has no photo or
 before the page has sent its screen size.
+
+### Scene: background and light
+Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
+```json
+"scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}
+```
+- `bg`: the table top the page draws behind the object. One of `plain`, `white`, `black`, `green`,
+  `wood`, `metal`, `cloth`, `concrete` (CSS in `index.html`, list in `BACKGROUNDS` in `server.py`).
+- `light_deg`: where the light comes from, clockwise from the top of the screen (0 = top,
+  90 = right, 180 = bottom, 270 = left), 0 to 360. The shadow falls on the opposite side.
+- `light`: light strength, 0 (dim, soft shadow) to 1 (bright, dark sharp shadow).
+
+The server picks a random scene for every `POST /api/next`. Set `APP_RANDOM_SCENE=0` in `.env`
+for a fixed scene (`plain`, light from 315°, strength 0.6). The `POST /api/next` body can choose
+any part: `{"bg": "metal", "light_deg": 90, "light": 1}`. A bad value answers HTTP 400 with a
+message. The target is never moved by the scene: only the look changes.
 
 `aspect` is the screen width / height the target was turned for (`null` when `angle` is 0). If the
 page's screen later has another shape (reloaded, resized, address bar shown), the page squeezes the
@@ -82,9 +99,10 @@ Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for
 
 One row per tap, columns in this order:
 
-`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg`
+`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, bg, light_deg, light`
 
-`angle_deg` is the photo rotation of that trial. If `taps.csv` has other columns (written by an
+`angle_deg` is the photo rotation of that trial; `bg`, `light_deg` and `light` are its scene (see
+"Scene" above; empty for trial 0). If `taps.csv` has other columns (written by an
 older server), the server renames it to `taps-old-<date>-<time>.csv` and starts a new file. `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
 
 ## `app/objects.json`

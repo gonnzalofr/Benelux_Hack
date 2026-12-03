@@ -1,7 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
   <!-- Ballpoint pen seen from above, tilted 25 degrees. Grab point: the body at (700, 500) before the tilt. -->
   <defs>
-    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="14"/></filter>
     <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#6fa8ff"/><stop offset=".35" stop-color="#2f6fde"/><stop offset="1" stop-color="#173c86"/>
     </linearGradient>
@@ -16,7 +15,6 @@
     </linearGradient>
   </defs>
   <g transform="rotate(-25 800 500)">
-    <rect x="455" y="500" width="700" height="40" rx="18" fill="#000" opacity=".4" filter="url(#sh)"/>
     <rect x="440" y="478" width="70" height="44" rx="14" fill="url(#cap)"/>
     <rect x="500" y="476" width="520" height="48" rx="10" fill="url(#body)"/>
     <rect x="1000" y="478" width="70" height="44" rx="6" fill="url(#grip)"/>

@@ -1,7 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
   <!-- Steel screw lying flat, seen from above. Grab point: the shaft at (850, 500). -->
   <defs>
-    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="14"/></filter>
     <linearGradient id="shaft" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#eef0f2"/><stop offset=".45" stop-color="#a7acb2"/><stop offset="1" stop-color="#555a60"/>
     </linearGradient>
@@ -9,9 +8,6 @@
       <stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#b9bec4"/><stop offset="1" stop-color="#5c6167"/>
     </radialGradient>
   </defs>
-  <g fill="#000" opacity=".4" filter="url(#sh)">
-    <circle cx="590" cy="525" r="78"/><rect x="640" y="500" width="470" height="52" rx="20"/>
-  </g>
   <path d="M620 472 H1040 L1105 500 L1040 528 H620 Z" fill="url(#shaft)" stroke="#6b7076" stroke-width="3"/>
   <g stroke="#4b5056" stroke-width="7" stroke-linecap="round" opacity=".75">
     <line x1="670" y1="473" x2="690" y2="527"/><line x1="715" y1="473" x2="735" y2="527"/>
