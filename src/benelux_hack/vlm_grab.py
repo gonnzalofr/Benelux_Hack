@@ -1,0 +1,320 @@
+"""Client and output parser for the GPU VLM grab-point prediction service.
+
+Standard library only (no torch, PIL, or requests) so the laptop tap bench and CI work without
+GPU dependencies. Coordinates follow `app/API.md`: normalized to [0.0, 1.0], origin at top-left,
+x right, y down.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import mimetypes
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from benelux_hack import config
+
+DEFAULT_VLM_PORT = 8090
+DEFAULT_TIMEOUT_S = 30.0
+
+SYSTEM_PROMPT = (
+    "You are a robotic manipulation vision system. Given a top-down image of an object, "
+    "predict the single best 2D grasp or tap point for a robot arm. "
+    "Coordinates are normalized to [0.0, 1.0] with origin (0.0, 0.0) at the top-left corner "
+    "(x increases right, y increases down). "
+    'Respond ONLY with a JSON object: {"x": <float 0..1>, "y": <float 0..1>, '
+    '"reasoning": "<short phrase>"}.'
+)
+
+_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+}
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_PAIR_RE = re.compile(
+    r"[\[(]\s*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"\s*,\s*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"\s*[\])]"
+)
+
+
+class VLMError(RuntimeError):
+    """The VLM grab-point server could not be reached or returned an invalid response."""
+
+
+@dataclass(frozen=True)
+class GrabPrediction:
+    x: float
+    y: float
+    label: str
+    reasoning: str
+    latency_ms: float
+    model: str
+
+
+def default_vlm_url() -> str:
+    """Return `VLM_URL` from env/.env, else `http://127.0.0.1:<VLM_PORT or 8090>`.
+
+    Uses `127.0.0.1` instead of `localhost` to avoid Windows IPv6 loopback resolution delays.
+    """
+    explicit = config.get("VLM_URL")
+    if explicit:
+        return explicit.rstrip("/")
+    raw_port = config.get("VLM_PORT")
+    if raw_port is None:
+        port = DEFAULT_VLM_PORT
+    else:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            raise ValueError(f"VLM_PORT must be an integer, got {raw_port!r}") from None
+        if not (1 <= port <= 65535):
+            raise ValueError(f"VLM_PORT must be between 1 and 65535, got {port}")
+    return f"http://127.0.0.1:{port}"
+
+
+def build_grasp_prompt(object_name: str = "object", custom_prompt: str | None = None) -> str:
+    """Build the user prompt asking a VLM for a normalized (x, y) grasp point."""
+    if custom_prompt and custom_prompt.strip():
+        return custom_prompt.strip()
+    label = (object_name or "object").strip() or "object"
+    return (
+        f"Find the best grasp point on the {label} in this top-down image. "
+        "Return normalized coordinates in [0.0, 1.0] (origin top-left, x right, y down) "
+        'as JSON: {"x": <0..1>, "y": <0..1>, "reasoning": "<short reason>"}.'
+    )
+
+
+def infer_mime(image_path: Path | str) -> str:
+    """Infer an image MIME type from a file path suffix."""
+    path = Path(image_path)
+    mime = _MIME_BY_SUFFIX.get(path.suffix.lower())
+    if mime is not None:
+        return mime
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "image/jpeg"
+
+
+def _to_finite_float(value: Any, axis: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Coordinate {axis} cannot be a boolean: {value!r}")
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except ValueError:
+            raise ValueError(f"Coordinate {axis} is not a number: {value!r}") from None
+    else:
+        raise ValueError(f"Coordinate {axis} must be numeric, got {type(value).__name__}")
+    if not math.isfinite(num):
+        raise ValueError(f"Coordinate {axis} must be finite, got {value!r}")
+    return num
+
+
+def _normalize_coords(
+    raw_x: Any, raw_y: Any, *, allow_thousand_scale: bool = True
+) -> tuple[float, float]:
+    x = _to_finite_float(raw_x, "x")
+    y = _to_finite_float(raw_y, "y")
+    if x < 0.0 or y < 0.0:
+        raise ValueError(f"Coordinates out of range [0.0, 1.0]: ({x}, {y})")
+    if allow_thousand_scale and 1.0 < max(x, y) <= 1000.0 and x.is_integer() and y.is_integer():
+        x /= 1000.0
+        y /= 1000.0
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise ValueError(f"Coordinates out of range [0.0, 1.0]: ({x}, {y})")
+    return x, y
+
+
+def _extract_reasoning(obj: dict[str, Any]) -> str:
+    for key in ("reasoning", "reason", "label"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _candidate_from_json(data: Any) -> tuple[Any, Any, str] | None:
+    if isinstance(data, dict):
+        if "x" in data and "y" in data:
+            return data["x"], data["y"], _extract_reasoning(data)
+        grab = data.get("grab")
+        if isinstance(grab, dict) and "x" in grab and "y" in grab:
+            return grab["x"], grab["y"], _extract_reasoning(data)
+        for key in ("point", "point_2d", "coordinates", "coords"):
+            pair = data.get(key)
+            if isinstance(pair, list) and len(pair) == 2:
+                return pair[0], pair[1], _extract_reasoning(data)
+        return None
+    if isinstance(data, list):
+        if (
+            len(data) == 2
+            and not isinstance(data[0], (dict, list))
+            and not isinstance(data[1], (dict, list))
+        ):
+            return data[0], data[1], ""
+        if len(data) == 1 and isinstance(data[0], dict):
+            return _candidate_from_json(data[0])
+    return None
+
+
+def _scan_json_candidates(snippet: str) -> tuple[Any, Any, str] | None:
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(snippet):
+        if ch not in "{[":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(snippet, idx)
+        except json.JSONDecodeError:
+            continue
+        candidate = _candidate_from_json(obj)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def parse_grab_point(text: str) -> tuple[float, float, str]:
+    """Parse a normalized (x, y, reasoning) grab point from raw VLM output.
+
+    Supports:
+    - JSON objects ``{"x": 0.42, "y": 0.61, "reasoning": "..."}`` (plain or in markdown fences)
+    - 0..1000 integer coordinates (Qwen2.5-VL convention, scaled by 1000 when integer and > 1.0)
+    - 2D point arrays ``[x, y]`` or tuples ``(x, y)``
+
+    Raises ``ValueError`` if no valid finite coordinates in ``[0.0, 1.0]`` are found.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("VLM response is empty")
+
+    # Prefer fenced blocks first, then fall back to the full response.
+    snippets = [m.group(1) for m in _FENCE_RE.finditer(text)]
+    snippets.append(text)
+
+    for snippet in snippets:
+        candidate = _scan_json_candidates(snippet)
+        if candidate is not None:
+            raw_x, raw_y, reasoning = candidate
+            x, y = _normalize_coords(raw_x, raw_y)
+            return x, y, reasoning
+
+    for snippet in snippets:
+        match = _PAIR_RE.search(snippet)
+        if match is not None:
+            x, y = _normalize_coords(match.group(1), match.group(2))
+            return x, y, ""
+
+    preview = text.strip().replace("\n", " ")[:160]
+    raise ValueError(f"Could not parse grab point from VLM output: {preview!r}")
+
+
+class VLMGrabClient:
+    """HTTP client for `scripts/vlm_server.py` (standard library only)."""
+
+    def __init__(self, url: str | None = None, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
+        self.url = (url or default_vlm_url()).rstrip("/")
+        self.timeout_s = timeout_s
+
+    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(self.url + path, data=data, method=method)
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as reply:
+                raw = reply.read()
+        except urllib.error.HTTPError as error:
+            detail = error.read()[:400]
+            message = detail.decode("utf-8", errors="replace")
+            try:
+                parsed_err = json.loads(message)
+                if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                    message = str(parsed_err["error"])
+            except json.JSONDecodeError:
+                pass
+            raise VLMError(f"{method} {path}: HTTP {error.code}: {message}") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise VLMError(
+                f"Cannot reach VLM server at {self.url} ({error}). "
+                "Start `python scripts/vlm_server.py`, verify your SSH tunnel "
+                "(`ssh -L 8090:127.0.0.1:8090 ...`), or set VLM_URL in .env."
+            ) from error
+
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise VLMError(f"{method} {path}: server returned invalid JSON ({error})") from error
+        if not isinstance(parsed, dict):
+            raise VLMError(f"{method} {path}: expected JSON object, got {type(parsed).__name__}")
+        return parsed
+
+    def health(self) -> dict[str, Any]:
+        """Call ``GET /health`` and return server metadata."""
+        return self._call("GET", "/health")
+
+    def predict_image_bytes(
+        self,
+        image_bytes: bytes,
+        object_name: str = "object",
+        prompt: str | None = None,
+        mime: str = "image/jpeg",
+    ) -> GrabPrediction:
+        """Send raw image bytes to ``POST /predict`` and return a validated ``GrabPrediction``."""
+        if not image_bytes:
+            raise ValueError("image_bytes must not be empty")
+        payload: dict[str, Any] = {
+            "image_b64": base64.b64encode(image_bytes).decode("ascii"),
+            "mime": mime,
+            "object": object_name,
+        }
+        if prompt is not None:
+            payload["prompt"] = prompt
+
+        reply = self._call("POST", "/predict", payload)
+        if not reply.get("ok"):
+            raise VLMError(f"VLM prediction failed: {reply.get('error') or reply}")
+        try:
+            x, y = _normalize_coords(reply.get("x"), reply.get("y"), allow_thousand_scale=False)
+            latency_ms = _to_finite_float(reply.get("latency_ms", 0.0), "latency_ms")
+        except ValueError as error:
+            raise VLMError(f"VLM server returned invalid prediction fields: {error}") from error
+
+        return GrabPrediction(
+            x=x,
+            y=y,
+            label=str(reply.get("label") or object_name),
+            reasoning=str(reply.get("reasoning") or ""),
+            latency_ms=latency_ms,
+            model=str(reply.get("model") or ""),
+        )
+
+    def predict_file(
+        self,
+        image_path: Path | str,
+        object_name: str | None = None,
+        prompt: str | None = None,
+    ) -> GrabPrediction:
+        """Read an image file from disk, infer its MIME type, and predict its grab point."""
+        path = Path(image_path)
+        image_bytes = path.read_bytes()
+        label = object_name if object_name is not None else (path.stem or "object")
+        return self.predict_image_bytes(
+            image_bytes,
+            object_name=label,
+            prompt=prompt,
+            mime=infer_mime(path),
+        )
