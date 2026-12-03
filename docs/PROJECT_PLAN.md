@@ -11,6 +11,12 @@ A robot that **tests and improves its own accuracy**.
 - After every tap the arm **corrects itself**. Over hundreds of runs the error drops, and a live chart
   shows it.
 
+> **Update, Thu 3 Dec afternoon:** the tapping arm is now the **Dobot Magician** (Gonzalo owns it;
+> it holds a stylus like a pen). Daniel owns simulation and the cloud side (Google Cloud, the
+> Hugging Face dataset and Space). The correction loop is developed against a simulated tablet
+> first, so it works before the hardware does. Wherever this plan says SO-101 for the tapping
+> arm, read Dobot.
+
 **Why it matters:** robots in factories and labs lose accuracy (wear, a bumped mount, temperature).
 Re-calibrating them needs an expert and expensive tools. This bench does it with a €200 tablet, by itself.
 
