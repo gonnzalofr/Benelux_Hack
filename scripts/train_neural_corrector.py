@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import shlex
 import shutil
 import statistics
 import sys
@@ -720,11 +721,27 @@ class BestGeneration:
     """Verified best-checkpoint generation resolved from `best_pointer.json`."""
 
     step: int
+    best_score: float
+    run_id: str | None
     generation_dir: Path
     pt_path: Path
     npz_path: Path
     summary_path: Path
     sha256: dict[str, str]
+
+
+def _pointer_references_dir(pointer_path: Path, gen_rel: str) -> bool:
+    """Return False only if we can confirm `pointer_path` does NOT reference `gen_rel`."""
+    if not pointer_path.is_file():
+        return False
+    try:
+        data = json.loads(pointer_path.read_text(encoding="utf-8"))
+    except Exception:
+        # Outcome uncertain (unreadable/corrupt pointer): keep the staged directory.
+        return True
+    if not isinstance(data, dict):
+        return True
+    return data.get("generation_dir") == gen_rel
 
 
 def _sha256_file(path: Path) -> str:
@@ -780,6 +797,11 @@ def _build_checkpoint_payload(
     elapsed_s: float,
     best_score: float,
     best_step: int | None = None,
+    last_eval_step: int | None = None,
+    eval_pending: bool = False,
+    pending_eval_loss: float | None = None,
+    last_lr: float | None = None,
+    run_id: str | None = None,
     centre_mm: Point = CENTRE_MM,
 ) -> dict[str, Any]:
     return {
@@ -790,6 +812,11 @@ def _build_checkpoint_payload(
         "elapsed_s": float(elapsed_s),
         "best_score": float(best_score),
         "best_step": None if best_step is None else int(best_step),
+        "last_eval_step": int(step if last_eval_step is None else last_eval_step),
+        "eval_pending": bool(eval_pending),
+        "pending_eval_loss": None if pending_eval_loss is None else float(pending_eval_loss),
+        "last_lr": None if last_lr is None else float(last_lr),
+        "run_id": run_id,
         "centre_mm": [float(centre_mm[0]), float(centre_mm[1])],
     }
 
@@ -803,6 +830,11 @@ def save_checkpoint(
     elapsed_s: float,
     best_score: float,
     best_step: int | None = None,
+    last_eval_step: int | None = None,
+    eval_pending: bool = False,
+    pending_eval_loss: float | None = None,
+    last_lr: float | None = None,
+    run_id: str | None = None,
     centre_mm: Point = CENTRE_MM,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -813,6 +845,11 @@ def save_checkpoint(
         elapsed_s=elapsed_s,
         best_score=best_score,
         best_step=best_step,
+        last_eval_step=last_eval_step,
+        eval_pending=eval_pending,
+        pending_eval_loss=pending_eval_loss,
+        last_lr=last_lr,
+        run_id=run_id,
         centre_mm=centre_mm,
     )
     tmp_path: Path | None = None
@@ -851,16 +888,19 @@ def _stage_and_commit_best_generation(
     elapsed_s: float,
     score: float,
     summary: dict[str, Any],
+    run_id: str | None = None,
     centre_mm: Point = CENTRE_MM,
 ) -> tuple[BestGeneration, dict[str, Any]]:
     """Stage best.pt, best.npz, and best_summary.json in a unique directory and commit one pointer.
 
     The single `os.replace` onto `best_pointer.json` is the atomic commit boundary: any failure
-    before or during that swap deletes the staged directory and leaves the previous committed
-    generation untouched.
+    before the pointer references `gen_dir` removes the staged directory; if the replacement
+    outcome is uncertain (e.g. Ctrl+C after `os.replace` swapped the pointer), `gen_dir` is
+    retained so `best_pointer.json` never dangles.
     """
     gen_dir = out_dir / "generations" / f"step_{step:06d}_{uuid.uuid4().hex[:8]}"
     gen_dir.mkdir(parents=True, exist_ok=False)
+    gen_rel = gen_dir.relative_to(out_dir).as_posix()
     pointer_path = out_dir / BEST_POINTER_FILENAME
     try:
         gen_pt = gen_dir / "best.pt"
@@ -875,6 +915,8 @@ def _stage_and_commit_best_generation(
             elapsed_s=elapsed_s,
             best_score=score,
             best_step=step,
+            last_eval_step=step,
+            run_id=run_id,
             centre_mm=centre_mm,
         )
         export_weights_npz(model, gen_npz, centre_mm=centre_mm)
@@ -898,20 +940,31 @@ def _stage_and_commit_best_generation(
         pointer_payload = {
             "version": BEST_POINTER_VERSION,
             "step": int(step),
-            "composite_mean_mm": round(score, 4),
-            "generation_dir": gen_dir.relative_to(out_dir).as_posix(),
+            "composite_mean_mm": float(score),
+            "run_id": run_id,
+            "generation_dir": gen_rel,
             "sha256": digests,
         }
+    except BaseException:
+        # Staging failed before attempting the pointer swap, so best_pointer.json cannot name it.
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
+
+    try:
         # Single atomic commit boundary for the entire generation.
         _atomic_write_bytes(
             pointer_path, (json.dumps(pointer_payload, indent=2) + "\n").encode("utf-8")
         )
     except BaseException:
-        shutil.rmtree(gen_dir, ignore_errors=True)
+        # Only remove gen_dir if we can positively confirm best_pointer.json does not reference it.
+        if not _pointer_references_dir(pointer_path, gen_rel):
+            shutil.rmtree(gen_dir, ignore_errors=True)
         raise
 
     generation = BestGeneration(
         step=int(step),
+        best_score=float(score),
+        run_id=run_id,
         generation_dir=gen_dir,
         pt_path=gen_pt,
         npz_path=gen_npz,
@@ -987,14 +1040,30 @@ def resolve_best_generation(out_dir: Path, *, expected_step: int | None = None) 
     pt_step = pt_ckpt.get("step") if isinstance(pt_ckpt, dict) else None
     if isinstance(pt_step, bool) or not isinstance(pt_step, int) or pt_step != raw_step:
         raise ValueError(f"best.pt step ({pt_step!r}) disagrees with pointer step ({raw_step})")
+    pt_score = float(pt_ckpt.get("best_score", float("nan")))
+    if not math.isfinite(pt_score):
+        raise ValueError(f"best.pt has non-finite best_score ({pt_score!r})")
+    ptr_run_id = pointer.get("run_id")
+    pt_run_id = pt_ckpt.get("run_id")
+    if ptr_run_id is not None and pt_run_id is not None and ptr_run_id != pt_run_id:
+        raise ValueError(
+            f"best.pt run_id ({pt_run_id!r}) disagrees with pointer run_id ({ptr_run_id!r})"
+        )
     if expected_step is not None and raw_step != expected_step:
         raise ValueError(
             f"active best generation is at step {raw_step}, expected step {expected_step}"
         )
 
     load_weights_npz(gen_dir / "best.npz")
+    resolved_run_id = (
+        ptr_run_id
+        if isinstance(ptr_run_id, str)
+        else (pt_run_id if isinstance(pt_run_id, str) else None)
+    )
     return BestGeneration(
         step=raw_step,
+        best_score=pt_score,
+        run_id=resolved_run_id,
         generation_dir=gen_dir,
         pt_path=gen_dir / "best.pt",
         npz_path=gen_dir / "best.npz",
@@ -1232,6 +1301,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     prior_elapsed_s = 0.0
     best_score = float("inf")
     best_step: int | None = None
+    last_eval_step = 0
+    eval_pending = False
+    pending_eval_loss: float | None = None
+    resumed_lr: float | None = None
+    run_id = uuid.uuid4().hex
     best_generation_valid = False
     resumed = False
     if args.resume and latest_path.exists():
@@ -1254,23 +1328,66 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         best_score = float(ckpt.get("best_score", float("inf")))
         raw_best_step = ckpt.get("best_step")
         best_step = None if raw_best_step is None else int(raw_best_step)
+        last_eval_step = int(ckpt.get("last_eval_step", step))
+        eval_pending = bool(ckpt.get("eval_pending", False))
+        raw_pending_loss = ckpt.get("pending_eval_loss")
+        pending_eval_loss = None if raw_pending_loss is None else float(raw_pending_loss)
+        raw_last_lr = ckpt.get("last_lr")
+        resumed_lr = None if raw_last_lr is None else float(raw_last_lr)
+        saved_run_id = ckpt.get("run_id")
+        run_id = (
+            saved_run_id if isinstance(saved_run_id, str) and saved_run_id else uuid.uuid4().hex
+        )
         resumed = True
-        if math.isfinite(best_score):
-            try:
-                restored_gen = resolve_best_generation(out_dir, expected_step=best_step)
-            except Exception:
-                print(
-                    f"Warning: best artifacts in {out_dir} are missing or out of sync; "
-                    "resetting best_score so the next evaluation repairs them.",
-                    flush=True,
-                )
-                best_score = float("inf")
-                best_step = None
-                best_generation_valid = False
-            else:
-                best_step = restored_gen.step
-                best_generation_valid = True
-                _sync_top_level_best(out_dir, restored_gen)
+
+        # Recover or validate the active best generation from best_pointer.json.
+        # Preserve a verified newer generation from the same run when latest.pt lagged behind
+        # the pointer switch, while still rejecting corrupt, stale, or unrelated generations.
+        try:
+            restored_gen: BestGeneration | None = resolve_best_generation(out_dir)
+        except Exception:
+            restored_gen = None
+
+        same_run_newer = (
+            restored_gen is not None
+            and isinstance(saved_run_id, str)
+            and restored_gen.run_id == saved_run_id
+            and (best_step is None or restored_gen.step > best_step)
+            and restored_gen.best_score < best_score
+        )
+        exact_match = (
+            restored_gen is not None
+            and math.isfinite(best_score)
+            and (best_step is None or restored_gen.step == best_step)
+            and (
+                not isinstance(saved_run_id, str)
+                or restored_gen.run_id is None
+                or restored_gen.run_id == saved_run_id
+            )
+        )
+        if same_run_newer and restored_gen is not None:
+            best_score = restored_gen.best_score
+            best_step = restored_gen.step
+            best_generation_valid = True
+            _sync_top_level_best(out_dir, restored_gen)
+            print(
+                f"Recovered verified best generation at step {best_step} ({best_score:.3f} mm) "
+                f"ahead of latest.pt step {step}.",
+                flush=True,
+            )
+        elif exact_match and restored_gen is not None:
+            best_step = restored_gen.step
+            best_generation_valid = True
+            _sync_top_level_best(out_dir, restored_gen)
+        elif math.isfinite(best_score):
+            print(
+                f"Warning: best artifacts in {out_dir} are missing or out of sync; "
+                "resetting best_score so the next evaluation repairs them.",
+                flush=True,
+            )
+            best_score = float("inf")
+            best_step = None
+            best_generation_valid = False
         print(
             f"Resumed from {latest_path} at step {step} "
             f"(prior elapsed {prior_elapsed_s / 60:.1f} min, best {best_score:.3f} mm)",
@@ -1322,12 +1439,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     loss_history: list[float] = []
     last_summary: dict[str, Any] = {}
     start_step = step
-    last_eval_step = step
     in_eval = False
 
     def run_eval(cur_step: int, cur_elapsed: float, avg_loss: float, cur_lr: float) -> None:
         nonlocal best_score, best_step, best_generation_valid, last_summary, last_eval_step
-        nonlocal in_eval
+        nonlocal eval_pending, in_eval, pending_eval_loss
         in_eval = True
         model.eval()
         neural_res = evaluate_neural_batched(model, eval_seeds, device)
@@ -1363,6 +1479,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 elapsed_s=cur_elapsed,
                 score=score,
                 summary=candidate_summary,
+                run_id=run_id,
                 centre_mm=CENTRE_MM,
             )
             # Pointer switch succeeded: publish new best state before refreshing top-level copies.
@@ -1406,8 +1523,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             elapsed_s=cur_elapsed,
             best_score=best_score,
             best_step=best_step,
+            last_eval_step=cur_step,
+            eval_pending=False,
+            pending_eval_loss=None,
+            last_lr=cur_lr,
+            run_id=run_id,
         )
         last_eval_step = cur_step
+        eval_pending = False
+        pending_eval_loss = None
         in_eval = False
 
         tag = " *NEW BEST*" if is_best else ""
@@ -1420,7 +1544,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         model.train()
 
     rolling_losses: list[float] = []
-    cur_lr = args.lr
+    cur_lr = args.lr if resumed_lr is None else resumed_lr
     in_optimizer_step = False
     interrupted = False
     try:
@@ -1485,9 +1609,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 rolling_losses.clear()
                 run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
 
-        # Final evaluation only if new steps completed since startup and not just evaluated.
-        if step > start_step and (step != last_eval_step or not best_generation_valid):
-            avg_loss = statistics.fmean(rolling_losses) if rolling_losses else loss_history[-1]
+        # Run final evaluation if an interrupted unevaluated step is pending at the step cap
+        # or if new steps completed since startup without being evaluated yet.
+        has_pending_eval = (step > start_step and step != last_eval_step) or (
+            eval_pending and step > 0 and step != last_eval_step
+        )
+        if has_pending_eval or (step > start_step and not best_generation_valid):
+            if rolling_losses:
+                avg_loss = statistics.fmean(rolling_losses)
+            elif pending_eval_loss is not None:
+                avg_loss = pending_eval_loss
+            elif loss_history:
+                avg_loss = loss_history[-1]
+            else:
+                avg_loss = float("nan")
             run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
     except KeyboardInterrupt:
         interrupted = True
@@ -1517,6 +1652,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 elapsed_s=prior_elapsed_s + (time.monotonic() - run_start),
                 best_score=best_score,
                 best_step=best_step,
+                last_eval_step=last_eval_step,
+                eval_pending=True,
+                pending_eval_loss=(
+                    statistics.fmean(rolling_losses) if rolling_losses else pending_eval_loss
+                ),
+                last_lr=cur_lr,
+                run_id=run_id,
             )
         else:
             print(
@@ -1539,11 +1681,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             push_artifacts_to_hf(out_dir, args.hf_repo, expected_step=best_step)
             print(f"Uploaded: https://huggingface.co/{args.hf_repo}", flush=True)
         else:
+            upload_cmd = shlex.join(
+                [
+                    "python",
+                    "scripts/train_neural_corrector.py",
+                    "--upload-only",
+                    "--out",
+                    str(out_dir),
+                    "--hf-repo",
+                    args.hf_repo,
+                ]
+            )
             print(
                 "To publish the verified best generation to HF Hub in one atomic commit "
-                "(never git!), run:\n"
-                f"  python scripts/train_neural_corrector.py --upload-only --out {out_dir} "
-                f"--hf-repo {args.hf_repo}",
+                f"(never git!), run:\n  {upload_cmd}",
                 flush=True,
             )
 

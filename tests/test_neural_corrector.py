@@ -1405,3 +1405,177 @@ def test_upload_only_validates_and_commits_single_generation_and_hint_uses_it(
     assert len(commits) == 1
     paths_in_repo = {op.path_in_repo for op in commits[0]["operations"]}  # type: ignore[attr-defined]
     assert paths_in_repo == {"best.npz", "best.pt", "best_summary.json", "eval_log.csv"}
+
+
+def test_interrupt_after_pointer_swap_retains_referenced_generation(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import os
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "ptr_post_swap"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    pointer_path = out_dir / "best_pointer.json"
+    perfect = {
+        suite: train_mod.SuiteSummary(0.01, 0.01, 0.01, 0.01, 1.0, 1.0, 0.01)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: perfect)
+    real_replace = os.replace
+
+    def replace_then_interrupt(src, dst):
+        real_replace(src, dst)
+        if Path(dst) == pointer_path:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", replace_then_interrupt)
+    res = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res["interrupted"] is True
+    # Because os.replace already committed best_pointer.json to step 4, cleanup must NOT delete it!
+    gen = train_mod.resolve_best_generation(out_dir, expected_step=4)
+    assert gen.step == 4
+    assert gen.npz_path.is_file()
+
+
+def test_resume_preserves_verified_newer_best_generation_when_latest_lags(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "lagging_latest"
+    score_5 = {
+        suite: train_mod.SuiteSummary(5.0, 5.0, 5.0, 5.0, None, 0.0, 5.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_5)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+
+    # Step 4 scores 1.0 mm, commits best_pointer.json, then interrupts before saving latest.pt.
+    score_1 = {
+        suite: train_mod.SuiteSummary(1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_1)
+    real_sync = train_mod._sync_top_level_best
+
+    def interrupt_on_step4_sync(out_path, gen):
+        if gen.step == 4:
+            raise KeyboardInterrupt
+        return real_sync(out_path, gen)
+
+    monkeypatch.setattr(train_mod, "_sync_top_level_best", interrupt_on_step4_sync)
+    res_int = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res_int["interrupted"] is True
+    assert torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)["step"] == 2
+    step4_gen = train_mod.resolve_best_generation(out_dir, expected_step=4)
+
+    # Resume and replay steps 3..4 with a worse 3.0 mm score: must keep the verified 1.0 mm best!
+    monkeypatch.undo()
+    score_3 = {
+        suite: train_mod.SuiteSummary(3.0, 3.0, 3.0, 3.0, None, 0.0, 3.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_3)
+    res_rec = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res_rec["best_score"] == pytest.approx(1.0)
+    recovered = train_mod.resolve_best_generation(out_dir, expected_step=4)
+    assert recovered.generation_dir == step4_gen.generation_dir
+
+
+def test_resume_runs_pending_final_evaluation_at_step_cap(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "pending_final_eval"
+    real_sample = train_mod.sample_training_batch
+    calls = {"n": 0}
+
+    def interrupt_on_step_4(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise KeyboardInterrupt
+        return real_sample(*args, **kwargs)
+
+    # Run with eval_every=2, interrupt during batch sampling for step 4 -> saves latest.pt at
+    # step 3 while last evaluated step is 2.
+    monkeypatch.setattr(train_mod, "sample_training_batch", interrupt_on_step_4)
+    res1 = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "5", "--eval-every", "2")
+        )
+    )
+    assert res1["interrupted"] is True
+    assert torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)["step"] == 3
+
+    # Resume at step cap --max-steps 3: must finish pending eval at step 3 without a 4th step!
+    monkeypatch.undo()
+    res2 = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "3", "--eval-every", "2")
+        )
+    )
+    assert res2["steps"] == 3
+    assert res2["loss_history"] == []
+    with (out_dir / "eval_log.csv").open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [2, 3]
+
+    # A second resume at --max-steps 3 must now be a clean no-op (no duplicate row).
+    res3 = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "3", "--eval-every", "2")
+        )
+    )
+    assert res3["steps"] == 3
+    with (out_dir / "eval_log.csv").open(newline="", encoding="utf-8") as handle:
+        steps_after = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps_after == [2, 3]
+
+
+def test_printed_upload_hint_quotes_paths_with_spaces(tmp_path, capsys):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import shlex
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "my run dir"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(
+                out_dir,
+                "--max-steps",
+                "2",
+                "--eval-every",
+                "2",
+                "--hf-repo",
+                "your-org/your-model",
+            )
+        )
+    )
+    stdout = capsys.readouterr().out
+    cmd_lines = [line.strip() for line in stdout.splitlines() if "--upload-only" in line]
+    assert len(cmd_lines) == 1
+    tokens = shlex.split(cmd_lines[0])
+    out_idx = tokens.index("--out")
+    assert tokens[out_idx + 1] == str(out_dir)

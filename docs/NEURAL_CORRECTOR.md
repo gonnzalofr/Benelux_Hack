@@ -119,12 +119,14 @@ Outputs are written under `results/neural_corrector/` (gitignored):
 
 - `best_pointer.json` + `generations/step_<N>_<id>/`: authoritative atomic generation pointer and
   SHA-256-verified artifact bundle (`best.pt`, `best.npz`, `best_summary.json`), committed in one
-  rename so interrupted exports never mix generations.
-- `best.npz`: synced top-level portable pure-NumPy weights for the demo laptop (~1.6 MB).
-- `best.pt`: synced top-level PyTorch checkpoint with config, weights, and optimizer state.
+  rename so interrupted exports never mix generations. After an interrupted run, resolve and load
+  the weights directly from the generation directory named by `best_pointer.json` (or resume
+  cleanly to re-sync).
+- `best.npz`, `best.pt`, `best_summary.json`: top-level convenience copies refreshed after
+  `best_pointer.json` switches (~1.6 MB for `.npz`); these convenience copies may lag behind the
+  active generation if training stops right after the pointer switch.
 - `latest.pt`: most recent checkpoint for `--resume`.
 - `eval_log.csv`: flushed per-checkpoint learning curve across all 3 held-out suites.
-- `best_summary.json`: synced top-level best head-to-head comparison against all 4 classical baselines.
 
 **Never commit `.pt` or `.npz` checkpoints to git** (`REVIEW.md` rule 2). Share trained weights
 via the Hugging Face Hub (opt-in only, using credentials from `HF_TOKEN` or `hf auth login`).
@@ -165,38 +167,50 @@ python scripts/run_tap_bench.py --tapper dobot --corrector neural \
 ## Loading Trained Weights on the Demo Laptop
 
 Drop `best.npz` (or `best.pt`) straight into any `bench.run_trial` loop — no GPU or PyTorch
-required for `.npz`. For hardware sessions (`REVIEW.md` rule 3):
+required for `.npz` (after an interrupted training run, prefer the `best.npz` inside the verified
+generation directory named by `best_pointer.json` rather than the top-level convenience copy).
 
-- Keep workspace and joint-limit checks inside the caller-supplied `tap_fn` (since `bench.run_trial`
-  does not enforce workspace bounds).
-- Wrap the **entire trial loop** while torque/hardware is active (including time between `tap_fn`
-  calls and model inference) in a hardware context manager (such as
+The runnable example below is **simulation-only** (`SimTablet` + `TrialLog`). Before connecting a
+real hardware callback (`REVIEW.md` rule 3):
+
+- Check **both** workspace bounds and joint limits inside `tap_fn` before sending any motion
+  command (`bench.run_trial` performs no bounds checks, and `DobotArm.tap()` only checks Cartesian
+  workspace bounds, not joint limits).
+- Wrap the **entire trial session** while torque/hardware is enabled (including time between
+  `tap_fn` calls and neural inference) in a hardware context manager (such as
   `with DobotArm.from_config() as arm:`) or a `try/finally` block that disables torque or returns
   the arm to rest on Ctrl+C or any exception.
 
 ```python
-from benelux_hack.bench import run_trial
-from benelux_hack.dobot import DobotArm
+from pathlib import Path
+
+from benelux_hack.bench import TrialLog, run_trial
+from benelux_hack.bench_sim import SimTablet, nominal_frame
 from benelux_hack.neural_corrector import NeuralCorrector
 
-# Fast pure-NumPy backend (< 1 ms typical on laptop CPU, no torch import)
+# Fast pure-NumPy backend (< 1 ms typical on laptop CPU, no torch import).
+# After an interrupted run, use the path inside the generation named by best_pointer.json.
 corrector = NeuralCorrector.from_npz("results/neural_corrector/best.npz")
 
 # Or load the PyTorch checkpoint directly (CPU or CUDA)
 # corrector = NeuralCorrector.from_pt("results/neural_corrector/best.pt", device="cpu")
 
-# Hardware cleanup wraps the entire session while the arm is active (including time
-# between taps and neural inference). On Ctrl+C or any exception, leaving the `with`
-# block halts motion, lifts to hover/rest, and closes the port safely (REVIEW.md rule 3).
-with DobotArm.from_config() as arm:
+# Simulation-only session example. For hardware, wrap the full trial loop in a session-wide
+# context manager (e.g. `with DobotArm.from_config() as arm:`) or try/finally covering all
+# time while torque is enabled, and check both workspace bounds and joint limits inside tap_fn.
+frame = nominal_frame()
+tablet = SimTablet(seed=0)
+targets = [(210.0, -30.0), (230.0, 20.0)]
 
-    def tap_fn(command_mm: tuple[float, float]) -> tuple[float, float]:
-        # Workspace and joint-limit checks stay inside tap_fn before moving.
-        arm.tap(*command_mm)
-        return read_tablet_touch_mm()  # caller-supplied tablet touch readout
+with TrialLog(Path("results/neural_sim_check.csv")) as log:
+
+    def sim_tap_fn(command_mm: tuple[float, float]) -> tuple[float, float]:
+        return frame.to_mm(tablet.tap(command_mm))
 
     for trial_id, target in enumerate(targets):
-        error_mm = run_trial(trial_id=trial_id, target=target, corrector=corrector, tap=tap_fn)
+        error_mm = run_trial(
+            trial_id=trial_id, target=target, corrector=corrector, tap=sim_tap_fn, log=log
+        )
 ```
 
 ## Pure-NumPy CPU Latency Benchmark
