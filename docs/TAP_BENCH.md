@@ -121,6 +121,10 @@ right = arm -y) is inside the frame's affine map. The pixel size is only a unit:
 pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever unit is used.
 
 **Before a real run:**
+- Every time `DOBOT_TABLET_Z` changes, run `python scripts/dobot_check.py --tap 220 0 --yes` first
+  ([docs/DOBOT.md](DOBOT.md), step 5). It stops the stylus 3 mm above the glass and only taps once
+  you confirm it is not touching. The bench loop taps without that check, so a wrong tablet height
+  would press into the glass on the first trial.
 - Untick **finger mode** on the page. It calls `/api/next` by itself 0.8 s after every touch, which
   steals the loop's trials (the script warns when trial ids jump).
 - Open the page full screen and keep it that way: the touch is normalised by the browser viewport,
