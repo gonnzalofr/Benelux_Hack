@@ -767,6 +767,21 @@ def test_pillow_renderer_follows_svg_defaults_and_refuses_what_it_cannot_draw(mo
     rotated = head + b'<rect width="10" height="10" fill="#fff" transform="rotate(90, 50 50)"/>'
     assert _rendered(rotated + b"</svg>").getpixel((95, 5)) == (255, 255, 255)
 
+    # fill-rule evenodd (attribute or inline style): disjoint subpaths both stay filled, a nested
+    # one is a hole that shows what is underneath (here a red backdrop), not the background.
+    two = (
+        b'<path fill="#fff" style="fill-rule:evenodd" '
+        b'd="M10 10 H30 V30 H10 Z M70 70 H90 V90 H70 Z"/>'
+    )
+    img = _rendered(head + two + b"</svg>")
+    assert img.getpixel((20, 20)) == img.getpixel((80, 80)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+    backdrop = b'<rect width="100" height="100" fill="#f00"/>'
+    ring = b'<path fill="#fff" fill-rule="evenodd" d="M10 10 H90 V90 H10 Z M30 30 H70 V70 H30 Z"/>'
+    img = _rendered(head + backdrop + ring + b"</svg>")
+    assert img.getpixel((20, 50)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (255, 0, 0)
+
     # A stroke width that overflows once scaled also keeps the passthrough.
     svg = head + b'<rect width="50" height="50" stroke="#fff" stroke-width="1e308"/></svg>'
     assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")

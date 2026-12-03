@@ -375,7 +375,7 @@ def _rasterize_svg_with_pil(
     svg_bytes: bytes, width: int, height: int, background: str
 ) -> bytes | None:
     try:
-        from PIL import Image, ImageDraw
+        from PIL import Image, ImageChops, ImageColor, ImageDraw
     except ImportError:
         return None
     try:
@@ -427,6 +427,23 @@ def _rasterize_svg_with_pil(
                 draw.line([*mapped, mapped[0]], fill=stroke, width=stroke_w)
         except ValueError:
             return
+
+    def fill_even_odd(
+        polys: list[list[tuple[float, float]]],
+        rotations: list[tuple[float, float, float]],
+        fill: str,
+    ) -> None:
+        """SVG `fill-rule: evenodd`: a pixel is filled when an odd number of subpaths cover it.
+
+        XOR of one mask per subpath gives exactly that parity, so holes stay open (showing what
+        is underneath) and disjoint subpaths all stay filled.
+        """
+        mask = Image.new("1", image.size, 0)
+        for pts in polys:
+            layer = Image.new("1", image.size, 0)
+            ImageDraw.Draw(layer).polygon(map_pts(pts, rotations), fill=1)
+            mask = ImageChops.logical_xor(mask, layer)
+        image.paste(ImageColor.getrgb(fill), (0, 0, *image.size), mask)
 
     def walk(
         elem: ET.Element,
@@ -507,14 +524,16 @@ def _rasterize_svg_with_pil(
                 except ValueError:
                     return
         elif tag == "path":
-            subpaths = _parse_svg_path_subpaths(elem.attrib.get("d", ""))
-            even_odd = props.get("fill-rule") == "evenodd"
-            for sp_idx, pts in enumerate(subpaths):
-                if len(pts) < 2:
-                    continue
-                if fill is not None and len(pts) >= 3:
-                    sp_fill = background if (even_odd and sp_idx % 2 == 1) else fill
-                    draw_poly(pts, cur_rots, sp_fill, stroke if sp_idx == 0 else None, sw_px)
+            subpaths = [
+                sp for sp in _parse_svg_path_subpaths(elem.attrib.get("d", "")) if len(sp) > 1
+            ]
+            areas = [pts for pts in subpaths if len(pts) >= 3]
+            if fill is not None and len(areas) > 1 and props.get("fill-rule") == "evenodd":
+                fill_even_odd(areas, cur_rots, fill)
+                fill = None  # filled; only the outlines are left to draw
+            for pts in subpaths:
+                if len(pts) >= 3 and (fill is not None or stroke is not None):
+                    draw_poly(pts, cur_rots, fill, stroke, sw_px)
                 elif stroke is not None:
                     try:
                         draw.line(map_pts(pts, cur_rots), fill=stroke, width=sw_px)
