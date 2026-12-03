@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.bench import (  # noqa: E402
     CALIBRATION_INSET_MM,
     DEFAULT_LOG,
+    DEFAULT_MAX_CORRECTION_MM,
+    DEFAULT_MAX_OUTLIER_MM,
     AffineCorrector,
     Corrector,
     MapCorrector,
@@ -80,8 +82,8 @@ def make_corrector(
     name: str,
     frame: TabletFrame,
     jump_mm: float = 2.0,
-    max_correction_mm: float | None = 15.0,
-    max_outlier_mm: float | None = 25.0,
+    max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+    max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
 ) -> Corrector:
     w, h = frame.size_px
     centre = frame.to_mm((w / 2, h / 2))
@@ -94,7 +96,10 @@ def make_corrector(
         )
         return MapCorrector(base, ResidualMap(*frame.bounds_mm())) if name == "map" else base
     if name == "offset":
-        return MeanOffsetCorrector()
+        return MeanOffsetCorrector(
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
     return NoCorrection()
 
 
@@ -142,6 +147,7 @@ def run(
             if tablet is not None and k == args.bump_at:
                 tablet.bump()
                 print("-- bump --")
+            skipped_before = getattr(corrector, "skipped_outliers", 0)
             trial, error = run_app_trial(client, frame, corrector, tapper, log, args.timeout)
             if last_id is not None and trial.trial_id != last_id + 1:
                 print(f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'")
@@ -149,6 +155,12 @@ def run(
             last_id = trial.trial_id
             errors.append(error)
             print(f"trial {trial.trial_id:4d}  {trial.object or '':<8} error {error:6.2f} mm")
+            if getattr(corrector, "skipped_outliers", 0) > skipped_before:
+                print(
+                    f"warning: trial {trial.trial_id} touch skipped as outlier "
+                    f"(>{args.max_outlier_mm:g} mm); learning unchanged "
+                    "(re-calibrate or raise --max-outlier-mm if the tablet moved)"
+                )
             if args.delay:
                 time.sleep(args.delay)
     return errors
@@ -179,14 +191,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-correction-mm",
         type=float,
-        default=15.0,
-        help="clamp |command - target| to this many mm",
+        default=DEFAULT_MAX_CORRECTION_MM,
+        help="clamp |command - target| to this many mm for map/affine/offset (unused by none)",
     )
     parser.add_argument(
         "--max-outlier-mm",
         type=float,
-        default=25.0,
-        help="ignore touches farther than this many mm from the command",
+        default=DEFAULT_MAX_OUTLIER_MM,
+        help=(
+            "ignore touches farther than this many mm from the command "
+            "for map/affine/offset (unused by none)"
+        ),
     )
     parser.add_argument("--calibrate", action="store_true", help="4-corner frame fit first")
     parser.add_argument("--bump-at", type=int, help="sim only: knock the tablet before this trial")

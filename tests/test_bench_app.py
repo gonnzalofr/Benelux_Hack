@@ -10,7 +10,13 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from benelux_hack import config
-from benelux_hack.bench import AffineCorrector, MapCorrector, NoCorrection, TrialLog
+from benelux_hack.bench import (
+    AffineCorrector,
+    MapCorrector,
+    MeanOffsetCorrector,
+    NoCorrection,
+    TrialLog,
+)
 from benelux_hack.bench_app import (
     AppClient,
     AppError,
@@ -255,6 +261,16 @@ def test_make_corrector_wires_jump_and_guard_limits():
     assert mapped.base.max_correction_mm == 10.0
     assert mapped.base.max_outlier_mm == 18.0
 
+    offset = script.make_corrector("offset", frame, max_correction_mm=1.0, max_outlier_mm=5.0)
+    assert isinstance(offset, MeanOffsetCorrector)
+    assert offset.max_correction_mm == 1.0
+    assert offset.max_outlier_mm == 5.0
+    offset.update((220.0, 0.0), (230.0, 0.0))  # 10 mm away > 5 mm outlier cap
+    assert offset.offset == (0.0, 0.0)
+
+    baseline = script.make_corrector("none", frame, max_correction_mm=1.0, max_outlier_mm=5.0)
+    assert isinstance(baseline, NoCorrection)
+
 
 def test_cli_wires_jump_and_guard_flags(client, tmp_path, monkeypatch):
     script = _load_run_tap_bench()
@@ -301,15 +317,53 @@ def test_cli_wires_jump_and_guard_flags(client, tmp_path, monkeypatch):
     "flag_args",
     [
         ["--jump-mm", "0"],
+        ["--jump-mm", "inf"],
         ["--max-correction-mm", "-1"],
+        ["--max-correction-mm", "inf"],
         ["--max-outlier-mm", "nan"],
+        ["--max-outlier-mm=-inf"],
     ],
 )
-def test_cli_rejects_non_positive_guard_flags(flag_args):
+def test_cli_rejects_non_positive_guard_flags(flag_args, capsys):
     script = _load_run_tap_bench()
     with pytest.raises(SystemExit) as exc_info:
         script.main(["--tapper", "sim", *flag_args])
     assert exc_info.value.code == 2
+    assert "must be a finite number > 0" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("corrector_name", ["offset", "affine", "map"])
+def test_run_warns_when_outlier_touch_is_skipped(client, tmp_path, capsys, corrector_name):
+    import argparse
+
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+
+    class OutlierOnFirstTap:
+        def tap(self, trial_id, command):
+            touch_mm = (command[0] + 40.0, command[1]) if trial_id == 1 else command
+            client.post_tap(trial_id, mm_to_norm(frame, touch_mm), frame.size_px)
+
+    args = argparse.Namespace(
+        tapper="sim",
+        trials=2,
+        corrector=corrector_name,
+        jump_mm=2.0,
+        max_correction_mm=15.0,
+        max_outlier_mm=25.0,
+        calibrate=False,
+        bump_at=None,
+        delay=0.0,
+        timeout=1.0,
+        out=tmp_path / "trials.csv",
+    )
+    script.run(args, client, OutlierOnFirstTap(), None, frame=frame, inset_px=100.0)
+    warning_lines = [
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")
+    ]
+    assert len(warning_lines) == 1
+    assert "trial 1" in warning_lines[0]
+    assert "25" in warning_lines[0]
 
 
 @pytest.mark.parametrize(
