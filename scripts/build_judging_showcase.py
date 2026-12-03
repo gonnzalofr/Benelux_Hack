@@ -233,7 +233,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "noise_floor_mm": 0.376,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 435,
+            "pytest_count": 667,
         },
         "corrector_evolution": {
             "trials": n,
@@ -686,12 +686,12 @@ def demo_benchmark_data() -> dict[str, Any]:
                 "id": "test_rigor",
                 "category": "Engineering Rigor",
                 "source": "Measured CI",
-                "pr": "PR #21–#51",
+                "pr": "PR #21–#58",
                 "title": "Automated Pytest Suite & Pure-Stdlib Core",
                 "before": "Ad-hoc hackathon scripts",
-                "after": "419+ automated pytest tests, ruff CI green",
+                "after": "667+ automated pytest tests, ruff CI green",
                 "before_val": 0.0,
-                "after_val": 419.0,
+                "after_val": 667.0,
                 "unit": "tests",
                 "improvement": "Hardware-free core + fake-arm CI",
                 "detail": (
@@ -1484,7 +1484,7 @@ JS_BLOCK = r"""
     const recWin = intVal(EVO.recovery_window, 5);
     const hwTests = HW.find(function (h) { return h.unit === "tests" && h.after_val; });
     const tests = intVal(META.pytest_count, 0) ||
-      (hwTests ? intVal(hwTests.after_val, 435) : 435);
+      (hwTests ? intVal(hwTests.after_val, 667) : 667);
     const hwLat = HW.find(function (h) {
       return h.unit === "ms" && h.after_val &&
         String(h.id || "").toLowerCase().indexOf("latency") >= 0;
@@ -2913,7 +2913,7 @@ def build_html(data: dict[str, Any]) -> str:
     seeds = _safe_int(meta.get("seeds"), 30)
     rmap_seed = _safe_int(rmap.get("seed"), 0)
     generated_at = html.escape(str(meta.get("generated_at", "")))
-    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 435
+    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 667
     noise_floor = _safe_float(
         meta.get("noise_floor_mm") or sim_tab.get("rayleigh_noise_floor_mm"), 0.376
     )
