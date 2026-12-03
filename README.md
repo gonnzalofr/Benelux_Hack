@@ -1,10 +1,14 @@
 # Benelux_Hack
 Benelux Hackathon – Embodied AI track (northstar)
 
-**Resources:** [hackathon crash-course guide](docs/RESOURCES.md)
+## Docs
 
 **Getting started:** set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md),
 or paste the [local agent prompt](docs/LOCAL_AGENT_PROMPT.md) into your AI coding session.
+
+- [Hackathon day brief](docs/BRIEF.md): the challenge, judging criteria, the two arms and the suggested workflow.
+- [Proposed ideas](docs/PROPOSED_IDEAS.md): project starting points from the organisers.
+- [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
 
 ## Contributing
 
