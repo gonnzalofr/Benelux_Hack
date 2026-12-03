@@ -255,3 +255,197 @@ process.stdout.write(JSON.stringify(res));
     # Legacy CSV without scene columns parses cleanly with null bg and NaN lighting.
     assert data["legacy"]["bg"] is None
     assert data["legacyLightNaN"] is True
+
+
+def test_dataset_card_negative_improvement_and_build_in_public_tags(push, tmp_path):
+    # Corrected error (2.30 mm) is 15% worse than uncorrected (2.00 mm): never "removes -15%".
+    rows = [f"{i},10,10,11.2,11.6,2.30\n" for i in range(1, 11)]
+    stats = push.run_stats(write_log(tmp_path / "worse.csv", rows))
+    assert stats["improvement"] == pytest.approx(-0.15)
+    card = push.dataset_card("org/data", stats)
+    assert "15% more error" in card
+    assert "removes -" not in card
+    assert "-15%" not in card
+
+    # Tiny negative improvement that rounds to 0% must not render "-0%".
+    tiny_rows = [f"{i},10,10,11.2,11.6,2.004\n" for i in range(1, 11)]
+    tiny_card = push.dataset_card(
+        "org/data", push.run_stats(write_log(tmp_path / "tiny.csv", tiny_rows))
+    )
+    assert "-0%" not in tiny_card
+    assert "removes 0% of the error" in tiny_card
+
+    # Exact Build-in-Public tags from docs/BRIEF.md (including exact spelling "hackhton").
+    expected_tags = (
+        "tags: [robotics, calibration, northstar, imec-nl-and-partners, beneluxroboticshackhton]"
+    )
+    assert expected_tags in card
+    assert "northstar" in card
+    assert "imec NL and partners" in card
+    assert "#beneluxroboticshackhton" in card
+
+    space_readme = (SCRIPTS.parent / "space" / "README.md").read_text(encoding="utf-8")
+    assert "beneluxroboticshackhton" in space_readme
+    assert "- northstar" in space_readme
+    assert "- imec-nl-and-partners" in space_readme
+    assert "imec NL and partners" in space_readme
+    assert "#beneluxroboticshackhton" in space_readme
+
+    plan_doc = (SCRIPTS.parent / "docs" / "PROJECT_PLAN.md").read_text(encoding="utf-8")
+    assert "imec NL and partners" in plan_doc
+    assert "#beneluxroboticshackhton" in plan_doc
+
+
+def _run_chart_js(search: str, snippet: str) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (SCRIPTS.parent / "chart" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert match, "no inline <script> found in chart/index.html"
+    chart_script = match.group(1)
+
+    runner = r"""
+const vm = require("vm");
+const makeEl = () => ({
+  hidden: false, textContent: "", className: "", style: {},
+  firstChild: { textContent: "" },
+  children: [],
+  clientWidth: 800, clientHeight: 400, width: 800, height: 400,
+  offsetWidth: 120, offsetHeight: 40,
+  classList: { remove() {}, add() {} },
+  addEventListener() {},
+  append(...kids) { this.children.push(...kids); },
+  replaceChildren(...kids) { this.children = kids; },
+  getAttribute: () => null,
+  getContext: () => ({
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillText() {}, setLineDash() {}, arc() {}, fill() {}, save() {}, restore() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }),
+});
+class FakePath2D {
+  moveTo() {}
+  lineTo() {}
+  closePath() {}
+}
+const els = {};
+const ctx = vm.createContext({
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: {
+    documentElement: {},
+    getElementById: (id) => (els[id] ||= makeEl()),
+    createElement: makeEl,
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  location: { search: process.env.CHART_SEARCH || "", hostname: "127.0.0.1" },
+  URLSearchParams,
+  Path2D: FakePath2D,
+  fetch: async () => ({ ok: false, status: 404 }),
+  setTimeout: () => 0,
+  clearTimeout: () => 0,
+  AbortController,
+  Number, Math, Set, Map, Date, Object, Array, JSON, Error,
+  __els: els,
+});
+vm.runInContext(process.env.CHART_SCRIPT, ctx);
+const res = vm.runInContext(`(() => { ${process.env.CHART_SNIPPET} })()`, ctx);
+process.stdout.write(JSON.stringify(res));
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={
+            **os.environ,
+            "CHART_SCRIPT": chart_script,
+            "CHART_SEARCH": search,
+            "CHART_SNIPPET": snippet,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def test_chart_negative_better_label_and_hover_trial_id():
+    snippet = r"""
+const worseCsv = [
+  "trial_id,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+  "1,10,10,11.2,11.6,2.30,1700000001",
+  "2,10,10,11.2,11.6,2.30,1700000002",
+  "3,10,10,11.2,11.6,2.30,1700000003",
+  "4,10,10,11.2,11.6,2.30,1700000004",
+  "5,10,10,11.2,11.6,2.30,1700000005",
+].join("\n");
+({ errors, raw, ids, times } = parseCsv(worseCsv));
+updateStats(false);
+const worseVal = __els.better.firstChild.textContent;
+const worseNote = __els.betterNote.textContent;
+
+hover = 0;
+draw();
+const tipFirst = __els.tip.children[0].textContent;
+
+// With shifted 1-based trial_ids (e.g. after 4 calibration taps) and object match.
+const shiftedCsv = [
+  "trial_id,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+  "5,10,10,11.2,11.6,0.50,1700000005",
+  "6,10,10,11.2,11.6,0.50,1700000006",
+  "7,10,10,11.2,11.6,0.50,1700000007",
+  "8,10,10,11.2,11.6,0.50,1700000008",
+  "9,10,10,11.2,11.6,0.50,1700000009",
+].join("\n");
+({ errors, raw, ids, times } = parseCsv(shiftedCsv));
+tablet = new Map([[5, [{ object: "mug", at: 1700000005 }]]]);
+updateStats(false);
+const goodVal = __els.better.firstChild.textContent;
+const goodNote = __els.betterNote.textContent;
+hover = 0;
+draw();
+const tipShifted = __els.tip.children[0].textContent;
+
+// Without a trial_id column, fallback is still 1-based (Tap 1, not Tap 0).
+({ errors, raw, ids, times } = parseCsv("error_mm\n0.8\n0.6\n"));
+tablet = new Map();
+hover = 0;
+draw();
+const tipNoId = __els.tip.children[0].textContent;
+
+return { worseVal, worseNote, tipFirst, goodVal, goodNote, tipShifted, tipNoId };
+"""
+    res = _run_chart_js("", snippet)
+    assert res["worseVal"] == "15%"
+    assert res["worseNote"] == "more error"
+    assert res["tipFirst"] == "Tap 1"
+    assert res["goodVal"] == "75%"
+    assert res["goodNote"] == "less error"
+    assert res["tipShifted"] == "Tap 5 · mug"
+    assert res["tipNoId"] == "Tap 1"
+
+
+@pytest.mark.parametrize(
+    ("search", "expected_gap"),
+    [
+        ("", 10),
+        ("?gap=", 10),
+        ("?gap=abc", 10),
+        ("?gap=Infinity", 10),
+        ("?gap=4", 4),
+        ("?gap=4.6", 5),
+        ("?gap=0", 1),
+        ("?gap=-5", 1),
+        ("?gap=500", 100),
+    ],
+)
+def test_chart_gap_query_param_clamps_safely(search, expected_gap):
+    snippet = (
+        "const a = [0.5, 0.5, 0.5, 0.5, 4.5, 0.5]; "
+        "return { gap: BUMP_GAP, marks: bumps(a, rolling(a)) };"
+    )
+    res = _run_chart_js(search, snippet)
+    assert res["gap"] == expected_gap
+    if expected_gap <= 4:
+        assert res["marks"] == [4]
+    else:
+        assert res["marks"] == []

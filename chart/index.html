@@ -281,8 +281,12 @@ const ROLL = 5;            // taps in the rolling mean (short, so the line follo
 const TARGET_MM = 1.0;    // the line the arm should get under
 // A tap this far above the rolling mean marks a bump. 2 mm was tuned on the simulator: check it
 // after the first real run and override it with ?bump=<mm> (docs/LIVE_CHART.md).
-const BUMP_JUMP_MM = Number(params.get("bump")) > 0 ? Number(params.get("bump")) : 2.0;
-const BUMP_GAP = 10;      // taps before the first bump mark, and between two marks
+const rawBump = Number(params.get("bump"));
+const BUMP_JUMP_MM = Number.isFinite(rawBump) && rawBump > 0 ? rawBump : 2.0;
+// Taps before the first bump mark, and between two marks; override with ?gap=<n> (clamped 1..100).
+const rawGap = params.get("gap");
+const parsedGap = rawGap !== null && rawGap.trim() !== "" ? Number(rawGap) : NaN;
+const BUMP_GAP = Number.isFinite(parsedGap) ? Math.min(100, Math.max(1, Math.round(parsedGap))) : 10;
 const RECENT = 20;        // taps in the "uncorrected" and "corrected" means
 
 const $ = (id) => document.getElementById(id);
@@ -485,6 +489,7 @@ function updateStats(isNew) {
   if (!n) { // a new run restarted the log: clear the old run's numbers
     for (const id of ["last", "raw", "recent", "hits"]) $(id).textContent = "–";
     $("better").firstChild.textContent = "–";
+    $("betterNote").textContent = "less error";
     $("rawBar").style.width = $("recentBar").style.width = "0";
     $("chip").className = "chip";
     $("chipText").textContent = "Waiting for the first tap";
@@ -509,7 +514,7 @@ function updateStats(isNew) {
   $("rawBar").style.width = arm > 0 ? `${(arm / scale) * 100}%` : "0";
   $("recentBar").style.width = scale > 0 ? `${(recent / scale) * 100}%` : "0";
   const better = n >= ROLL && arm > 0 ? Math.round((1 - recent / arm) * 100) : null;
-  $("better").firstChild.textContent = better === null ? "–" : `${better}%`;
+  $("better").firstChild.textContent = better === null ? "–" : `${Math.abs(better)}%`;
   $("betterNote").textContent = better !== null && better < 0 ? "more error" : "less error";
   const hits = recentTaps.filter((v) => v < TARGET_MM).length;
   $("hits").textContent = `${hits} / ${recentTaps.length}`;
@@ -625,7 +630,8 @@ function draw() {
   g.beginPath(); g.arc(X(hover), Y(errors[hover]), 4, 0, 2 * Math.PI); g.fill();
   const head = document.createElement("div");
   const obj = objectOf(hover);
-  head.textContent = obj ? `Tap ${hover} · ${obj.object}` : `Tap ${hover}`;
+  const tapId = Number.isFinite(ids[hover]) ? ids[hover] : hover + 1;
+  head.textContent = obj ? `Tap ${tapId} · ${obj.object}` : `Tap ${tapId}`;
   const value = document.createElement("div");
   value.className = "v"; value.textContent = `${fmt(errors[hover])} mm`;
   const row = document.createElement("div");

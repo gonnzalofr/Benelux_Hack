@@ -9,8 +9,10 @@ own error and corrects itself. See the [project plan](docs/PROJECT_PLAN.md).
 Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or paste the
 [local agent prompt](docs/LOCAL_AGENT_PROMPT.md) into your AI coding session. Then copy
 `.env.example` to `.env`, fill it in, and check everything with `python scripts/doctor.py`
-(read-only; checks Python, LeRobot, HF login, SO-101 ports and Jetson — use
-`python scripts/dobot_check.py` for the Dobot).
+(read-only; checks Python, Flask, Dobot/pydobot/pyserial, `DOBOT_PORT`/`DOBOT_URL`,
+`DOBOT_TABLET_Z`, tablet app, optional VLM/Jetson, and `--so101` for SO-101) and
+`python scripts/demo_preflight.py` (read-only Friday demo check, or `--rehearse` for an offline
+end-to-end sim check).
 
 ## Docs
 
@@ -42,8 +44,10 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   `bench_fit.py` fits the simulator from real logs; `bench_app.py` connects the loop to the tablet
   app (`AppClient`, `run_app_trial`). `dobot.py` drives the Dobot Magician for the tap bench
   (`DobotArm.tap(x_mm, y_mm)`); `remote_dobot.py` drives it through the Jetson service in
-  `jetson/dobot_service/`; `vlm_grab.py` is the stdlib client for the GPU VLM service.
-- `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
+  `jetson/dobot_service/`; `vlm_grab.py` is the stdlib client for the GPU VLM service;
+  `preflight.py` holds the shared read-only Friday stack checks.
+- `scripts/`: command-line tools: `doctor.py`, `demo_preflight.py` (read-only Friday demo
+  readiness check and `--rehearse` offline sim test), `dobot_check.py` (Dobot pose; moves only with
   `--yes`), `dobot_grid_test.py` (arm-only hover/draw grid test; moves only with `--yes`),
   `tablet_probe.py` (the arm finds the iPad's glass height, docs/DOBOT.md),
   `run_tap_bench.py` (tap-bench loop against the tablet app, `--tapper sim|dobot`),

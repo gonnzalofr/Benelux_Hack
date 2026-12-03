@@ -105,7 +105,7 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 |---|---|
 | 08:30–10:00 | Correction on: run 100+ taps, check the error goes down (C leads, A watches the arm) |
 | 10:00–11:00 | "Bump test": move the tablet, check it recovers. Fix what breaks. |
-| 11:00–11:45 | D: final chart and before/after numbers, post the video (tag **northstar**, **imec NL**, #beneluxroboticshackhton) |
+| 11:00–11:45 | D: final chart and before/after numbers, post the video (tag **northstar**, **imec NL and partners**, #beneluxroboticshackhton) |
 | 11:45–12:30 | Rehearse the 2-minute demo twice. Freeze the code. |
 
 ## Risks and backups

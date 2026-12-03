@@ -1,0 +1,315 @@
+"""Unit and integration tests for scripts/demo_preflight.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from benelux_hack import config
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+
+
+def load_preflight():
+    spec = importlib.util.spec_from_file_location(
+        "demo_preflight_script", SCRIPTS / "demo_preflight.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["demo_preflight_script"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _start_json_server(routes: dict[str, tuple[int, Any]], *, expected_auth: str | None = None):
+    methods: list[tuple[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _handle(self, method: str) -> None:
+            methods.append((method, self.path))
+            if expected_auth is not None and self.headers.get("Authorization") != expected_auth:
+                body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            status, payload = routes.get(self.path, (404, {"error": "not found"}))
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._handle("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._handle("POST")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}", methods
+
+
+def _write_level_json(path: Path, *, z: float = -52.3, tilt: float = 0.22, warnings=None) -> None:
+    payload = {
+        "timestamp": "2026-12-04T08:45:00+01:00",
+        "mode": "auto",
+        "points": [{"index": 1, "x": 220.0, "y": 0.0, "z": z, "residual": 0.04}],
+        "plane": {"a": z, "b": 0.0, "c": 0.0},
+        "tilt_deg": tilt,
+        "centre": {"x": 220.0, "y": 0.0, "z": z},
+        "recommended": {"DOBOT_TABLET_Z": z, "DOBOT_PRESS_MM": 0.5},
+        "warnings": list(warnings or []),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_anchor_json(path: Path, *, z: float = -52.25, tilt: float = 0.18) -> None:
+    payload = {
+        "timestamp": "2026-12-04T08:50:00+01:00",
+        "centre": {"x": 220.0, "y": 0.0, "z": z},
+        "tilt_deg": tilt,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, monkeypatch, capsys):
+    preflight = load_preflight()
+    env_file = tmp_path / ".env"
+    env_file.write_text("# test\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    _write_level_json(results_dir / "tablet_level.json", z=-92.3, tilt=0.22)
+    _write_anchor_json(results_dir / "tablet_anchor.json", z=-92.2, tilt=0.18)
+
+    app_srv, app_url, app_methods = _start_json_server(
+        {
+            "/api/current": (200, {"trial_id": 0, "run_id": "2026-12-04T09:00:00+01:00"}),
+            "/api/screen": (
+                200,
+                {
+                    "mode": "app",
+                    "version": 1,
+                    "shown": {
+                        "version": 1,
+                        "mode": "app",
+                        "display": "fullscreen",
+                        "css_px": [1180, 820],
+                        "at": "2026-12-04T09:00:05+01:00",
+                    },
+                },
+            ),
+        }
+    )
+    dobot_srv, dobot_url, dobot_methods = _start_json_server(
+        {
+            "/health": (
+                200,
+                {
+                    "ok": True,
+                    "connected": False,
+                    "busy": False,
+                    "fault": None,
+                    "tablet": {"surface_z": -92.3},
+                },
+            )
+        },
+        expected_auth="Bearer secret-token",
+    )
+    vlm_srv, vlm_url, vlm_methods = _start_json_server(
+        {"/health": (200, {"ok": True, "backend": "qwen2_vl", "model": "qwen", "device": "cuda:0"})}
+    )
+    try:
+        env = {
+            "DOBOT_URL": dobot_url,
+            "DOBOT_API_TOKEN": "secret-token",
+            "DOBOT_Z_MIN": "-110",
+            "DOBOT_TABLET_Z": "-92.3",
+            "DOBOT_PRESS_MM": "0.5",
+            "APP_URL": app_url,
+            "VLM_URL": vlm_url,
+            "CHART_PORT": "8055",
+        }
+        monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: env.get(name))
+
+        rc = preflight.main(["--results-dir", str(results_dir), "--jump-mm", "2.5"])
+        out = capsys.readouterr().out
+        assert rc == 0, out
+        assert "Demo preflight PASSED" in out
+        assert "tablet_level.json: centre z=-92.30 mm, tilt=0.22 deg" in out
+        assert "tablet_anchor.json: z=-92.20 mm, tilt=0.18 deg" in out
+        assert "tablet screen OK: mode=app, display=fullscreen" in out
+        assert "--corrector affine --jump-mm 2.5" in out
+        assert "http://127.0.0.1:8055/?bump=2.5" in out
+        # Strictly read-only: only GET requests were ever sent.
+        assert all(m == "GET" for m, _ in app_methods + dobot_methods + vlm_methods)
+    finally:
+        for srv in (app_srv, dobot_srv, vlm_srv):
+            srv.shutdown()
+            srv.server_close()
+
+
+@pytest.mark.parametrize(
+    ("screen_payload", "expected_snippet"),
+    [
+        ({"mode": "app", "version": 0, "shown": None}, "shown is null"),
+        (
+            {
+                "mode": "app",
+                "version": 0,
+                "shown": {"version": 0, "mode": "app", "display": "browser"},
+            },
+            "shown.display='browser'",
+        ),
+        (
+            {
+                "mode": "app",
+                "version": 1,
+                "shown": {"version": 1, "mode": "board", "display": "fullscreen"},
+            },
+            "shown.mode='board'",
+        ),
+        (
+            {
+                "mode": "board",
+                "version": 1,
+                "shown": {"version": 1, "mode": "app", "display": "fullscreen"},
+            },
+            "screen mode is 'board'",
+        ),
+    ],
+)
+def test_preflight_screen_check_requires_fullscreen_and_app_mode(screen_payload, expected_snippet):
+    preflight = load_preflight()
+    app_srv, app_url, _ = _start_json_server(
+        {
+            "/api/current": (200, {"trial_id": 0, "run_id": "r1"}),
+            "/api/screen": (200, screen_payload),
+        }
+    )
+    try:
+        rep = preflight.Reporter(quiet=True)
+        preflight.check_app_and_screen(rep, app_url=app_url, timeout=2.0)
+        fails = [r.message for r in rep.results if r.level == "FAIL"]
+        assert fails, rep.results
+        assert any(expected_snippet in m for m in fails), fails
+    finally:
+        app_srv.shutdown()
+        app_srv.server_close()
+
+
+def test_preflight_calibration_files_warn_on_tilt_and_z_mismatch_and_fail_on_bad_json(tmp_path):
+    preflight = load_preflight()
+    _write_level_json(
+        tmp_path / "tablet_level.json", z=-54.0, tilt=1.8, warnings=["tilt too large"]
+    )
+    _write_anchor_json(tmp_path / "tablet_anchor.json", z=-54.2, tilt=0.2)
+
+    rep = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep, tmp_path, active_tablet_z=-50.0)
+    assert rep.failures == 0
+    warns = [r.message for r in rep.results if r.level == "WARN"]
+    assert any("tilt=1.80 deg" in m for m in warns)
+    assert any("tilt too large" in m for m in warns)
+    assert any("differs from tablet_level.json" in m for m in warns)
+    assert any("differs from tablet_anchor.json" in m for m in warns)
+
+    (tmp_path / "tablet_anchor.json").write_text("{broken json", encoding="utf-8")
+    rep2 = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep2, tmp_path, active_tablet_z=-54.0)
+    assert any(r.level == "FAIL" and "tablet_anchor.json" in r.message for r in rep2.results)
+
+
+def _write_rehearsal_csvs(tmp_path: Path, errors: list[float], *, tap_count: int | None = None):
+    trials_csv = tmp_path / "trials.csv"
+    taps_csv = tmp_path / "taps.csv"
+    header = (
+        "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,"
+        "touch_x_mm,touch_y_mm,error_mm,time\n"
+    )
+    lines = [header]
+    for idx, err in enumerate(errors, start=1):
+        lines.append(f"{idx},220,0,220,0,{220 + err},0,{err:.3f},{1700000000 + idx}\n")
+    trials_csv.write_text("".join(lines), encoding="utf-8")
+
+    n_taps = len(errors) if tap_count is None else tap_count
+    tap_lines = ["trial_id,object,touch_x,touch_y\n"]
+    for idx in range(1, n_taps + 1):
+        tap_lines.append(f"{idx},mug,0.5,0.5\n")
+    taps_csv.write_text("".join(tap_lines), encoding="utf-8")
+    return trials_csv, taps_csv
+
+
+def test_verify_rehearsal_outputs_checks_rows_convergence_and_recovery(tmp_path):
+    preflight = load_preflight()
+
+    good_errors = (
+        [3.8, 1.8, 1.1, 0.8, 0.6]
+        + [0.5] * 10
+        + [4.2, 1.6, 0.9, 0.6, 0.5]
+        + [0.45, 0.5, 0.4, 0.55, 0.48]
+    )
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, good_errors)
+    report = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert report.ok, report.issues
+    assert report.trials_count == 25 and report.taps_count == 25
+
+    # Missing tap rows should fail.
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, good_errors, tap_count=20)
+    bad_rows = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert not bad_rows.ok
+    assert any("taps.csv has 20 rows" in i for i in bad_rows.issues)
+
+    # No pre-bump convergence should fail.
+    no_converge = [3.0] * 15 + [4.5, 1.5, 0.8, 0.5, 0.5] + [0.5] * 5
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, no_converge)
+    bad_conv = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert not bad_conv.ok
+    assert any("pre-bump mean error" in i for i in bad_conv.issues)
+
+    # No post-bump recovery should fail.
+    no_recover = [3.5, 1.5, 0.8] + [0.4] * 12 + [4.2] * 10
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, no_recover)
+    bad_rec = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert not bad_rec.ok
+    assert any("post-bump mean error" in i for i in bad_rec.issues)
+
+
+def test_rehearse_end_to_end_offline_leaves_no_repo_artifacts(capsys):
+    pytest.importorskip("flask")
+    preflight = load_preflight()
+
+    repo_results = ROOT / "results"
+    before = {
+        p.name: p.stat().st_mtime_ns
+        for p in (repo_results.iterdir() if repo_results.exists() else [])
+    }
+
+    rc = preflight.main(["--rehearse"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "trials=25, taps=25" in out
+    assert "OK    rehearsal:" in out
+
+    after = {
+        p.name: p.stat().st_mtime_ns
+        for p in (repo_results.iterdir() if repo_results.exists() else [])
+    }
+    assert after == before
