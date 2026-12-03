@@ -57,7 +57,7 @@ CAMERA_VIEW_PORT = 8080  # camera_view.py port that avoids the VLM tunnel (docs/
 DEFAULT_NEURAL_WEIGHTS_NAME = "neural_best.npz"
 SIM_VM = "sim-l4"
 SIM_VM_ZONE = "us-central1-a"
-SIM_VM_RESULTS = "bench/Benelux_Hack/results"
+SIM_VM_RESULTS = "neural_runs"
 SIM_VM_BEST_DIR = f"{SIM_VM_RESULTS}/overnight"
 
 # Substrings of USB-serial bridge descriptions the Dobot Magician shows up as (CH340, CH9102,
@@ -730,7 +730,8 @@ def tablet_z_fix_steps() -> list[str]:
     """The exact red-dot anchor + probe sequence that measures DOBOT_TABLET_Z (docs/DOBOT.md)."""
     return [
         "python scripts/ipad_screen.py centre   (red centre dot on the iPad)",
-        "hold the unlock button, put the stylus ~5 mm above the red dot, release, then: "
+        "hold the unlock button, put the stylus ~0.5-1 mm above the red dot (paper thickness, "
+        "not touching), release, then: "
         "python scripts/tablet_probe.py --save-anchor   (read-only, saves the pose)",
         "python scripts/ipad_screen.py app   (centre mode ignores touches with HTTP 423, so "
         "switch back before probing)",
@@ -1023,8 +1024,8 @@ def neural_fetch_commands(local_path: Path) -> list[str]:
     flags = f"--zone={SIM_VM_ZONE} --project={project}"
     summary_path = local_path.with_name(f"{local_path.stem}_summary.json")
     return [
-        f"gcloud compute ssh {SIM_VM} {flags} -- ls -t {SIM_VM_RESULTS}/*/best.npz"
-        "   # newest first: use that folder instead of overnight/ if it differs",
+        f"gcloud compute ssh {SIM_VM} {flags} -- ls -t /home/*/{SIM_VM_RESULTS}/*/best.npz"
+        "   # newest first: use that exact path instead of neural_runs/overnight/ if it differs",
         f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best.npz "
         f"{display_path(local_path)} {flags}",
         f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best_summary.json "

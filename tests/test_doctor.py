@@ -778,7 +778,7 @@ def test_neural_weights_missing_warns_with_exact_gcloud_fetch_and_never_fails(
     warns = _messages(rep, "WARN")
     assert any("not found" in m and "--corrector affine" in m for m in warns)
     infos = " ".join(_messages(rep, "INFO"))
-    assert "gcloud compute scp sim-l4:bench/Benelux_Hack/results/overnight/best.npz" in infos
+    assert "gcloud compute scp sim-l4:neural_runs/overnight/best.npz" in infos
     assert "--zone=us-central1-a --project=demo-project" in infos
     assert "neural_best_summary.json" in infos
     assert not (tmp_path / "neural_best.npz").exists()

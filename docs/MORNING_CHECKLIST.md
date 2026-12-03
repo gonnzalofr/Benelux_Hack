@@ -22,12 +22,12 @@ command ends in `--yes`.
 ## 08:30 Fetch tonight's model (5 min, before anything else)
 
 ```powershell
-gcloud compute ssh sim-l4 --zone=us-central1-a --project=<PROJECT_ID> -- ls -t bench/Benelux_Hack/results/*/best.npz
-gcloud compute scp sim-l4:bench/Benelux_Hack/results/overnight/best.npz results/neural_best.npz --zone=us-central1-a --project=<PROJECT_ID>
-gcloud compute scp sim-l4:bench/Benelux_Hack/results/overnight/best_summary.json results/neural_best_summary.json --zone=us-central1-a --project=<PROJECT_ID>
+gcloud compute ssh sim-l4 --zone=us-central1-a --project=<PROJECT_ID> -- ls -t /home/*/neural_runs/*/best.npz
+gcloud compute scp sim-l4:neural_runs/overnight/best.npz results/neural_best.npz --zone=us-central1-a --project=<PROJECT_ID>
+gcloud compute scp sim-l4:neural_runs/overnight/best_summary.json results/neural_best_summary.json --zone=us-central1-a --project=<PROJECT_ID>
 ```
 
-If `ls` shows a newer run folder than `overnight/`, copy from that one instead. If the VM is already
+If `ls` shows a newer ablation folder (e.g. `exp2_wide_d192_l4/`) or another teammate's `/home/<user>/neural_runs/...` path, copy from that exact path instead. If the VM is already
 off, use the team's backup copy (work@vitruvian). No weights? The affine baseline still runs; only
 step 4 below waits. `results/neural_best.npz` is the default path; set `NEURAL_WEIGHTS=` in `.env`
 to use another file.
@@ -63,10 +63,11 @@ to use another file.
    Its file names are fresh and timestamped (`results/trials_affine_<YYYYMMDD_HHMM>.csv`, ...), so
    no earlier run is ever overwritten.
 6. **Home, anchor, probe** (about 15 min, step (a) of the plan): `dobot_check.py --home --yes`,
-   `ipad_screen.py centre`, put the stylus about 5 mm above the red dot and run
-   `tablet_probe.py --save-anchor`, then **`ipad_screen.py app` before probing** (centre mode
-   ignores touches with HTTP 423), then `tablet_probe.py --anchor-file ... --max-travel 8 --yes`
-   (the probe starts 5 mm above the saved pose, so 6 mm leaves only 1 mm of margin). Saved z below
+   `ipad_screen.py centre`, put the stylus ~0.5–1 mm above the red dot (paper thickness, not
+   touching) and run `tablet_probe.py --save-anchor`, then **`ipad_screen.py app` before probing**
+   (centre mode ignores touches with HTTP 423), then `tablet_probe.py --anchor-file ...
+   --max-travel 8 --yes` (the probe automatically starts 5 mm above the saved pose, so 6 mm leaves
+   too little margin if the anchor sat >1 mm off the glass). Saved z below
    -80 mm? Add `DOBOT_Z_MIN=-115` to `.env` first. Copy the printed `DOBOT_TABLET_Z=` into `.env`.
 7. **Gate** (1 min): `python scripts/demo_preflight.py` must say `PASSED`. It also prints the
    ready-to-run affine and neural commands.

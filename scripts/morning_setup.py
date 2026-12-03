@@ -352,7 +352,7 @@ def data_run_plan(
         "  # place the iPad centred near arm (220, 0), within ~15 mm in y, so the --calibrate",
         "  # corners stay inside the 310 mm reach; never open the app URL in a laptop browser tab",
         "  python scripts/ipad_screen.py centre              # red centre dot on the iPad",
-        "  # hold the unlock button, put the stylus ~5 mm above the red dot, release:",
+        "  # hold the unlock button, put the stylus ~0.5-1 mm above the red dot (not touching):",
         f"  python scripts/tablet_probe.py --save-anchor --anchor-file {anchor}   # read-only",
         "  python scripts/ipad_screen.py app                 # centre mode ignores touches (423)",
         "  # saved z below -80 mm (tall pen holder)? add DOBOT_Z_MIN=-115 to .env first",
