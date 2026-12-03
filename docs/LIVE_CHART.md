@@ -24,7 +24,8 @@ python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100   # or th
 - Press F11 in the browser for full screen. The layout scales to any screen size.
 - Start the run a minute before the judges arrive, so the first drop is already on screen.
 - When a judge bumps the tablet, point at the red line: the error jumps, then the rolling mean comes
-  back under the green 1 mm line, and the label under "bump" says after how many taps.
+  back under the green 1 mm line, and the flag above it says after how many taps.
+- Hover (or touch) the chart to read any tap's error and the rolling mean at that tap.
 - The rolling mean covers 5 taps and restarts after each bump, so it shows the recovery as it
   happens instead of averaging in the taps from before the bump.
 - "Arm alone" is how far the last 20 taps landed from where the arm was sent (`touch` minus
