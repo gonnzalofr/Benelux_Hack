@@ -1,5 +1,7 @@
 [
-  {"object": "mug", "image": null, "grab": {"x": 0.30, "y": 0.45}},
-  {"object": "pen", "image": null, "grab": {"x": 0.65, "y": 0.35}},
-  {"object": "screw", "image": null, "grab": {"x": 0.50, "y": 0.70}}
+  {"object": "mug", "image": "mug.svg", "grab": {"x": 0.625, "y": 0.5}},
+  {"object": "pen", "image": "pen.svg", "grab": {"x": 0.4434, "y": 0.5423}},
+  {"object": "screw", "image": "screw.svg", "grab": {"x": 0.5313, "y": 0.5}},
+  {"object": "spoon", "image": "spoon.svg", "grab": {"x": 0.375, "y": 0.5}},
+  {"object": "key", "image": "key.svg", "grab": {"x": 0.3688, "y": 0.5}}
 ]

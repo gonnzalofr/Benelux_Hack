@@ -12,13 +12,17 @@ Each trial: POST /api/next -> target (normalised) -> mm -> corrector -> tap -> t
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.bench import (  # noqa: E402
+    CALIBRATION_INSET_MM,
     DEFAULT_LOG,
+    DEFAULT_MAX_CORRECTION_MM,
+    DEFAULT_MAX_OUTLIER_MM,
     AffineCorrector,
     Corrector,
     MapCorrector,
@@ -27,6 +31,7 @@ from benelux_hack.bench import (  # noqa: E402
     ResidualMap,
     TabletFrame,
     TrialLog,
+    real_tablet,
 )
 from benelux_hack.bench_app import (  # noqa: E402
     AppClient,
@@ -38,14 +43,16 @@ from benelux_hack.bench_app import (  # noqa: E402
     run_app_trial,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
+from benelux_hack.dobot import DobotError, WorkspaceError  # noqa: E402
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
   - DOBOT_PORT and the measured DOBOT_TABLET_Z are in .env (docs/DOBOT.md),
   - since DOBOT_TABLET_Z last changed, `python scripts/dobot_check.py --tap 220 0 --yes`
     has stopped the stylus just above the glass (not touching) and its test tap registered,
-  - the tablet sits where the frame guess puts it (centred ~220 mm in front of the base, screen
-    top away from the arm) or use --calibrate, and the area is clear of hands and cables,
+  - the tablet sits where the frame guess puts it (an iPad 11", 264 ppi or TABLET_PPI, landscape,
+    centred ~220 mm in front of the base, screen top away from the arm), then --calibrate,
+  - the area is clear of hands and cables,
   - the page is open full screen on the tablet with 'finger mode' OFF.
 Ctrl+C stops the arm and lifts the stylus."""
 
@@ -60,15 +67,39 @@ class DobotTapper:
         self.arm.tap(*command_mm)
 
 
-def make_corrector(name: str, frame: TabletFrame) -> Corrector:
+def frame_guess(tapper: str) -> tuple[TabletFrame, float]:
+    """Where the tablet is meant to be, and the calibration corner inset (px) for it.
+
+    `sim` keeps the simulator's 10.1" tablet; `dobot` uses the real iPad (`bench.real_tablet`).
+    """
+    if tapper == "sim":
+        return nominal_frame(), 100.0
+    tablet = real_tablet()
+    return tablet.frame(), tablet.px(CALIBRATION_INSET_MM)
+
+
+def make_corrector(
+    name: str,
+    frame: TabletFrame,
+    jump_mm: float = 2.0,
+    max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+    max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+) -> Corrector:
     w, h = frame.size_px
     centre = frame.to_mm((w / 2, h / 2))
-    if name == "map":
-        return MapCorrector(AffineCorrector(centre=centre), ResidualMap(*frame.bounds_mm()))
-    if name == "affine":
-        return AffineCorrector(centre=centre)
+    if name in ("map", "affine"):
+        base = AffineCorrector(
+            centre=centre,
+            jump_mm=jump_mm,
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
+        return MapCorrector(base, ResidualMap(*frame.bounds_mm())) if name == "map" else base
     if name == "offset":
-        return MeanOffsetCorrector()
+        return MeanOffsetCorrector(
+            max_correction_mm=max_correction_mm,
+            max_outlier_mm=max_outlier_mm,
+        )
     return NoCorrection()
 
 
@@ -76,15 +107,39 @@ def mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else float("nan")
 
 
+def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
+    """Check all 4 calibration corners against the arm's workspace before any tap."""
+    from benelux_hack.dobot import tap_waypoints
+
+    if arm.tablet is None:
+        raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
+    for corner_px in frame.corners_px(inset_px):
+        x, y = frame.to_mm(corner_px)
+        for point in tap_waypoints(x, y, arm.tablet):
+            arm.check(*point)
+
+
 def run(
-    args: argparse.Namespace, client: AppClient, tapper: Tapper, tablet: SimTablet | None
+    args: argparse.Namespace,
+    client: AppClient,
+    tapper: Tapper,
+    tablet: SimTablet | None,
+    frame: TabletFrame | None = None,
+    inset_px: float | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
-    frame = nominal_frame()  # the guess: where the tablet is meant to be
+    if frame is None or inset_px is None:
+        frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
     if args.calibrate:
-        frame = calibrate_via_app(client, tapper, frame, args.timeout)
+        frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
         print("Calibrated the tablet frame from 4 corner taps.")
-    corrector = make_corrector(args.corrector, frame)
+    corrector = make_corrector(
+        args.corrector,
+        frame,
+        jump_mm=args.jump_mm,
+        max_correction_mm=args.max_correction_mm,
+        max_outlier_mm=args.max_outlier_mm,
+    )
     errors: list[float] = []
     last_id = None
     with TrialLog(args.out) as log:
@@ -92,6 +147,7 @@ def run(
             if tablet is not None and k == args.bump_at:
                 tablet.bump()
                 print("-- bump --")
+            skipped_before = getattr(corrector, "skipped_outliers", 0)
             trial, error = run_app_trial(client, frame, corrector, tapper, log, args.timeout)
             if last_id is not None and trial.trial_id != last_id + 1:
                 print(f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'")
@@ -99,6 +155,12 @@ def run(
             last_id = trial.trial_id
             errors.append(error)
             print(f"trial {trial.trial_id:4d}  {trial.object or '':<8} error {error:6.2f} mm")
+            if getattr(corrector, "skipped_outliers", 0) > skipped_before:
+                print(
+                    f"warning: trial {trial.trial_id} touch skipped as outlier "
+                    f"(>{args.max_outlier_mm:g} mm); learning unchanged "
+                    "(re-calibrate or raise --max-outlier-mm if the tablet moved)"
+                )
             if args.delay:
                 time.sleep(args.delay)
     return errors
@@ -120,6 +182,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default=default_url(), help="app URL (env APP_URL)")
     parser.add_argument("--trials", type=int, default=40)
     parser.add_argument("--corrector", choices=("map", "affine", "offset", "none"), default="map")
+    parser.add_argument(
+        "--jump-mm",
+        type=float,
+        default=2.0,
+        help="bump-reset threshold in mm for affine/map correctors",
+    )
+    parser.add_argument(
+        "--max-correction-mm",
+        type=float,
+        default=DEFAULT_MAX_CORRECTION_MM,
+        help="clamp |command - target| to this many mm for map/affine/offset (unused by none)",
+    )
+    parser.add_argument(
+        "--max-outlier-mm",
+        type=float,
+        default=DEFAULT_MAX_OUTLIER_MM,
+        help=(
+            "ignore touches farther than this many mm from the command "
+            "for map/affine/offset (unused by none)"
+        ),
+    )
     parser.add_argument("--calibrate", action="store_true", help="4-corner frame fit first")
     parser.add_argument("--bump-at", type=int, help="sim only: knock the tablet before this trial")
     parser.add_argument("--seed", type=int, default=0, help="sim only")
@@ -128,6 +211,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
+    for flag, value in (
+        ("--jump-mm", args.jump_mm),
+        ("--max-correction-mm", args.max_correction_mm),
+        ("--max-outlier-mm", args.max_outlier_mm),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            parser.error(f"{flag} must be a finite number > 0")
     if args.tapper == "dobot" and args.bump_at is not None:
         parser.error("--bump-at is for --tapper sim (bump the real table by hand)")
     if args.bump_at is not None and not 0 < args.bump_at < args.trials:
@@ -136,6 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         print(DOBOT_WARNING)
         print("Not moving: re-run with --yes.")
         return 2
+
+    try:
+        frame, inset_px = frame_guess(args.tapper)
+        if args.calibrate:
+            frame.corners_px(inset_px)
+    except ValueError as error:
+        print(f"Bad tablet frame settings: {error}")
+        return 1
 
     client = AppClient(args.server)
     try:
@@ -148,16 +246,25 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.tapper == "sim":
             tablet = SimTablet(seed=args.seed)
-            errors = run(args, client, SimTapper(client, tablet), tablet)
+            errors = run(
+                args, client, SimTapper(client, tablet), tablet, frame=frame, inset_px=inset_px
+            )
         else:
             from benelux_hack.dobot import DobotArm  # pydobot only needed here
 
-            with DobotArm.from_config() as arm:  # leaving it (also on Ctrl+C) stops the arm
-                errors = run(args, client, DobotTapper(arm), None)
+            try:
+                arm = DobotArm.from_config()
+                if args.calibrate:
+                    check_calibration_plan(frame, inset_px, arm)
+            except (DobotError, ValueError) as error:
+                print(f"Refusing: {error}")
+                return 1
+            with arm:  # leaving it (also on Ctrl+C) stops the arm
+                errors = run(args, client, DobotTapper(arm), None, frame=frame, inset_px=inset_px)
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
         return 130
-    except (AppError, TimeoutError) as error:
+    except (AppError, DobotError, TimeoutError, WorkspaceError) as error:
         print(f"Stopped: {error}")
         return 1
     summarize(errors, args.bump_at)

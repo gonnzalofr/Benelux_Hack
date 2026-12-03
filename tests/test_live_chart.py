@@ -47,6 +47,34 @@ def test_chart_server_serves_page_and_csv(tmp_path, tap_log):
         server.server_close()
 
 
+def test_chart_server_serves_the_tablet_apps_objects(tmp_path, tap_log):
+    app = tmp_path / "app"
+    (app / "static" / "images").mkdir(parents=True)
+    (app / "objects.json").write_text('[{"object": "mug", "image": "mug.svg"}]', encoding="utf-8")
+    (app / "static" / "images" / "mug.svg").write_text("<svg/>", encoding="utf-8")
+    taps = tmp_path / "taps.csv"
+    taps.write_bytes(b"trial_id,object,angle_deg\n1,mug,30\n")
+    server = load("live_chart").make_server("127.0.0.1", 0, tap_log, taps_path=taps, app_dir=app)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(f"{base}/taps.csv") as res:
+            assert res.read() == b"trial_id,object,angle_deg\n1,mug,30\n"
+        with urllib.request.urlopen(f"{base}/objects.json") as res:
+            assert b'"mug.svg"' in res.read()
+        with urllib.request.urlopen(f"{base}/images/mug.svg") as res:
+            assert res.headers["Content-Type"] == "image/svg+xml"
+            assert res.read() == b"<svg/>"
+        # Only plain picture names inside the images folder: nothing else on disk is reachable.
+        for bad in ("../objects.json", "..%2Fobjects.json", "C:mug.svg", ".hidden.svg", "x.txt"):
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(f"{base}/images/{bad}")
+            assert refused.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 class FakeApi:
     def __init__(self):
         self.calls = []

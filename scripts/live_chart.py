@@ -6,6 +6,8 @@
 
 Standard library only. The page polls /trials.csv about twice a second and redraws; the CSV is
 re-read on every request, so it follows the tap bench as it writes (docs/LIVE_CHART.md).
+It also serves the tablet app's own log (/taps.csv), its object list (/objects.json) and the
+object pictures (/images/<file>), so the page can show which object each trial was about.
 The port comes from --port, else CHART_PORT in the environment or .env, else 8050.
 """
 
@@ -24,11 +26,30 @@ from benelux_hack import config  # noqa: E402
 from benelux_hack.bench import DEFAULT_LOG  # noqa: E402
 
 PAGE = config.REPO_ROOT / "chart" / "index.html"
+APP_DIR = config.REPO_ROOT / "app"
+TAPS_LOG = config.REPO_ROOT / "results" / "taps.csv"  # written by app/server.py
 DEFAULT_PORT = 8050
+IMAGE_TYPES = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
-def make_server(host: str, port: int, csv_path: Path, page: Path = PAGE) -> ThreadingHTTPServer:
-    """An HTTP server for the chart page (/) and the tap log (/trials.csv). Port 0 picks one."""
+def make_server(
+    host: str,
+    port: int,
+    csv_path: Path,
+    page: Path = PAGE,
+    taps_path: Path = TAPS_LOG,
+    app_dir: Path = APP_DIR,
+) -> ThreadingHTTPServer:
+    """An HTTP server for the chart page (/), the tap log (/trials.csv) and, from the tablet app,
+    its log (/taps.csv), object list (/objects.json) and pictures (/images/<file>). Port 0 picks
+    one."""
+    images = app_dir / "static" / "images"
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
@@ -37,9 +58,23 @@ def make_server(host: str, port: int, csv_path: Path, page: Path = PAGE) -> Thre
                 self._send_file(page, "text/html; charset=utf-8")
             elif path == "/trials.csv":
                 self._send_file(csv_path, "text/csv; charset=utf-8")
+            elif path == "/taps.csv":
+                self._send_file(taps_path, "text/csv; charset=utf-8")
+            elif path == "/objects.json":
+                self._send_file(app_dir / "objects.json", "application/json")
+            elif path.startswith("/images/"):
+                # Only a plain file name with a picture extension: no folders, no "..", no drive.
+                name = path.removeprefix("/images/")
+                kind = IMAGE_TYPES.get(Path(name).suffix.lower())
+                if kind is None or any(c in name for c in "/\\:") or name.startswith("."):
+                    self.send_error(HTTPStatus.NOT_FOUND, "Not an object picture")
+                    return
+                self._send_file(images / name, kind)
             else:
                 self.send_error(
-                    HTTPStatus.NOT_FOUND, "Not found: the chart serves / and /trials.csv"
+                    HTTPStatus.NOT_FOUND,
+                    "Not found: the chart serves /, /trials.csv, /taps.csv, /objects.json "
+                    "and /images/<file>",
                 )
 
         def _send_file(self, path: Path, content_type: str) -> None:
@@ -76,6 +111,9 @@ def default_port() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--csv", type=Path, default=DEFAULT_LOG, help="tap log to plot")
+    parser.add_argument(
+        "--taps", type=Path, default=TAPS_LOG, help="the tablet app's log, for object names"
+    )
     parser.add_argument("--port", type=int, help=f"default: CHART_PORT or {DEFAULT_PORT}")
     parser.add_argument(
         "--host",
@@ -86,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     port = args.port if args.port is not None else default_port()
-    server = make_server(args.host, port, args.csv.resolve())
+    server = make_server(args.host, port, args.csv.resolve(), taps_path=args.taps.resolve())
     url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:"
     url += str(server.server_address[1]) + "/"
     print(f"Live chart: {url}  (plotting {args.csv})")

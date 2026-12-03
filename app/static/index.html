@@ -9,20 +9,28 @@
   <meta charset="utf-8">
   <!-- Stop the tablet from zooming or scrolling when the stylus taps. -->
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <!-- Opened from the iPad home screen, the page runs without Safari's address bar (like full screen). -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <title>Grasp test bench</title>
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #eee;
                  font-family: sans-serif; touch-action: none; user-select: none; }
     /* The stage fills the whole screen. Photo, target and touch dots sit on top of it. */
     #stage { position: fixed; inset: 0; }
-    /* object-fit: fill stretches the photo to the screen, so photo coords = screen coords. */
-    #photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
+    /* object-fit: fill stretches the photo to the screen, so photo coords = screen coords.
+       The server may turn the photo by an angle; it turns around the screen centre. */
+    #photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+             transform-origin: 50% 50%; }
     #label { position: absolute; top: 40%; width: 100%; text-align: center; font-size: 6vw; opacity: .4; }
     .dot { position: absolute; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
     #target { width: 40px; height: 40px; border: 4px solid #0f0; box-sizing: border-box; }
     .touch { width: 14px; height: 14px; background: #f33; }
     #status { position: absolute; left: 8px; bottom: 8px; font-size: 14px; opacity: .8; }
     #controls { position: absolute; right: 8px; top: 8px; font-size: 14px; }
+    /* Small grey line: viewport size, pixel ratio, full screen or not. Compare it with the
+       calibration board page: both must show the same numbers. */
+    #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #888;
+                pointer-events: none; }
   </style>
 </head>
 <body>
@@ -32,6 +40,7 @@
     <div id="target" class="dot" hidden></div>
   </div>
   <div id="status">Connecting...</div>
+  <div id="viewport"></div>
   <div id="controls">
     <!-- Finger mode: the page asks for targets itself (testing without the robot).
          Off by default so it never steals the robot loop's trials. Open /?finger=1 to start with it on. -->
@@ -43,9 +52,41 @@
     let tapped = false;  // true after this trial's tap: ignore more touches until the next target
     let startingTrial = false;  // true while our POST /api/next is on its way: send only one at a time
     let polling = false;  // true while a poll is running: slow Wi-Fi must not pile up polls
+    let fullscreenAsked = false;  // true after the first tap, which only asks for full screen
 
     const $ = (id) => document.getElementById(id);
     $("fingerMode").checked = new URLSearchParams(location.search).get("finger") === "1";
+
+    // How the page is shown, like the calibration board page (scripts/board_server.py):
+    // "fullscreen", "standalone" (opened from the home screen) or "browser" (address bar showing).
+    function displayMode() {
+      if (document.fullscreenElement || document.webkitFullscreenElement) return "fullscreen";
+      if (navigator.standalone === true || matchMedia("(display-mode: standalone)").matches)
+        return "standalone";
+      return "browser";
+    }
+
+    // The small grey line in the corner: viewport in CSS px, devicePixelRatio, full screen or not.
+    // The calibration board page must show the same viewport, or camera targets will be off.
+    function showViewport() {
+      const mode = displayMode();
+      $("viewport").textContent = window.innerWidth + " x " + window.innerHeight + " css px · dpr "
+        + (window.devicePixelRatio || 1) + " · "
+        + (mode === "browser" ? "NOT full screen" + (fullscreenAsked ? "" : " (tap once)") : mode);
+    }
+
+    // The first tap only asks for full screen (it is not sent as a trial tap, see onTouch).
+    // It runs on "click" because browsers only allow full screen right after a real tap.
+    function enterFullscreen() {
+      if (fullscreenAsked) return;
+      fullscreenAsked = true;
+      if (displayMode() === "browser") {
+        const el = document.documentElement;
+        const req = el.requestFullscreen || el.webkitRequestFullscreen;
+        try { const p = req && req.call(el); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      }
+      showViewport();
+    }
 
     // Finger mode: ask the server for a new target. Shows the problem if the server says no.
     async function startTrial() {
@@ -61,10 +102,22 @@
       }
     }
 
+    // Turn the photo clockwise by the server's angle; the server turned the grab point the same way,
+    // for the screen shape in trial.aspect. If this screen now has another shape (page reloaded or
+    // resized), squeeze sideways by k around the turn so the grab point still lands on the target:
+    // the photo looks a little skewed, but the green ring stays on its grab point.
+    function placePhoto() {
+      const angle = trial.angle || 0;
+      const k = trial.aspect ? (window.innerWidth / window.innerHeight) / trial.aspect : 1;
+      $("photo").style.transform =
+        "scale(" + k + ", 1) rotate(" + angle + "deg) scale(" + 1 / k + ", 1)";
+    }
+
     // Draw the current trial: photo (or the object name) and the green target ring.
     function draw() {
       $("photo").hidden = !trial.image;
       if (trial.image) $("photo").src = trial.image;
+      placePhoto();
       $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
       $("target").hidden = !trial.target;
       if (trial.target) {
@@ -80,15 +133,18 @@
       if (polling) return;
       polling = true;
       try {
-        const res = await fetch("/api/current");
+        // Send our screen size so the server can turn the grab point to match the turned photo.
+        const res = await fetch("/api/current?w=" + window.innerWidth + "&h=" + window.innerHeight);
         const data = await res.json();
         // Finger mode and nothing shown yet: ask the server for the first target.
         if (data.trial_id === 0 && $("fingerMode").checked) {
           await startTrial();
           return;
         }
-        if (data.trial_id !== trial.trial_id) { trial = data; draw(); }
-        $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "");
+        // A new trial, or the server restarted (new run_id: its trial ids start again at 1).
+        if (data.trial_id !== trial.trial_id || data.run_id !== trial.run_id) { trial = data; draw(); }
+        $("status").textContent = "trial " + trial.trial_id + (trial.object ? " · " + trial.object : "")
+          + (trial.angle ? " · " + Math.round(trial.angle) + "°" : "");
       } catch (e) {
         $("status").textContent = "server not reachable";
       } finally {
@@ -98,10 +154,13 @@
 
     // Every touch (finger, stylus or mouse) ends up here.
     async function onTouch(ev) {
+      // Not full screen yet: this first tap only goes full screen (enterFullscreen, on "click").
+      if (!fullscreenAsked && displayMode() === "browser") return;
       // One tap per trial (see API.md): skip double taps and taps before a target is shown.
       if (tapped || !trial.target) return;
       tapped = true;
       const tappedTrial = trial.trial_id;  // the trial this touch belongs to
+      const tappedRun = trial.run_id;  // the server run this touch belongs to
 
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
@@ -120,6 +179,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             trial_id: tappedTrial,
+            run_id: tappedRun,  // so a tap from before a server restart is not scored wrongly
             touch: touch,
             touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
             screen_px: { w: w, h: h },
@@ -138,15 +198,15 @@
         reply = await res.json();
       } catch (e) {
         // Not saved (Wi-Fi drop or server error). If that trial is still on screen, unlock it so
-        // the next touch can try again. A newer trial has its own `tapped`: leave it alone.
-        if (trial.trial_id === tappedTrial) tapped = false;
+        // the next touch can try again. A newer trial or server run has its own `tapped`.
+        if (trial.trial_id === tappedTrial && trial.run_id === tappedRun) tapped = false;
         dot.remove();
         $("status").textContent = "tap not saved (" + e.message + "), tap again";
         return;
       }
       $("status").textContent = reply.error
         ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
-        : "tap saved (no target yet)";
+        : (reply.note || "tap saved (no target yet)");
       nextTargetInFingerMode();
     }
 
@@ -158,9 +218,15 @@
     }
 
     $("stage").addEventListener("pointerdown", onTouch);
+    $("stage").addEventListener("click", enterFullscreen);
+    const onViewportChange = () => { placePhoto(); showViewport(); };
+    window.addEventListener("resize", onViewportChange);
+    document.addEventListener("fullscreenchange", onViewportChange);
+    document.addEventListener("webkitfullscreenchange", onViewportChange);
+    showViewport();
     setInterval(poll, 300);
     poll();
-    // TODO (Tuana): a button to go full screen, bigger photos, a nicer target marker.
+    // TODO (Tuana): bigger photos, a nicer target marker.
   </script>
 </body>
 </html>

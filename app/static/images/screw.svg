@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
+  <!-- Screw lying flat, seen from above. Grab point: the shaft at (850, 500). -->
+  <rect x="620" y="472" width="420" height="56" fill="#9a9a9a"/>
+  <g stroke="#6f6f6f" stroke-width="8">
+    <line x1="680" y1="472" x2="700" y2="528"/><line x1="740" y1="472" x2="760" y2="528"/>
+    <line x1="800" y1="472" x2="820" y2="528"/><line x1="860" y1="472" x2="880" y2="528"/>
+    <line x1="920" y1="472" x2="940" y2="528"/><line x1="980" y1="472" x2="1000" y2="528"/>
+  </g>
+  <polygon points="1040,472 1100,500 1040,528" fill="#9a9a9a"/>
+  <circle cx="570" cy="500" r="75" fill="#c4c4c4"/>
+  <rect x="525" y="492" width="90" height="16" fill="#555"/>
+</svg>

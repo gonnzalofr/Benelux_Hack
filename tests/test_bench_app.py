@@ -1,6 +1,7 @@
 import csv
 import importlib.util
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,12 +9,20 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from benelux_hack.bench import AffineCorrector, NoCorrection, TrialLog
+from benelux_hack import config
+from benelux_hack.bench import (
+    AffineCorrector,
+    MapCorrector,
+    MeanOffsetCorrector,
+    NoCorrection,
+    TrialLog,
+)
 from benelux_hack.bench_app import (
     AppClient,
     AppError,
     SimTapper,
     calibrate_via_app,
+    default_url,
     mm_to_norm,
     norm_to_mm,
     norm_to_px,
@@ -21,6 +30,7 @@ from benelux_hack.bench_app import (
     run_app_trial,
 )
 from benelux_hack.bench_sim import CENTRE_MM, SIZE_PX, SimTablet, nominal_frame
+from benelux_hack.dobot import DobotError, WorkspaceError
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_tap_bench.py"
 GRABS = [(0.30, 0.45), (0.65, 0.35), (0.50, 0.70)]  # like app/objects.json
@@ -105,6 +115,16 @@ def test_sim_touch_reported_normalised_lands_back_on_the_command():
 
 
 # -- client ----------------------------------------------------------------------------------
+
+
+def test_default_url_uses_ipv4_loopback(monkeypatch):
+    env: dict[str, str] = {}
+    monkeypatch.setattr(config, "get", lambda name: env.get(name))
+    assert default_url() == "http://127.0.0.1:5000"
+    env["APP_PORT"] = "5055"
+    assert default_url() == "http://127.0.0.1:5055"
+    env["APP_URL"] = "http://192.168.1.5:5000"
+    assert default_url() == "http://192.168.1.5:5000"
 
 
 def test_wait_for_tap_skips_taps_left_from_an_earlier_server_run(app, client):
@@ -208,9 +228,230 @@ def test_calibration_through_the_app_absorbs_mounting_error(client):
         assert norm_to_mm(frame, touch) == pytest.approx(command, abs=1e-6)
 
 
-def test_dobot_refuses_without_yes(capsys):
+def _load_run_tap_bench():
     spec = importlib.util.spec_from_file_location("run_tap_bench", SCRIPT)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
+    return script
+
+
+def test_dobot_refuses_without_yes(capsys):
+    script = _load_run_tap_bench()
     assert script.main(["--tapper", "dobot", "--server", "http://unused"]) == 2
     assert "MOVES A REAL ARM" in capsys.readouterr().out
+
+
+def test_make_corrector_wires_jump_and_guard_limits():
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+
+    affine = script.make_corrector(
+        "affine", frame, jump_mm=4.5, max_correction_mm=12.0, max_outlier_mm=20.0
+    )
+    assert isinstance(affine, AffineCorrector)
+    assert affine.jump_mm == 4.5
+    assert affine.max_correction_mm == 12.0
+    assert affine.max_outlier_mm == 20.0
+
+    mapped = script.make_corrector(
+        "map", frame, jump_mm=3.5, max_correction_mm=10.0, max_outlier_mm=18.0
+    )
+    assert isinstance(mapped, MapCorrector)
+    assert mapped.base.jump_mm == 3.5
+    assert mapped.base.max_correction_mm == 10.0
+    assert mapped.base.max_outlier_mm == 18.0
+
+    offset = script.make_corrector("offset", frame, max_correction_mm=1.0, max_outlier_mm=5.0)
+    assert isinstance(offset, MeanOffsetCorrector)
+    assert offset.max_correction_mm == 1.0
+    assert offset.max_outlier_mm == 5.0
+    offset.update((220.0, 0.0), (230.0, 0.0))  # 10 mm away > 5 mm outlier cap
+    assert offset.offset == (0.0, 0.0)
+
+    baseline = script.make_corrector("none", frame, max_correction_mm=1.0, max_outlier_mm=5.0)
+    assert isinstance(baseline, NoCorrection)
+
+
+def test_cli_wires_jump_and_guard_flags(client, tmp_path, monkeypatch):
+    script = _load_run_tap_bench()
+    created = []
+    real_make_corrector = script.make_corrector
+
+    def spy_make_corrector(*args, **kwargs):
+        corrector = real_make_corrector(*args, **kwargs)
+        created.append(corrector)
+        return corrector
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(script, "make_corrector", spy_make_corrector)
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--trials",
+            "3",
+            "--corrector",
+            "map",
+            "--jump-mm",
+            "4.5",
+            "--max-correction-mm",
+            "12.0",
+            "--max-outlier-mm",
+            "20.0",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 0
+    assert len(created) == 1
+    assert isinstance(created[0], MapCorrector)
+    assert created[0].base.jump_mm == 4.5
+    assert created[0].base.max_correction_mm == 12.0
+    assert created[0].base.max_outlier_mm == 20.0
+    assert "pydobot" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "flag_args",
+    [
+        ["--jump-mm", "0"],
+        ["--jump-mm", "inf"],
+        ["--max-correction-mm", "-1"],
+        ["--max-correction-mm", "inf"],
+        ["--max-outlier-mm", "nan"],
+        ["--max-outlier-mm=-inf"],
+    ],
+)
+def test_cli_rejects_non_positive_guard_flags(flag_args, capsys):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit) as exc_info:
+        script.main(["--tapper", "sim", *flag_args])
+    assert exc_info.value.code == 2
+    assert "must be a finite number > 0" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("corrector_name", ["offset", "affine", "map"])
+def test_run_warns_when_outlier_touch_is_skipped(client, tmp_path, capsys, corrector_name):
+    import argparse
+
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+
+    class OutlierOnFirstTap:
+        def tap(self, trial_id, command):
+            touch_mm = (command[0] + 40.0, command[1]) if trial_id == 1 else command
+            client.post_tap(trial_id, mm_to_norm(frame, touch_mm), frame.size_px)
+
+    args = argparse.Namespace(
+        tapper="sim",
+        trials=2,
+        corrector=corrector_name,
+        jump_mm=2.0,
+        max_correction_mm=15.0,
+        max_outlier_mm=25.0,
+        calibrate=False,
+        bump_at=None,
+        delay=0.0,
+        timeout=1.0,
+        out=tmp_path / "trials.csv",
+    )
+    script.run(args, client, OutlierOnFirstTap(), None, frame=frame, inset_px=100.0)
+    warning_lines = [
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")
+    ]
+    assert len(warning_lines) == 1
+    assert "trial 1" in warning_lines[0]
+    assert "25" in warning_lines[0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkspaceError("x=320.0 mm is outside [150, 300]"),
+        DobotError("arm did not reach target"),
+    ],
+)
+def test_cli_exits_cleanly_on_dobot_and_workspace_errors(
+    client, tmp_path, monkeypatch, capsys, error
+):
+    import benelux_hack.dobot as dobot_mod
+
+    script = _load_run_tap_bench()
+    exited_with = []
+
+    class FakeArm:
+        @classmethod
+        def from_config(cls):
+            return cls()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            exited_with.append(exc_type)
+            return False
+
+        def tap(self, x, y):
+            raise error
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("TABLET_PPI", raising=False)
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(dobot_mod, "DobotArm", FakeArm)
+    rc = script.main(
+        [
+            "--tapper",
+            "dobot",
+            "--yes",
+            "--trials",
+            "3",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 1
+    assert exited_with == [type(error)]
+    assert f"Stopped: {error}" in capsys.readouterr().out
+
+
+def test_dobot_guess_is_the_ipad_and_sim_keeps_its_tablet(monkeypatch):
+    script = _load_run_tap_bench()
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    assert frame.size_px == (2360, 1640)
+    assert inset_px * 25.4 / 264 == pytest.approx(19.0)
+    frame, inset_px = script.frame_guess("sim")
+    assert frame == nominal_frame()
+    assert inset_px == 100.0
+
+
+def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch):
+    from benelux_hack.dobot import DobotArm, TabletSetup
+
+    script = _load_run_tap_bench()
+    arm = DobotArm(port="FAKE", tablet=TabletSetup(surface_z=-50.0))
+
+    # Default iPad 11" (264 ppi) passes preflight cleanly.
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    script.check_calibration_plan(frame, inset_px, arm)
+
+    # Low TABLET_PPI pushes near corners below x=150: refused before any tap or app trial.
+    monkeypatch.setenv("TABLET_PPI", "233.9")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(WorkspaceError):
+        script.check_calibration_plan(frame, inset_px, arm)
+
+    # Huge TABLET_PPI typo (e.g. 2640) makes inset >= h/2: refused instead of inverted taps.
+    monkeypatch.setenv("TABLET_PPI", "2640")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(ValueError, match="inset"):
+        script.check_calibration_plan(frame, inset_px, arm)
+    # main() also rejects it before contacting the server or opening the arm.
+    assert (
+        script.main(["--tapper", "dobot", "--calibrate", "--yes", "--server", "http://unused"]) == 1
+    )

@@ -106,6 +106,67 @@ The tap z is never guessed: you measure it on the real setup, after homing.
 Measure again after re-homing, after the tablet or arm moves, and after changing the end-effector
 settings in DobotStudio (they change what point the pose refers to).
 
+## Arm-only test (no tablet)
+
+`scripts/dobot_grid_test.py` tests the arm alone: no iPad, no app, no cameras. Home the arm first
+(`python scripts/dobot_check.py --home --yes`). Like `dobot_check.py`, the script prints exactly
+what will move (mode, every grid point in mm, heights, speed) and moves nothing without `--yes`. It
+uses the driver's slow default speed, checks every target against the workspace before connecting,
+and refuses to start if the arm's reported pose is outside the workspace box (it checks the reported
+pose, not a firmware homed flag). Ctrl+C halts the arm, lifts to hover when `DOBOT_TABLET_Z` is
+set, and closes the port; the CSV keeps every move logged until then.
+
+Default grid: 4 x 3 points over x 180 to 260 mm and y -60 to 60 mm. P1 is the corner nearest the
+base on the right (lowest x, lowest y); numbering runs along x, then along y. Change it with
+`--x MIN MAX --y MIN MAX --nx N --ny N`. Each round visits every point once in shuffled order
+(`--seed`, default 0).
+
+### Hover mode: repeatability and timing
+
+```bash
+python scripts/dobot_grid_test.py              # prints the plan; nothing moves
+python scripts/dobot_grid_test.py --yes        # 12 points x 3 rounds at z = 30 mm
+python scripts/dobot_grid_test.py --yes --z 50 --rounds 5
+```
+
+Nothing touches the table: every move is at `--z` (default 30 mm, never below 0 mm — or the tablet
+hover height `DOBOT_TABLET_Z + DOBOT_HOVER_MM` when `DOBOT_TABLET_Z` is set). If the arm starts
+below `--z`, it lifts straight up first before moving sideways.
+For each move it logs the commanded point, the pose the Dobot reports after arriving (it waits
+`--settle` 0.5 s first, because `move_to` returns once within 1 mm), the difference and the move
+time to `results/dobot_grid.csv` (gitignored; each run overwrites it, use `--out` to keep one).
+The summary gives per-point repeatability (largest distance of a reported pose from that point's
+mean), mean and max |reported - commanded|, mean and max move time, and failed moves (timeouts).
+
+**The reported pose is the arm's own encoder estimate**, not where the tool really is. Hover mode
+measures repeatability and timing, **not real accuracy**: a belt that slips or a mis-set
+end-effector offset looks perfect here.
+
+### Draw mode: real accuracy on paper
+
+```bash
+python scripts/dobot_grid_test.py --draw        # prints the plan; nothing moves
+python scripts/dobot_grid_test.py --draw --yes  # cross at P1, then one dot per grid point
+```
+
+1. Put a pen in the holder and tape a sheet of paper (A4 landscape covers the default grid) flat on
+   the table in front of the arm.
+2. Measure the paper height like the tablet ([above](#measure-the-tablet-height-tap-z)): pen tip
+   just touching the paper, `python scripts/dobot_check.py`, note `z`, and set
+   `DOBOT_TABLET_Z` in `.env`. Draw mode refuses to run without it. `DOBOT_PRESS_MM` (default
+   1 mm) is how far the pen is pushed into the paper.
+3. With `--yes` the pen first stops 3 mm above the paper at P1 and asks. Answer `y` only if it
+   hangs just above the paper. It then draws a cross around P1, with a gap in the middle so P1's
+   dot stays visible and a longer arm pointing to +x (away from the base), and puts one dot per
+   point (`--rounds 3` puts three dots on each point to show repeatability on paper too).
+4. Measure. The arm's base is not on the paper, so measure **relative to P1** (the cross centre):
+   - along each row, dot spacing in x (default 26.7 mm); along each column, spacing in y (60 mm);
+   - the diagonals P1-P12 and P4-P9 (equal if the grid is square, 144.2 mm by default);
+   - or photograph the sheet straight from above with a ruler in the picture and read every dot's
+     (dx, dy) from P1 off the photo; the plan prints the expected (dx, dy) for every point.
+   The difference between measured and expected positions is the arm's real accuracy (scale and
+   squareness errors). The size of a cluster of repeated dots is its real repeatability.
+
 ## What pydobot (1.3.2) does and does not do
 
 - `Dobot(port, verbose=False)` (which `dobot.py` does not call, see below) opens the port at
