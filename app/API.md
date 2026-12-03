@@ -33,7 +33,7 @@ same PR and tell the other person.
 1. Someone calls `POST /api/next` (C's robot loop, or the page itself in "finger mode").
    Finger mode is **off** by default, so the robot loop is the only caller. Turn it on with the
    checkbox or by opening `/?finger=1`.
-2. The page polls `GET /api/current` about 3 times a second and redraws when `trial_id` changes.
+2. The page polls `GET /api/current` about 3 times a second and redraws when `trial_id` or `run_id` changes.
 3. When the screen is touched, the page sends `POST /api/tap`.
 4. A and C read results with `GET /api/taps` or straight from `results/taps.csv`.
 
@@ -103,8 +103,9 @@ or the optional `run_id` is not this server's) is saved with empty `object`, tar
 ```
 `run_id` in the tap is optional (the robot loop's simulated tapper doesn't send it); the page
 sends the `run_id` of the trial it tapped.
-**One tap per trial:** a second tap with the same `trial_id` (not 0) is not saved; the reply is
-HTTP 409 `{"ok": false, "message": "..."}`. The page also ignores touches until the next target.
+**One tap per trial:** a second tap with the same `trial_id` (not 0) and `run_id` is not saved; the
+reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
+The page also ignores touches until the next target.
 
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
@@ -116,10 +117,12 @@ One row per tap, columns in this order:
 
 `trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, run_id`
 
-`angle_deg` is the photo rotation of that trial. `run_id` is the server run that saved the row
-(see `GET /api/current`), so rows with the same `trial_id` from different runs can be told apart.
+`angle_deg` is the photo rotation of that trial. `run_id` is the tap's server run (the `run_id`
+sent with the tap, or this server's `run_id` when omitted; see `GET /api/current`), so rows with
+the same `trial_id` from different runs can be told apart.
 New columns are only ever added at the end. If `taps.csv` has other columns (written by an
-older server), the server renames it to `taps-old-<date>-<time>.csv` and starts a new file.
+older server), the server renames it to `taps-old-<date>-<time>.csv` (before the next trial or tap)
+and starts a new file.
 `GET /api/taps` returns these rows as they are in the CSV: every value is a string (empty for
 "none"). `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
 

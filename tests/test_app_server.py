@@ -205,3 +205,115 @@ def test_run_id_is_in_every_trial_reply_and_tap_row(server):
     assert row["run_id"] == server.RUN_ID
     header = server.TAPS_FILE.read_text(encoding="utf-8").splitlines()[0]
     assert header.split(",") == server.CSV_COLUMNS and header.endswith(",angle_deg,run_id")
+
+
+def test_bench_first_trial_does_not_time_out_after_old_csv_archive(server):
+    from benelux_hack.bench_app import AppClient
+
+    # An existing taps.csv from an older server (no run_id column) already has a trial-1 row.
+    old_header = ",".join(server.CSV_COLUMNS[:-1])
+    server.TAPS_FILE.write_text(old_header + "\n1,mug" + ",0" * 13 + "\n", encoding="utf-8")
+
+    flask_client = server.app.test_client()
+    now = [0.0]
+
+    def call(method: str, path: str, body: dict | None = None):
+        res = flask_client.open(path, method=method, json=body)
+        assert res.status_code == 200, res.get_json()
+        return res.get_json()
+
+    bench = AppClient(
+        "http://fake", sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0]
+    )
+    bench._call = call
+
+    # bench.next_trial() calls POST /api/next and then counts stale rows via GET /api/taps.
+    # The old-schema CSV must already be archived so stale is 0 and wait_for_tap() finds the tap.
+    trial = bench.next_trial()
+    assert trial.stale == 0
+    bench.post_tap(trial.trial_id, (0.4, 0.6), (1280, 800))
+    touch = bench.wait_for_tap(trial.trial_id, timeout=1.0, skip=trial.stale)
+    assert touch == pytest.approx((0.4, 0.6))
+    assert len(list(server.TAPS_FILE.parent.glob("taps-old-*.csv"))) == 1
+
+
+def test_archiving_twice_in_the_same_second_keeps_both_old_files(server, monkeypatch):
+    class FrozenDatetime(server.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 15, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(server, "datetime", FrozenDatetime)
+    old_header = ",".join(server.CSV_COLUMNS[:-1])
+    client = server.app.test_client()
+    for _ in range(2):
+        server.TAPS_FILE.write_text(old_header + "\n1,mug" + ",0" * 13 + "\n", encoding="utf-8")
+        trial = client.post("/api/next").get_json()
+        assert (
+            client.post(
+                "/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+            ).status_code
+            == 200
+        )
+    assert len(list(server.TAPS_FILE.parent.glob("taps-old-*.csv"))) == 2
+
+
+def test_foreign_run_tap_does_not_block_current_run_tap_in_either_order(server):
+    client = server.app.test_client()
+
+    # Order 1: a delayed tap from an earlier run arrives before this run's real tap.
+    t1 = client.post("/api/next", json={"object": "mug"}).get_json()
+    foreign_1 = {"trial_id": t1["trial_id"], "touch": {"x": 0.1, "y": 0.2}, "run_id": "old"}
+    r_foreign = client.post("/api/tap", json=foreign_1)
+    assert r_foreign.status_code == 200
+    assert r_foreign.get_json()["error"] is None and "unknown" in r_foreign.get_json()["note"]
+    # Duplicate from the same earlier run is still rejected.
+    assert client.post("/api/tap", json=foreign_1).status_code == 409
+
+    # Current run's tap for trial 1 must still succeed and be scored.
+    real_1 = {"trial_id": t1["trial_id"], "touch": t1["target"], "run_id": server.RUN_ID}
+    r_real = client.post("/api/tap", json=real_1)
+    assert r_real.status_code == 200
+    assert r_real.get_json()["error"]["dist"] == pytest.approx(0.0)
+    # Duplicate from the current run is still rejected.
+    assert client.post("/api/tap", json=real_1).status_code == 409
+
+    # Order 2: current run taps trial 2 first (omitting run_id, like SimTapper), then earlier run.
+    t2 = client.post("/api/next", json={"object": "mug"}).get_json()
+    assert (
+        client.post(
+            "/api/tap", json={"trial_id": t2["trial_id"], "touch": t2["target"]}
+        ).status_code
+        == 200
+    )
+    r_late_foreign = client.post(
+        "/api/tap",
+        json={"trial_id": t2["trial_id"], "touch": {"x": 0.2, "y": 0.3}, "run_id": "old"},
+    )
+    assert r_late_foreign.status_code == 200
+    assert (
+        r_late_foreign.get_json()["error"] is None
+        and "unknown" in r_late_foreign.get_json()["note"]
+    )
+
+    # Order 3: an empty-string run_id is not this server's run and must not block the current run.
+    t3 = client.post("/api/next", json={"object": "mug"}).get_json()
+    r_empty = client.post(
+        "/api/tap", json={"trial_id": t3["trial_id"], "touch": {"x": 0.3, "y": 0.4}, "run_id": ""}
+    )
+    assert r_empty.status_code == 200 and r_empty.get_json()["error"] is None
+    r_real_3 = client.post("/api/tap", json={"trial_id": t3["trial_id"], "touch": t3["target"]})
+    assert r_real_3.status_code == 200 and r_real_3.get_json()["error"]["dist"] == pytest.approx(
+        0.0
+    )
+
+    # Saved CSV rows preserve the tap's run_id (foreign taps are not stamped with server.RUN_ID).
+    rows = client.get("/api/taps").get_json()
+    assert [(r["trial_id"], r["run_id"], r["dist"] != "") for r in rows] == [
+        ("1", "old", False),
+        ("1", server.RUN_ID, True),
+        ("2", server.RUN_ID, True),
+        ("2", "old", False),
+        ("3", "", False),
+        ("3", server.RUN_ID, True),
+    ]

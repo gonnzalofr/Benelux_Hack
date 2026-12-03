@@ -160,6 +160,7 @@
       if (tapped || !trial.target) return;
       tapped = true;
       const tappedTrial = trial.trial_id;  // the trial this touch belongs to
+      const tappedRun = trial.run_id;  // the server run this touch belongs to
 
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
@@ -178,7 +179,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             trial_id: tappedTrial,
-            run_id: trial.run_id,  // so a tap from before a server restart is not scored wrongly
+            run_id: tappedRun,  // so a tap from before a server restart is not scored wrongly
             touch: touch,
             touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
             screen_px: { w: w, h: h },
@@ -197,15 +198,15 @@
         reply = await res.json();
       } catch (e) {
         // Not saved (Wi-Fi drop or server error). If that trial is still on screen, unlock it so
-        // the next touch can try again. A newer trial has its own `tapped`: leave it alone.
-        if (trial.trial_id === tappedTrial) tapped = false;
+        // the next touch can try again. A newer trial or server run has its own `tapped`.
+        if (trial.trial_id === tappedTrial && trial.run_id === tappedRun) tapped = false;
         dot.remove();
         $("status").textContent = "tap not saved (" + e.message + "), tap again";
         return;
       }
       $("status").textContent = reply.error
         ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
-        : "tap saved (no target yet)";
+        : (reply.note || "tap saved (no target yet)");
       nextTargetInFingerMode();
     }
 
@@ -218,9 +219,10 @@
 
     $("stage").addEventListener("pointerdown", onTouch);
     $("stage").addEventListener("click", enterFullscreen);
-    window.addEventListener("resize", () => { placePhoto(); showViewport(); });
-    document.addEventListener("fullscreenchange", showViewport);
-    document.addEventListener("webkitfullscreenchange", showViewport);
+    const onViewportChange = () => { placePhoto(); showViewport(); };
+    window.addEventListener("resize", onViewportChange);
+    document.addEventListener("fullscreenchange", onViewportChange);
+    document.addEventListener("webkitfullscreenchange", onViewportChange);
     showViewport();
     setInterval(poll, 300);
     poll();
