@@ -23,7 +23,8 @@ Coordinates are the Dobot's own frame in millimetres: x forward from the base, y
    or run `python -m serial.tools.list_ports -v`. Close DobotStudio first: only one program can
    hold the port.
 3. **Library**, inside your Python environment (`conda activate lerobot` or your `.venv`):
-   `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
+   `pip install "pyserial>=3.5"` (already installed with LeRobot, required in a Dobot-only `.venv`),
+   then `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
    pins `pyserial==3.4`, LeRobot needs `pyserial>=3.5`, and pydobot works with 3.5.
 4. **`.env`:** set `DOBOT_PORT=COMx` (see `.env.example`). The code never guesses a port.
 5. **Check it:** `python scripts/dobot_check.py` connects, prints the pose and disconnects.

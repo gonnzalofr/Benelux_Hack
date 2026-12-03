@@ -36,13 +36,20 @@ execution (calibration, error model, before/after numbers), build in public (a t
   workspace) (#24, #28, Daniel).
 - Dobot Magician driver with safety defaults and homing (#21, Daniel; Gonzalo owns the arm) and the
   required tablet-height check before a real run (#30, Gonzalo).
-- Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime).
+- Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime), plus the
+  per-tap object card (#40).
 - Visual 2D simulator and real-to-sim fit `bench_fit.py` (#34, Gonzalo).
-- Top-down object pictures with a random rotation (#33, Tuana).
+- Top-down object pictures with a random rotation (#33, Tuana) and tablet app trial history,
+  tap-to-full-screen and `run_id` (#41).
+- Arm-only Dobot grid test `scripts/dobot_grid_test.py` (#36) and 11" iPad default frame with
+  corner preflight in `run_tap_bench.py` (#37).
+- Hardened tap-bench correctors (step clamp, outlier guard), clean `DobotError`/`WorkspaceError`
+  exit handling and Windows `127.0.0.1` default URL (#44).
+- GPU VLM grab-point server, client and CLI (`docs/GPU_VLM.md`, #42) and interactive isometric
+  pitch architecture figure (`docs/pitch/`, #39).
 
 **In review:** #32 cameras: two C920s calibrated on a ChArUco board shown on the iPad (Daniel,
-draft until run on hardware). #36 arm-only Dobot grid test, #37 the real bench assumes the iPad
-11", #38 docs polish and `docs/REVIEW_OF_APPROACH.md`.
+draft until run on hardware).
 
 **Next:**
 
@@ -111,8 +118,9 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 
 ## Using the repo
 
-- Arm code goes in `src/benelux_hack/`: `dobot.py` (`DobotArm` context manager: halts queue and
-  lifts stylus on stop) for the Dobot tap bench, and `arm.py` + `safe_robot()` for the SO-101.
+- Arm code goes in `src/benelux_hack/`: `dobot.py` (`DobotArm` context manager: halts on
+  error/Ctrl+C and lifts to hover once settled) for the Dobot tap bench, and `arm.py` +
+  `safe_robot()` for the SO-101.
 - No ports in code: put them in `.env` (see `.env.example`).
 - Tap logs (`results/`) stay out of git.
 - One small PR per part. Branches are named `<name>/<topic>`, e.g. `tuana/test-app`.
@@ -137,10 +145,13 @@ sends every touch to the server, which saves it to `results/taps.csv`.
 
 1. GitHub Desktop: **Fetch origin**, **Pull**.
 2. Activate your Python 3.12 environment (`conda activate lerobot` or your `.venv`), then `pip install flask` (if not already installed).
-3. Start the server: `python app/server.py`. Open `http://localhost:5000/?finger=1` and click: a row
-   appears in `results/taps.csv`.
-4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/` on the tablet.
-   If it doesn't load, allow Python through the Windows firewall (private networks).
+3. Start the server: `python app/server.py`. Open `http://localhost:5000/?finger=1` (port `5000`
+   is the default; use `APP_PORT` if configured differently) and click: a row appears in
+   `results/taps.csv`.
+4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/?finger=1`
+   on the tablet for the finger-tap test (leave off `?finger=1` during a robot run, since finger
+   mode is off by default; replace `5000` with `APP_PORT` if configured differently). If it doesn't
+   load, allow Python through the Windows firewall (private networks).
 
 **How you two work together:**
 

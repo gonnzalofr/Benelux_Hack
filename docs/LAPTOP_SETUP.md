@@ -39,8 +39,8 @@ installed, check its version and move on. Don't reinstall it.
   `huggingface-cli login`). Paste the token at the prompt. Never write it to a file in the repo.
 - [ ] **Dev and app tools**, inside the env: `pip install ruff==0.17.6 pytest flask`. That's the
   same ruff version the repo's CI uses, and `flask` is needed for the tablet app and its tests.
-  (On the laptop plugged into the Dobot Magician, also install `pip install --no-deps pydobot`; see
-  [DOBOT.md](DOBOT.md).)
+  (On the laptop plugged into the Dobot Magician, also install `pip install "pyserial>=3.5"` and
+  `pip install --no-deps pydobot`; see [DOBOT.md](DOBOT.md).)
 
 ### USB access to the arm
 
@@ -67,13 +67,14 @@ Pick your OS:
 - [ ] Smoke test, inside the env and the repo folder:
 
   ```bash
-  python -c "import lerobot; print(lerobot.__version__)"
+  python -c "import lerobot; print(lerobot.__version__)"  # only if LeRobot is installed
   ruff check .
   ruff format --check .
   pytest
   ```
 
-  Run the commands one per line: Windows PowerShell 5.1 doesn't support `&&`. All checks must pass.
+  Run the commands one per line: Windows PowerShell 5.1 doesn't support `&&`. Skip the first line
+  if you used the `.venv` option without LeRobot; all applicable checks must pass.
 
 - [ ] When everything works, tick your name on
   [issue #3 (Dev environment for everyone)](https://github.com/gonnzalofr/Benelux_Hack/issues/3).

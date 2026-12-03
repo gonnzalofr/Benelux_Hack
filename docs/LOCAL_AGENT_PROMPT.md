@@ -35,7 +35,8 @@ it.
    my own token myself. Never write it to a file in the repo.
 5. **Dev and app tools**, inside the env: `pip install ruff==0.17.6 pytest flask`. That's the same
    ruff version the repo's CI uses, and `flask` is needed for the tablet app and its tests. (On the
-   Dobot laptop, also run `pip install --no-deps pydobot`; see `docs/DOBOT.md`.)
+   Dobot laptop, also run `pip install "pyserial>=3.5"` and `pip install --no-deps pydobot`; see
+   `docs/DOBOT.md`.)
 6. **USB access to the arm**:
    - Linux: add me to the `dialout` group (`sudo usermod -aG dialout $USER`, then log out and
      back in).
@@ -53,9 +54,10 @@ it.
 3. Copy `.env.example` to `.env` (it's already gitignored) for machine-specific values
    (`DOBOT_PORT` / `DOBOT_TABLET_Z` for the tap bench, or `ROBOT_FOLLOWER_PORT` /
    `ROBOT_LEADER_PORT` for the SO-101). Leave values empty until hardware is plugged in.
-4. Smoke test: `python -c "import lerobot; print(lerobot.__version__)"`, then `ruff check .`,
+4. Smoke test: if LeRobot was installed, run `python -c "import lerobot; print(lerobot.__version__)"`
+   (skip that line on a `.venv` setup without LeRobot), then run `ruff check .`,
    `ruff format --check .` and `pytest` in the repo, as separate commands (Windows PowerShell 5.1
-   doesn't support `&&`). Check that each one succeeds.
+   doesn't support `&&`). Check that each applicable command succeeds.
 5. When everything works, tick my name on issue #3 (Dev environment for everyone):
    `gh issue view 3 -R gonnzalofr/Benelux_Hack`, then edit the checkbox next to my username.
 

@@ -150,8 +150,11 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes   #
 
 Each trial: `POST /api/next` gives a target (normalised) -> mm -> `corrector.command` -> tap ->
 the touch is saved by the app -> `GET /api/taps?since=` reads it back -> mm -> `corrector.update` ->
-one row in `results/trials.csv`. Its `trial_id` is the app's, so it joins `results/taps.csv` (the
-app's log, in normalised units) on `trial_id`.
+one row in `results/trials.csv`. Its `trial_id` is the app's, so within one server run it joins
+`results/taps.csv` (the app's log, in normalised units) on `trial_id`. Because `trial_id` restarts
+at 1 whenever `app/server.py` restarts while `results/taps.csv` keeps earlier rows, filter
+`taps.csv` by its `run_id` column (or `server_time`) — or archive/move `results/taps.csv` before
+starting the server for a fresh run — so a join does not mix earlier runs into the current one.
 
 - `--tapper sim`: `SimTablet` decides where the stylus lands and the script POSTs that touch to
   `/api/tap` exactly as the page does, so the server, its CSV and the loop all run for real.
@@ -209,6 +212,6 @@ none` and `affine` (the default is now `map`; mean error in mm):
 | affine + `--calibrate` | 0.59 | 0.46 | 3.75 | 0.47 |
 
 The affine corrector is back under 1 mm by the third tap after the bump (4.19, 1.43, 0.62 mm).
-These numbers are better than the table above because the app only shows 3 targets (the grab
-points in `app/objects.json`), so the corrector only has to get 3 points right; spread the grab
-points out for a fairer test.
+These numbers are better than the table above because they were measured when `app/objects.json`
+had only 3 fixed targets, so the corrector only had to get 3 points right (the app now ships 5
+objects with random rotation); spread grab points across the safe area for a fairer test.
