@@ -34,6 +34,10 @@ def check_python_tools() -> None:
     has_ffmpeg = shutil.which("ffmpeg")
     report("OK" if has_ffmpeg else "FAIL", "ffmpeg on PATH" if has_ffmpeg else "ffmpeg missing")
     try:
+        report("OK", f"PyAV {importlib.metadata.version('av')} (Jetson cameras, low latency)")
+    except importlib.metadata.PackageNotFoundError:
+        report("WARN", "PyAV missing: pip install av (Jetson cameras lag ~0.2 s more without)")
+    try:
         from huggingface_hub import get_token
 
         logged_in = get_token() is not None

@@ -102,15 +102,32 @@ gives autofocus back.
 **Raw or encoded.** Wendy offers two streams. Raw (`--raw`) is uncompressed and best for sub-pixel
 corners, but Wendy caps one raw frame at 4 MiB - 64 KiB: 1920x1080 YUYV is 4.1 MB, so raw only
 works up to 1280x720 (and only when Wendy captures the camera raw rather than MJPEG). At 1080p the
-camera is therefore read as encoded video (H.264 or VP8) and decoded on the laptop by `ffmpeg`
-(must be on PATH). `WendyCamera` tries raw whenever the size could fit, falls back to encoded and
+camera is therefore read as encoded video (H.264) and decoded on the laptop, in-process by PyAV
+(`pip install av`), or by `ffmpeg` on PATH without it. `WendyCamera` tries raw whenever the size could fit, falls back to encoded and
 says which one it got. Compression softens fine detail, so check the `intrinsics` RMS (< 0.5 px)
 and `pose` reprojection as usual; if they are worse than with the same camera on the laptop, plug
 it into the laptop for calibration.
 
 **Latency.** `read()` always returns the newest frame (older ones are dropped), and
 `WendyCamera.frame_time` is when it reached the laptop; Wendy's stream carries no capture time.
-Not measured on the real Jetson yet (it was offline when this was written): time a first run with `camera_calibrate.py focus --cam wendy:0` and note the fps here.
+The C920s are captured as MJPEG, so Wendy has no raw frames for them at any size: they always
+come as H.264, software-encoded on the Jetson, with no B-frames and a delimiter before each frame.
+`WendyCamera` cuts the stream at those delimiters and decodes each frame the moment it arrives
+(PyAV, about 2-6 ms a frame at 1080p); only the newest picture is converted to BGR. Measured on
+our Jetson with the clock below (median / p90, both cameras open, nothing else streaming):
+
+| | fps per camera | latency |
+| --- | --- | --- |
+| 1080p, before (ffmpeg pipe, default probing) | 7.7 | over 5 s and growing |
+| 1080p, PyAV | 10-11 (15 with one camera) | 245 / 300 ms (215 / 265 with one) |
+| 1080p, ffmpeg fallback (no PyAV) | 10 | 445-495 / 530-590 ms |
+| 1280x720, PyAV | 16-17 | 205-225 / 260-275 ms |
+
+The old delay was all on the laptop: ffmpeg read 5 MB / 5 s ahead before decoding (a ~6 s
+backlog), and a 1080p `bgr24` pipe out of ffmpeg carries only ~8 fps on Windows, fewer than
+arrive, so the backlog never drained. What is left (~0.2 s) is the camera, the Jetson's encoder
+and the link. For a live view or tracking, 1280x720 gives more fps and a bit less delay; keep
+1080p for calibration (intrinsics are per resolution).
 
 ### Measuring camera latency
 

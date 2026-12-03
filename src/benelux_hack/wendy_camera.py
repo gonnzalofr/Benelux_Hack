@@ -9,8 +9,11 @@ Two ways to get the pictures, both from `wendy device camera view --stdout`:
 - raw (`--raw`): uncompressed frames, decoded here (YUYV, UYVY, GREY, Y16). Best for sub-pixel
   corners, but Wendy caps a raw frame at 4 MiB - 64 KiB, so 1920x1080 YUYV (4.1 MB) never fits;
   it works up to 1280x720, and only when Wendy captures the camera raw (not MJPEG).
-- encoded (H.264 or VP8/WebM): piped into an `ffmpeg` subprocess that decodes it to BGR. The
-  default at 1080p. Compression softens fine detail slightly; see docs/CAMERAS.md.
+- encoded (H.264 from our Jetson): read here, cut into frames at the access unit delimiters
+  and decoded in-process by PyAV (`pip install av`) the moment each frame arrives. Without
+  PyAV (or for another codec, e.g. VP8/WebM) an `ffmpeg` subprocess decodes it instead, told
+  not to probe ahead. The default at 1080p, and the only stream for the C920s (captured as
+  MJPEG, so no raw). Compression softens fine detail slightly; see docs/CAMERAS.md.
 
 A reader thread keeps only the latest frame, so `read()` returns a fresh one (it waits for a
 frame newer than the last it returned). `frame_time` is when that frame reached the laptop
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import queue
 import re
 import shutil
 import subprocess
@@ -42,8 +46,11 @@ BYTES_PER_PIXEL = {"YUYV": 2, "UYVY": 2, "GREY": 1, "Y16 ": 2}
 LAYOUT_RE = re.compile(
     r"raw frames: (\d+)x(\d+) (.{4}), (\d+) bytes per line, (\d+) bytes per frame"
 )
-FFMPEG_SIZE_RE = re.compile(r"Video: rawvideo.*?, (\d{2,5})x(\d{2,5})")
-START_TIMEOUT = 20.0  # s until the first frame (Wendy connects, the camera starts, ffmpeg probes)
+FFMPEG_SIZE_RE = re.compile(r"Video: rawvideo\b.*?\b(yuv420p|bgr24)\b.*?, (\d{2,5})x(\d{2,5})")
+AUD = b"\x00\x00\x01\x09"  # start code + access unit delimiter NAL: one before every frame
+CHUNK_BYTES = 1 << 20  # largest read from wendy's stdout; it writes one frame per write
+AU_GAP = 0.005  # s of quiet pipe after which the last bytes are taken as a whole frame
+START_TIMEOUT = 20.0  # s until the first frame (Wendy connects, the camera starts, first keyframe)
 READ_TIMEOUT = 5.0  # s read() waits for a new frame once streaming
 
 
@@ -227,6 +234,7 @@ class WendyCamera:
         self._fake = view_command
         self.device = None if view_command else wendy_device(device)
         self.mode = ""  # "raw" or "encoded" once streaming
+        self.decoder = ""  # encoded only: "pyav" (in-process) or "ffmpeg" (subprocess)
         self.layout: RawLayout | None = None
         self.frame_time = 0.0  # time.time() the latest frame arrived
         self.frames = 0  # frames received
@@ -436,32 +444,104 @@ class WendyCamera:
         self.mode = "raw"
 
     def _start_encoded(self, timeout: float) -> None:
+        """Wendy's encoded stream, read here chunk by chunk and decoded in-process by PyAV
+        (H.264, the Jetson's codec) or, without PyAV or for another codec, by `ffmpeg`."""
         gen = self._gen
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise SystemExit("ffmpeg is not on PATH: it decodes the Jetson's video stream")
         wendy = self._popen(
             self._command(raw=False),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        chunks: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+
+        def wendy_reader() -> None:
+            try:
+                while not self._stop.is_set():
+                    chunk = wendy.stdout.read(CHUNK_BYTES)  # whatever is there, up to the size
+                    if not chunk:
+                        break
+                    chunks.put(chunk)
+            except (OSError, ValueError):
+                pass
+            chunks.put(None)
+
+        def decoder() -> None:
+            first = chunks.get()
+            if first is None:
+                self._fail("wendy exited before any video", gen)
+                return
+            if is_annex_b(first) and pyav_available():
+                self.decoder = "pyav"
+                self._decode_pyav(first, chunks, gen)
+            else:
+                self.decoder = "ffmpeg"
+                self._decode_ffmpeg(first, chunks, gen, h264=is_annex_b(first))
+
+        self._thread(self._pump_stderr, wendy.stderr, lambda line: None)
+        self._thread(wendy_reader)
+        self._thread(decoder)
+        try:
+            self._wait_first(timeout)
+        except RuntimeError as error:
+            raise SystemExit(f"{self.selector}: no video from the Jetson: {error}") from None
+        self.mode = "encoded"
+
+    def _decode_pyav(self, first: bytes, chunks: queue.SimpleQueue, gen: int) -> None:
+        """Decode each H.264 access unit as soon as it is complete; only the newest picture of
+        a batch is converted to BGR and published (older ones are decoded, as references)."""
+        import av
+
+        codec = av.CodecContext.create("h264", "r")
+        codec.thread_type = "SLICE"  # frame threads would hold frames back
+        codec.thread_count = 0
+        codec.flags |= av.codec.context.Flags.low_delay
+        units = AccessUnits()
+        pending: list[bytes] = units.feed(first)
+        ended = False
+        while not ended and not self._stop.is_set():
+            try:
+                chunk = chunks.get(timeout=AU_GAP if units.buffered else 1.0)
+            except queue.Empty:  # the pipe went quiet: the buffered tail is a whole frame
+                chunk = b""
+            ended = chunk is None
+            pending += units.feed(chunk or b"")
+            if not chunk and units.buffered:
+                pending.append(units.flush())
+            if not pending or (not ended and not chunks.empty()):
+                continue  # more bytes queued (we fell behind): take them all first
+            newest = None
+            for unit in pending:
+                try:
+                    pictures = codec.decode(av.Packet(unit))
+                except av.error.FFmpegError:
+                    continue  # joined mid-stream (no SPS/PPS yet) or a damaged unit
+                if pictures:
+                    newest = pictures[-1]
+            pending = []
+            if newest is not None:
+                self._publish(newest.to_ndarray(format="bgr24"))
+        self._fail("wendy exited", gen)
+
+    def _decode_ffmpeg(self, first: bytes, chunks: queue.SimpleQueue, gen: int, h264: bool) -> None:
+        """Fallback decoder: an `ffmpeg` subprocess fed by us, told not to probe or buffer."""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self._fail("ffmpeg is not on PATH (and PyAV not installed): pip install av", gen)
+            return
         decoder = self._popen(
-            [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "info"]
-            + ["-fflags", "nobuffer", "-flags", "low_delay", "-i", "pipe:0"]
-            + ["-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
-            stdin=wendy.stdout,
+            ffmpeg_command(ffmpeg, h264, yuv=self.width % 2 == 0 and self.height % 2 == 0),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        wendy.stdout.close()  # ffmpeg owns the pipe now; it sees EOF when wendy ends
-        size: list[tuple[int, int]] = []
+        size: list[tuple[int, int, str]] = []
         got_size = threading.Event()
 
         def on_ffmpeg_line(line: str) -> None:
             match = FFMPEG_SIZE_RE.search(line)
             if match and not size:
-                size.append((int(match.group(1)), int(match.group(2))))
+                size.append((int(match.group(2)), int(match.group(3)), match.group(1)))
                 got_size.set()
 
         def ffmpeg_stderr() -> None:
@@ -469,17 +549,16 @@ class WendyCamera:
             got_size.set()
             self._fail("ffmpeg exited", gen)
 
-        def wendy_stderr() -> None:
-            self._pump_stderr(wendy.stderr, lambda line: None)
-
         def frame_reader() -> None:
+            import cv2
             import numpy as np
 
             got_size.wait()
             if not size:
                 return
-            w, h = size[0]
-            n = w * h * 3
+            w, h, pix_fmt = size[0]
+            yuv = pix_fmt == "yuv420p"
+            n = w * h * 3 // 2 if yuv else w * h * 3
             fd = decoder.stdout
             try:
                 while not self._stop.is_set():
@@ -489,15 +568,90 @@ class WendyCamera:
                         if not chunk:
                             raise EOFError("decoder output ended")
                         buf.extend(chunk)
-                    self._publish(np.frombuffer(bytes(buf), np.uint8).reshape(h, w, 3))
+                    if yuv:
+                        i420 = np.frombuffer(buf, np.uint8).reshape(h * 3 // 2, w)
+                        self._publish(cv2.cvtColor(i420, cv2.COLOR_YUV2BGR_I420))
+                    else:
+                        self._publish(np.frombuffer(bytes(buf), np.uint8).reshape(h, w, 3))
             except (OSError, ValueError, EOFError) as error:
                 self._fail(f"encoded stream stopped: {error}", gen)
 
         self._thread(ffmpeg_stderr)
-        self._thread(wendy_stderr)
         self._thread(frame_reader)
+        chunk: bytes | None = first
         try:
-            self._wait_first(timeout)
-        except RuntimeError as error:
-            raise SystemExit(f"{self.selector}: no video from the Jetson: {error}") from None
-        self.mode = "encoded"
+            while chunk is not None and not self._stop.is_set():
+                decoder.stdin.write(chunk)
+                chunk = chunks.get()
+        except (OSError, ValueError):
+            pass
+        try:
+            decoder.stdin.close()  # ffmpeg sees EOF and ends
+        except OSError:
+            pass
+
+
+def is_annex_b(head: bytes) -> bool:
+    """An H.264 Annex B byte stream (what the Jetson sends) starts with a start code."""
+    return head.startswith(b"\x00\x00\x00\x01") or head.startswith(b"\x00\x00\x01")
+
+
+def pyav_available() -> bool:
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def ffmpeg_command(ffmpeg: str, h264: bool, yuv: bool = True) -> list[str]:
+    """ffmpeg reading our pipe without probing ahead (its 5 MB / 5 s default turned into a
+    ~6 s backlog), one frame out per frame in, as yuv420p: half the bytes of bgr24, whose
+    pipe only carried ~8 fps of 1080p on Windows."""
+    if h264:
+        demux = ["-probesize", "32", "-analyzeduration", "0", "-f", "h264"]
+    else:  # e.g. VP8 in WebM: the container header says the rest
+        demux = ["-probesize", "65536", "-analyzeduration", "0"]
+    return (
+        [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "info", *demux]
+        + ["-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay", "-threads", "1"]
+        + ["-i", "pipe:0", "-an", "-fps_mode", "passthrough", "-flush_packets", "1"]
+        + ["-f", "rawvideo", "-pix_fmt", "yuv420p" if yuv else "bgr24", "pipe:1"]
+    )
+
+
+class AccessUnits:
+    """Cuts an H.264 Annex B byte stream into access units at access unit delimiters
+    (start code + NAL type 9, which the Jetson's encoder puts before every frame)."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    @property
+    def buffered(self) -> bool:
+        return bool(self._buf)
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Add bytes; returns the units now known complete (a delimiter follows them).
+        Bytes before the first delimiter stay with the first unit."""
+        self._buf += data
+        units, start = [], 0
+        pos = self._buf.find(AUD)
+        while pos >= 0:
+            nxt = self._buf.find(AUD, pos + len(AUD))
+            if nxt < 0:
+                break
+            cut = nxt - 1 if self._buf[nxt - 1] == 0 else nxt  # 4-byte start code 00 00 00 01
+            if cut > start:
+                units.append(bytes(self._buf[start:cut]))
+            start, pos = cut, nxt
+        del self._buf[:start]
+        return units
+
+    def flush(self) -> bytes:
+        """The buffered tail as a unit. Wendy writes one frame per write, so once the pipe
+        goes quiet the tail is a whole frame: decoding it then saves waiting for the next
+        frame's delimiter (a frame interval, ~70-110 ms)."""
+        tail = bytes(self._buf)
+        self._buf.clear()
+        return tail
