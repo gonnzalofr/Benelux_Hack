@@ -143,9 +143,9 @@ sends the `run_id` of the trial it tapped.
 reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
 The page also ignores touches until the next target.
 
-**Not in app mode:** while the screen mode (below) is `board`, `latency` or `blank`, every tap is
-refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}` and
-nothing is saved or marked as tapped (the page doesn't send them either).
+**Not in app mode:** while the screen mode (below) is `board`, `latency`, `blank` or `centre`,
+every tap is refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
+and nothing is saved or marked as tapped (the page doesn't send them either).
 
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
@@ -162,17 +162,18 @@ scripts switch what that same page shows, without a reload (so full screen is ke
 | `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
 | `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
 | `blank` | black | ignored |
+| `centre` | white canvas with subtle 1 px crosshairs at 50%/50% and a red centre dot (alignment) | ignored |
 
 The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
-The board, clock and blank views live in `app/static/screen.js`, as a layer over the app. A
+The board, clock, blank and centre views live in `app/static/screen.js`, as a layer over the app. A
 `calibration` mode (the 4-corner one proposed below) may be added later.
-Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`)
-or from Python with `benelux_hack.screen.set_screen("board")`.
+Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`,
+`centre`) or from Python with `benelux_hack.screen.set_screen("board")`.
 
 ### `GET /api/screen`
 ```json
 {"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
- "modes": ["app", "board", "latency", "blank"],
+ "modes": ["app", "board", "latency", "blank", "centre"],
  "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
 ```
 The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;

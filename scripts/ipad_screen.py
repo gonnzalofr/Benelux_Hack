@@ -1,8 +1,9 @@
-"""Switch what the iPad shows, without touching it: the tap app, the board, the clock or blank.
+"""Switch what the iPad shows, without touching it: app, board, latency, blank or centre.
 
     python scripts/ipad_screen.py board      # the ChArUco calibration board (camera_calibrate.py)
     python scripts/ipad_screen.py latency    # the latency clock marker (camera_latency.py)
     python scripts/ipad_screen.py blank      # a black screen
+    python scripts/ipad_screen.py centre     # white screen with crosshair and red centre dot
     python scripts/ipad_screen.py app        # back to the tap app
     python scripts/ipad_screen.py            # print the current mode and what the iPad shows
 
@@ -23,14 +24,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.screen import MODES, ScreenError, get_screen, set_screen  # noqa: E402
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("mode", nargs="?", choices=MODES, help="what to show (omit to query)")
     parser.add_argument("--server", help="app URL (default APP_URL or 127.0.0.1:APP_PORT)")
     parser.add_argument(
         "--wait", type=float, default=2.0, help="seconds to wait for the iPad to confirm (0: none)"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.mode is None:
             print(json.dumps(get_screen(args.server), indent=2))
