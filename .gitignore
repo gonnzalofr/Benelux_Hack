@@ -41,3 +41,6 @@ wandb/
 .vscode/
 .idea/
 .DS_Store
+
+# Downloaded simulation models (python scripts/fetch_sim_assets.py)
+third_party/
