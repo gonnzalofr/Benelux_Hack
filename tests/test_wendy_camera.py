@@ -47,13 +47,14 @@ def test_parse_layout():
 
 
 def test_camera_rows_give_the_spec_to_use():
+    # as `wendy --json device camera list` printed it for our two C920s: id 0 is left out
     cams = [
         {"name": "HD Pro Webcam C920", "path": "/dev/video0", "stable_id": "by-id:usb-a"},
-        {"name": "HD Pro Webcam C920", "path": "/dev/video2", "online": False},
+        {"id": 2, "name": "HD Pro Webcam C920", "path": "/dev/video2", "online": False},
     ]
     rows = wc.camera_rows(cams)
     assert rows[0] == ("wendy:0", "wendy:by-id:usb-a", "HD Pro Webcam C920 /dev/video0")
-    assert rows[1][0] == "wendy:1" and rows[1][2].endswith("(offline)")
+    assert rows[1][0] == "wendy:2" and rows[1][1] == "-" and rows[1][2].endswith("(offline)")
 
 
 def yuyv_frame(width=8, height=4, pad=4, left=50, right=200, order="YUYV"):

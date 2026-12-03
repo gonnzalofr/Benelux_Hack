@@ -172,11 +172,11 @@ def list_cameras(device: str | None = None) -> list[dict]:
 
 
 def camera_rows(cameras: list[dict]) -> list[tuple[str, str, str]]:
-    """(spec, stable spec, description) per camera. The id is the JSON `id` when present,
-    else the list position (which is how `camera view --id` numbers them)."""
+    """(spec, stable spec, description) per camera. `--json` leaves out a zero `id` (a camera
+    without one is id 0); ids are not list positions, e.g. two C920s came up as 0 and 2."""
     rows = []
-    for position, cam in enumerate(cameras):
-        cid = cam.get("id", cam.get("device_id", position))
+    for cam in cameras:
+        cid = cam.get("id", 0)
         stable = cam.get("stable_id")
         name = f"{cam.get('name', '?')} {cam.get('path', '')}".strip()
         if cam.get("online") is False:
