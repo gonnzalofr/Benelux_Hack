@@ -1,4 +1,4 @@
-"""Switch what the tablet shows: the tap app, the calibration board, the latency clock or blank.
+"""Switch what the tablet shows: app, calibration board, latency clock, blank or centre dot.
 
 The tablet opens the app's one URL (http://LAPTOP-IP:5000/) once and goes full screen; the app
 server holds a "screen mode" the page polls (app/API.md "Screen mode"). Scripts call:
@@ -20,7 +20,7 @@ import urllib.request
 
 from benelux_hack import config
 
-MODES = ("app", "board", "latency", "blank")
+MODES = ("app", "board", "latency", "blank", "centre")
 
 
 def default_url() -> str:

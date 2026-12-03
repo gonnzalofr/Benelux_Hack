@@ -46,9 +46,9 @@ focus or resolution); the pose is re-run **every setup**, with the iPad in its f
 
 **Open `http://LAPTOP-IP:5000/` once on the iPad** and tap it once for full screen. That is the
 only URL the iPad ever needs: from then on the laptop switches what it shows (the tap app, the
-calibration board, the latency clock or blank) with `python scripts/ipad_screen.py MODE`, and the
-calibration scripts do it themselves, so the viewport (and full screen) never changes between the
-board and the app.
+calibration board, the latency clock, blank or the centre alignment dot) with
+`python scripts/ipad_screen.py MODE`, and the calibration scripts do it themselves, so the viewport
+(and full screen) never changes between the board and the app.
 
 ```bash
 python app/server.py                                    # leave it running; iPad: http://LAPTOP-IP:5000/, tap once
@@ -69,8 +69,10 @@ python scripts/ipad_screen.py app   # if a script left it on another screen
 
 - **Finger mode off** (the default; never open `/?finger=1` for a robot run).
 - **Full screen, and keep it that way.** Touches are normalised by the browser viewport, so showing
-  or hiding the address bar, rotating or zooming changes the mapping. The page has no full-screen
-  button yet (#25 item 4): hide the browser bars (e.g. open it from Add to Home Screen) first.
+  or hiding the address bar, rotating or zooming changes the mapping. Tap the page once with a
+  finger to enter full screen (the first tap only requests full screen and is not sent as a trial
+  tap), or open it from Add to Home Screen (`standalone` mode). Check the bottom-right viewport
+  pill reads `fullscreen` or `standalone`, not `NOT full screen`.
 
 Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) adds a row to
 `results/taps.csv`. Turn finger mode off again and reload nothing after this point.
@@ -78,10 +80,13 @@ Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) 
 ## 4. Tablet height (probe) and one tap check
 
 The arm finds the glass height itself with the probe ([DOBOT.md](DOBOT.md), "Level the tablet
-(probe)"); the page stays open with finger mode off. Measure only the start height by hand: hold
-the unlock button, lower the stylus over the centre of the screen to about **5 mm above** the glass
-(not touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on
-the arm's power switch:
+(probe)"); the page stays open with finger mode off. To align the stylus visually over the middle of
+the screen, you can run `python scripts/ipad_screen.py centre` (white screen with thin crosshairs
+and a red centre dot), then switch back with `python scripts/ipad_screen.py app` before probing
+(taps are ignored outside `app` mode). Measure only the start height by hand: hold the unlock
+button, lower the stylus over the centre of the screen to about **5 mm above** the glass (not
+touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on the
+arm's power switch:
 
 ```bash
 python scripts/tablet_probe.py --start-z <z>                        # plan only; nothing moves
