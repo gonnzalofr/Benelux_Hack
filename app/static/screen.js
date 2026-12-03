@@ -4,6 +4,7 @@
 //   board    the ChArUco calibration board, pixel-exact (like scripts/board_server.py)
 //   latency  the time-coded ArUco clock marker (like scripts/latency_page.py)
 //   blank    a black screen
+//   centre   a white screen with thin crosshairs and a red centre dot (alignment)
 // Everything happens in this one document (no reload, no iframe), so full screen is kept.
 // Uses index.html's globals: displayMode(), enterFullscreen() and fullscreenAsked.
 (() => {
@@ -156,6 +157,7 @@
     layer.className = mode;
     $("boardView").hidden = mode !== "board";
     $("clockView").hidden = mode !== "latency";
+    $("centreView").hidden = mode !== "centre";
     if (mode !== "latency") stopClock();
     if (mode !== "board") ++boardGeneration;
     if (mode === "latency") startClock();
@@ -185,8 +187,8 @@
     }
   }
 
-  // A tap on the board / clock / blank screen: the first one goes full screen (like the app),
-  // later ones toggle the board's info line. Never a trial tap: the layer covers the app.
+  // A tap on the board / clock / blank / centre screen: the first one goes full screen (like the
+  // app), later ones toggle the board's info line. Never a trial tap: the layer covers the app.
   layer.addEventListener("click", () => {
     const first = !fullscreenAsked;
     enterFullscreen();

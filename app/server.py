@@ -5,9 +5,9 @@ Run it on the laptop (conda env "lerobot", after `pip install flask`):
     python app/server.py
 
 Then open http://LAPTOP-IP:5000/ on the tablet (same Wi-Fi) and tap it once for full screen. That
-one page also shows the calibration board, the latency clock or a blank screen when a script
-switches the "screen mode" (`python scripts/ipad_screen.py board`, POST /api/screen), so the
-tablet never needs another URL. The contract with the page is in app/API.md: read it before
+one page also shows the calibration board, the latency clock, a blank screen or the centre dot
+when a script switches the "screen mode" (`python scripts/ipad_screen.py board`, POST /api/screen),
+so the tablet never needs another URL. The contract with the page is in app/API.md: read it before
 changing anything here.
 """
 
@@ -34,8 +34,8 @@ TAPS_FILE = REPO_ROOT / "results" / "taps.csv"
 BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=1
 
 # What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
-# board, the latency clock marker, or nothing. Only "app" records taps.
-SCREEN_MODES = ("app", "board", "latency", "blank")
+# board, the latency clock marker, nothing, or the centre alignment dot. Only "app" records taps.
+SCREEN_MODES = ("app", "board", "latency", "blank", "centre")
 
 # Column order of results/taps.csv. Keep in sync with app/API.md.
 CSV_COLUMNS = [
@@ -391,7 +391,7 @@ def tap():
     with lock:
         mode = screen["mode"]
     if mode != "app":
-        # The board, the clock or a blank screen is showing: a touch there is not a trial tap.
+        # A non-app screen (board, clock, blank or centre) is showing: a touch is not a trial tap.
         message = f"screen mode is {mode!r}, not 'app': tap not recorded"
         return jsonify({"ok": False, "ignored": True, "screen": mode, "message": message}), 423
     touch = data["touch"]
@@ -501,7 +501,7 @@ def get_screen():
 
 @app.post("/api/screen")
 def set_screen():
-    """Switch what the tablet shows: body {"mode": "app" | "board" | "latency" | "blank"}."""
+    """Switch what the tablet shows: body {"mode": ...} for one of SCREEN_MODES."""
     body = request.get_json(silent=True) or {}
     mode = body.get("mode")
     if mode not in SCREEN_MODES:
