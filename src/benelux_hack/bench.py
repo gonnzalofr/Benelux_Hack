@@ -11,6 +11,7 @@ All points are (x, y) tuples in millimetres in the arm frame, except where named
 from __future__ import annotations
 
 import csv
+import json
 import math
 import time
 from collections.abc import Callable, Sequence
@@ -23,6 +24,7 @@ from benelux_hack import config
 Point = tuple[float, float]
 
 DEFAULT_LOG = config.REPO_ROOT / "results" / "trials.csv"
+DEFAULT_FRAME = config.REPO_ROOT / "results" / "tablet_frame.json"  # last real 4-corner fit
 LOG_COLUMNS = (
     "trial_id",
     "target_x_mm",
@@ -162,6 +164,31 @@ class TabletFrame:
             raise ValueError(f"calibration inset {inset_px} px must be in [0, {min(w, h) / 2:g})")
         i = inset_px
         return [(i, i), (w - i, i), (w - i, h - i), (i, h - i)]
+
+    def to_dict(self) -> dict:
+        m = self.px_to_mm
+        return {
+            "px_to_mm": {"a": m.a, "b": m.b, "c": m.c, "d": m.d, "e": m.e, "f": m.f},
+            "size_px": list(self.size_px),
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> TabletFrame:
+        m = d["px_to_mm"]
+        affine = Affine(*(float(m[k]) for k in "abcdef"))
+        return cls(affine, (int(d["size_px"][0]), int(d["size_px"][1])))
+
+    def save(self, path: str | Path = DEFAULT_FRAME) -> Path:
+        """Save the frame (e.g. after the 4-corner calibration) so the cameras can use it."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2))
+        return path
+
+    @classmethod
+    def load(cls, path: str | Path = DEFAULT_FRAME) -> TabletFrame:
+        return cls.from_dict(json.loads(Path(path).read_text()))
 
     def bounds_mm(self) -> tuple[Point, Point]:
         """The screen's bounding box in the arm frame: (min x, min y), (max x, max y)."""
