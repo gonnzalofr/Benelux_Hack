@@ -86,6 +86,11 @@ trial_angles: dict[int, float] = {}
 # Background and light of each trial, for the CSV (same idea as trial_angles).
 trial_scenes: dict[int, dict] = {}
 
+# Manual settings from the page's gear panel (or POST /api/settings). None = random.
+# Every POST /api/next uses these, so the robot loop gets them too without changing its code.
+SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle"]
+settings: dict = dict.fromkeys(SETTING_NAMES)
+
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
 lock = threading.Lock()
@@ -182,11 +187,61 @@ def get_current():
         return jsonify(current)
 
 
+def check_settings(new: dict) -> dict:
+    """Return the settings in `new` (None or "" = random), or raise ValueError on a bad value."""
+    unknown = set(new) - set(SETTING_NAMES)
+    if unknown:
+        raise ValueError(f"unknown setting(s) {sorted(unknown)}; known: {SETTING_NAMES}")
+    clean = {k: (None if v in (None, "") else v) for k, v in new.items()}
+    names = [o["object"] for o in load_objects()]
+    if clean.get("object") is not None and clean["object"] not in names:
+        raise ValueError(f"object {clean['object']!r} is not one of {names}")
+    # pick_scene checks bg, light_deg and light for us.
+    scene_part = {k: v for k, v in clean.items() if k in ("bg", "light_deg", "light")}
+    pick_scene({k: v for k, v in scene_part.items() if v is not None})
+    for key in ("light_deg", "light", "angle"):
+        if clean.get(key) is not None:
+            try:
+                clean[key] = float(clean[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} {clean[key]!r} is not a number") from None
+    return clean
+
+
+def settings_reply():
+    """Settings plus the choices the page can offer in its dropdowns."""
+    names = [o["object"] for o in load_objects()]
+    with lock:
+        return jsonify({"settings": settings, "objects": names, "backgrounds": BACKGROUNDS})
+
+
+@app.get("/api/settings")
+def get_settings():
+    """The manual settings (None = random) and the possible choices."""
+    return settings_reply()
+
+
+@app.post("/api/settings")
+def set_settings():
+    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again."""
+    try:
+        clean = check_settings(request.get_json(silent=True) or {})
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    with lock:
+        settings.update(clean)
+    return settings_reply()
+
+
 @app.post("/api/next")
 def next_trial():
     """Start a new trial with a random (or chosen) object, turned by a random angle."""
     objects = load_objects()
     body = request.get_json(silent=True) or {}
+    # Manual settings fill in what the body doesn't say. Whatever is still missing is random.
+    with lock:
+        chosen = {k: v for k, v in settings.items() if v is not None}
+    body = {**chosen, **body}
     wanted = body.get("object")
     choices = [o for o in objects if o["object"] == wanted] if wanted else objects
     if not choices:

@@ -65,6 +65,20 @@ for a fixed scene (`plain`, light from 315°, strength 0.6). The `POST /api/next
 any part: `{"bg": "metal", "light_deg": 90, "light": 1}`. A bad value answers HTTP 400 with a
 message. The target is never moved by the scene: only the look changes.
 
+### `GET /api/settings` and `POST /api/settings`: manual or random
+Settings say what every new trial uses. `null` (or `""`) means **random**; a value means **fixed**.
+```json
+{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0},
+ "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."]}
+```
+`POST` changes only the settings it names, e.g. `{"bg": "wood"}`, or `{"bg": null}` to make it
+random again; it answers like `GET`. A bad name or value answers HTTP 400 and changes nothing.
+They live on the server (reset when it restarts) and every `POST /api/next` uses them, so the robot
+loop needs no change. A value in the `POST /api/next` body still wins over the settings.
+
+On the page: the ⚙ button opens a panel to set them. In the address: `/?bg=wood&object=mug&light=0.8`
+sets those (others stay as they are); `/?random=1` puts everything back to random.
+
 `aspect` is the screen width / height the target was turned for (`null` when `angle` is 0). If the
 page's screen later has another shape (reloaded, resized, address bar shown), the page squeezes the
 turned photo so its grab point still sits on `target`. `target` never changes during a trial, so

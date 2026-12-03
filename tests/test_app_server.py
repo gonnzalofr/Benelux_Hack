@@ -176,3 +176,29 @@ def test_fixed_scene_when_random_is_off(server, monkeypatch):
     monkeypatch.setenv("APP_RANDOM_SCENE", "0")
     client = server.app.test_client()
     assert client.post("/api/next").get_json()["scene"] == server.DEFAULT_SCENE
+
+
+def test_manual_settings_are_used_by_every_next(server):
+    client = server.app.test_client()
+    reply = client.get("/api/settings").get_json()
+    assert all(v is None for v in reply["settings"].values())  # random by default
+    assert "wood" in reply["backgrounds"] and "mug" in reply["objects"]
+
+    client.post("/api/settings", json={"object": "key", "bg": "wood", "light": 0.5})
+    for _ in range(10):
+        trial = client.post("/api/next").get_json()  # the robot loop sends no body
+        assert trial["object"] == "key"
+        assert trial["scene"]["bg"] == "wood" and trial["scene"]["light"] == 0.5
+
+    client.post("/api/settings", json={"object": None, "bg": ""})  # back to random
+    objects = {client.post("/api/next").get_json()["object"] for _ in range(50)}
+    assert len(objects) > 1
+
+
+def test_bad_settings_are_refused(server):
+    client = server.app.test_client()
+    assert client.post("/api/settings", json={"bg": "lava"}).status_code == 400
+    assert client.post("/api/settings", json={"object": "banana"}).status_code == 400
+    assert client.post("/api/settings", json={"angle": "x"}).status_code == 400
+    assert client.post("/api/settings", json={"colour": "red"}).status_code == 400
+    assert all(v is None for v in client.get("/api/settings").get_json()["settings"].values())

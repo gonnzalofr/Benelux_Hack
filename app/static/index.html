@@ -53,6 +53,19 @@
                          background: rgba(255,255,255,.75); color: #222; }
     #status { left: 8px; bottom: 8px; }
     #controls { right: 8px; top: 8px; }
+    #gear { margin-left: 8px; font-size: 18px; border: none; background: none; cursor: pointer; }
+    /* Settings panel: opened with the gear button. Each setting is "random" or a chosen value. */
+    #panel { position: absolute; right: 8px; top: 44px; width: 290px; padding: 12px 14px;
+             border-radius: 12px; background: rgba(255,255,255,.95); color: #222; font-size: 14px;
+             box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+    #panel h3 { margin: 0 0 8px; font-size: 16px; }
+    #panel .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    #panel .row > span { width: 92px; }
+    #panel select, #panel input[type=range] { flex: 1; }
+    #panel output { width: 40px; text-align: right; }
+    #panel .buttons { display: flex; gap: 8px; margin-top: 12px; }
+    #panel button { flex: 1; padding: 6px; border-radius: 8px; border: 1px solid #999; background: #f4f4f4; }
+    #panel .note { font-size: 12px; color: #666; margin-top: 8px; }
   </style>
 </head>
 <body class="bg-plain">
@@ -67,6 +80,33 @@
     <!-- Finger mode: the page asks for targets itself (testing without the robot).
          Off by default so it never steals the robot loop's trials. Open /?finger=1 to start with it on. -->
     <label><input type="checkbox" id="fingerMode"> finger mode</label>
+    <button id="gear" title="Settings">⚙</button>
+  </div>
+
+  <!-- Settings: choose the object, background and light yourself, or leave them on "random".
+       Saved on the server, so the robot loop uses them too. Same as POST /api/settings (API.md). -->
+  <div id="panel" hidden>
+    <h3>Settings</h3>
+    <div class="row"><span>Object</span><select id="setObject"></select></div>
+    <div class="row"><span>Background</span><select id="setBg"></select></div>
+    <!-- Sliders: tick "random" to let the server choose, untick to use the slider. -->
+    <div class="row"><span>Light from</span>
+      <label><input type="checkbox" id="rndLightDeg" checked> random</label></div>
+    <div class="row"><input type="range" id="setLightDeg" min="0" max="359" value="315">
+      <output id="outLightDeg">315°</output></div>
+    <div class="row"><span>Light strength</span>
+      <label><input type="checkbox" id="rndLight" checked> random</label></div>
+    <div class="row"><input type="range" id="setLight" min="0" max="100" value="60">
+      <output id="outLight">60%</output></div>
+    <div class="row"><span>Turn object</span>
+      <label><input type="checkbox" id="rndAngle" checked> random</label></div>
+    <div class="row"><input type="range" id="setAngle" min="-180" max="180" value="0">
+      <output id="outAngle">0°</output></div>
+    <div class="buttons">
+      <button id="allRandom">All random</button>
+      <button id="apply"><b>Apply</b></button>
+    </div>
+    <div class="note">Used from the next target. In finger mode, Apply shows a new target right away.</div>
   </div>
 
   <script>
@@ -234,7 +274,89 @@
       }
     }
 
+    // ---------- Settings panel ----------
+
+    // Show the server's settings in the panel. `reply` is what /api/settings sends back.
+    function showSettings(reply) {
+      const fill = (select, names, value) => {
+        select.innerHTML = '<option value="">random</option>'
+          + names.map((n) => '<option value="' + n + '">' + n + "</option>").join("");
+        select.value = value || "";
+      };
+      const set = reply.settings;
+      fill($("setObject"), reply.objects, set.object);
+      fill($("setBg"), reply.backgrounds, set.bg);
+      // For each slider: ticked "random" when the setting is empty, else move the slider to it.
+      const slider = (key, box, range, scale) => {
+        $(box).checked = set[key] === null;
+        if (set[key] !== null) $(range).value = Math.round(set[key] * scale);
+      };
+      slider("light_deg", "rndLightDeg", "setLightDeg", 1);
+      slider("light", "rndLight", "setLight", 100);
+      slider("angle", "rndAngle", "setAngle", 1);
+      updateSliderLabels();
+    }
+
+    // The little numbers next to the sliders, and grey out sliders that are on "random".
+    function updateSliderLabels() {
+      $("outLightDeg").textContent = $("setLightDeg").value + "°";
+      $("outLight").textContent = $("setLight").value + "%";
+      $("outAngle").textContent = $("setAngle").value + "°";
+      $("setLightDeg").disabled = $("rndLightDeg").checked;
+      $("setLight").disabled = $("rndLight").checked;
+      $("setAngle").disabled = $("rndAngle").checked;
+    }
+
+    // Send settings to the server. null = random.
+    async function saveSettings(values) {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(values),
+      });
+      const reply = await res.json();
+      if (!res.ok) { $("status").textContent = "settings not saved: " + reply.message; return; }
+      showSettings(reply);
+      if ($("fingerMode").checked) { await startTrial(); poll(); }  // show the change right away
+    }
+
+    // What the panel says now, as settings for the server.
+    function panelValues() {
+      return {
+        object: $("setObject").value || null,
+        bg: $("setBg").value || null,
+        light_deg: $("rndLightDeg").checked ? null : Number($("setLightDeg").value),
+        light: $("rndLight").checked ? null : Number($("setLight").value) / 100,
+        angle: $("rndAngle").checked ? null : Number($("setAngle").value),
+      };
+    }
+
+    $("gear").addEventListener("click", () => { $("panel").hidden = !$("panel").hidden; });
+    $("panel").addEventListener("input", updateSliderLabels);
+    $("apply").addEventListener("click", () => saveSettings(panelValues()));
+    $("allRandom").addEventListener("click", () =>
+      saveSettings({ object: null, bg: null, light_deg: null, light: null, angle: null }));
+
+    // Settings can also come from the address, for scripted runs, e.g.
+    //   /?bg=wood&object=mug&light_deg=90&light=0.8&angle=0     (anything not named stays as it is)
+    //   /?random=1                                               (everything back to random)
+    async function loadSettings() {
+      const params = new URLSearchParams(location.search);
+      const fromUrl = {};
+      for (const key of ["object", "bg", "light_deg", "light", "angle"]) {
+        if (params.has(key)) fromUrl[key] = params.get(key);
+      }
+      if (params.get("random") === "1") {
+        Object.assign(fromUrl, { object: null, bg: null, light_deg: null, light: null, angle: null });
+      }
+      try {
+        if (Object.keys(fromUrl).length) await saveSettings(fromUrl);
+        else showSettings(await (await fetch("/api/settings")).json());
+      } catch (e) { /* server not up yet: the panel stays empty until reload */ }
+    }
+
     $("stage").addEventListener("pointerdown", onTouch);
+    loadSettings();
     window.addEventListener("resize", placePhoto);
     setInterval(poll, 300);
     poll();
