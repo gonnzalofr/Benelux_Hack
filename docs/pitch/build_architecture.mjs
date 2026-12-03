@@ -1,9 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SKILL_DIR = process.env.ANATOMY_SKILL_DIR || "C:/Users/20252331/.agents/skills/anatomy";
+const SKILL_DIR = process.env.ANATOMY_SKILL_DIR || join(homedir(), ".agents", "skills", "anatomy");
 const load = (rel) => import(pathToFileURL(join(SKILL_DIR, rel)).href);
 
 const k = await load("kit/iso-kit.mjs");
@@ -295,7 +296,7 @@ function buildDobotStatic() {
     extra: `<circle class="tb-led-green" cx="${at([ledAt[0], ledAt[1], DOBOT_TOP + 1.4])[0].toFixed(1)}" cy="${at([ledAt[0], ledAt[1], DOBOT_TOP + 1.4])[1].toFixed(1)}" r="1.45"/>`,
   });
 
-  // Rear USB-serial COM5 port boss on the -y face of DOBOT_FLANGE at z = CABLE_Z
+  // Rear USB-serial port boss on the -y face of DOBOT_FLANGE at z = CABLE_Z
   const comPortF = G.frameAlong([-114, DOBOT_FLANGE.y, CABLE_Z], [0, -1, 0]);
   addDisc("dobot", comPortF, 0, 2.3, 1.5, { tone: "mid" }, { name: "dobot.comPort", owner: OWNER });
 
@@ -865,9 +866,9 @@ function buildCablesAndTelemetry() {
     });
   }
 
-  // Cable 1 (Dobot COM5 USB-Serial): rear Dobot flange port -> outer lane y = -73 -> Laptop USB port 3 (x = 100)
+  // Cable 1 (Dobot USB-Serial): rear Dobot flange port -> outer lane y = -73 -> Laptop USB port 3 (x = 100)
   addCable(
-    "cable.dobotCom5",
+    "cable.dobotSerial",
     [
       [-114, DOBOT_FLANGE.y - 2.3, CABLE_Z],
       [-114, -73, CABLE_Z],
