@@ -18,6 +18,8 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [Proposed ideas](docs/PROPOSED_IDEAS.md): project starting points from the organisers.
 - [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
 - [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
+- [Setup and calibration](docs/SETUP_AND_CALIBRATION.md): the checklist to run every time the
+  bench is put together, before any run.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
 - [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults and tablet calibration.
 - [Live chart](docs/LIVE_CHART.md): the demo's accuracy chart and publishing runs to Hugging Face.
