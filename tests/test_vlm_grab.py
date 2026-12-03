@@ -1,0 +1,653 @@
+import http.client
+import importlib.util
+import json
+import sys
+import threading
+import types
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from benelux_hack import config
+from benelux_hack.vlm_grab import (
+    GrabPrediction,
+    VLMError,
+    VLMGrabClient,
+    default_vlm_url,
+    infer_mime,
+    parse_grab_point,
+)
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def load_script(name: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def mock_vlm_server():
+    server_mod = load_script("vlm_server")
+    backend = server_mod.create_backend("mock")
+    server = server_mod.make_server("127.0.0.1", 0, backend, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield base_url, server_mod
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+# -- parse_grab_point ------------------------------------------------------------------------
+
+
+def test_parse_plain_json_with_reasoning():
+    x, y, reasoning = parse_grab_point('{"x": 0.42, "y": 0.61, "reasoning": "mug handle center"}')
+    assert x == pytest.approx(0.42)
+    assert y == pytest.approx(0.61)
+    assert reasoning == "mug handle center"
+
+
+def test_parse_fenced_json_and_prose():
+    text = (
+        "Looking at the top-down view, the handle is on the right:\n"
+        "```json\n"
+        '{"x": 0.72, "y": 0.48, "reasoning": "grip the handle"}\n'
+        "```\n"
+        "Hope that helps!"
+    )
+    x, y, reasoning = parse_grab_point(text)
+    assert x == pytest.approx(0.72)
+    assert y == pytest.approx(0.48)
+    assert reasoning == "grip the handle"
+
+
+def test_parse_unfenced_json_in_prose():
+    x, y, reasoning = parse_grab_point('Best point: {"x": 0.0, "y": 1.0} on edge.')
+    assert (x, y, reasoning) == (0.0, 1.0, "")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_x", "expected_y", "expected_reason"),
+    [
+        ('{"x": 420, "y": 610, "reasoning": "qwen grid"}', 0.42, 0.61, "qwen grid"),
+        ("[0, 1000]", 0.0, 1.0, ""),
+        ("(500, 250)", 0.5, 0.25, ""),
+        ('{"point_2d": [320, 480], "label": "spoon neck"}', 0.32, 0.48, "spoon neck"),
+        ('[{"point_2d": [750, 200], "label": "key bow"}]', 0.75, 0.2, "key bow"),
+    ],
+)
+def test_parse_qwen_1000_scale(raw, expected_x, expected_y, expected_reason):
+    x, y, reasoning = parse_grab_point(raw)
+    assert x == pytest.approx(expected_x)
+    assert y == pytest.approx(expected_y)
+    assert reasoning == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_x", "expected_y"),
+    [
+        ("[0.25, 0.75]", 0.25, 0.75),
+        ("(0.35, 0.65)", 0.35, 0.65),
+        ("Tap the screw head at (0.5313, 0.5).", 0.5313, 0.5),
+        ('{"grab": {"x": 0.625, "y": 0.5}}', 0.625, 0.5),
+    ],
+)
+def test_parse_array_tuple_and_nested_fallbacks(raw, expected_x, expected_y):
+    x, y, _ = parse_grab_point(raw)
+    assert x == pytest.approx(expected_x)
+    assert y == pytest.approx(expected_y)
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        "",
+        "   ",
+        "no coordinates in this text",
+        "{}",
+        "[0.1, 0.2, 0.3]",
+        '{"x": -0.1, "y": 0.5}',
+        '{"x": -10, "y": 500}',
+        '{"x": 1.5, "y": 0.5}',
+        '{"x": 1001, "y": 500}',
+        "[1.2, 0.4]",
+        "(0.5, -0.01)",
+        '{"x": NaN, "y": 0.5}',
+        '{"x": Infinity, "y": 0.5}',
+        '{"x": -Infinity, "y": 0.5}',
+        '{"x": "nan", "y": 0.5}',
+        '{"x": true, "y": 0.5}',
+        "[false, true]",
+        '{"x": "oops", "y": 0.5}',
+    ],
+)
+def test_parse_rejects_invalid_and_out_of_range(bad_text):
+    with pytest.raises(ValueError):
+        parse_grab_point(bad_text)
+
+
+# -- default_vlm_url & infer_mime ------------------------------------------------------------
+
+
+def test_default_vlm_url_uses_loopback_ip_and_env_overrides(monkeypatch):
+    monkeypatch.setattr(config, "load_env", lambda path=config.ENV_FILE: None)
+    monkeypatch.delenv("VLM_URL", raising=False)
+    monkeypatch.delenv("VLM_PORT", raising=False)
+
+    url = default_vlm_url()
+    assert url == "http://127.0.0.1:8090"
+    assert "localhost" not in url
+
+    monkeypatch.setenv("VLM_PORT", "9123")
+    assert default_vlm_url() == "http://127.0.0.1:9123"
+
+    monkeypatch.setenv("VLM_URL", "http://127.0.0.1:9999/")
+    assert default_vlm_url() == "http://127.0.0.1:9999"
+
+
+@pytest.mark.parametrize("bad_port", ["abc", "0", "70000"])
+def test_default_vlm_url_rejects_bad_port(monkeypatch, bad_port):
+    monkeypatch.setattr(config, "load_env", lambda path=config.ENV_FILE: None)
+    monkeypatch.delenv("VLM_URL", raising=False)
+    monkeypatch.setenv("VLM_PORT", bad_port)
+    with pytest.raises(ValueError, match="VLM_PORT"):
+        default_vlm_url()
+
+
+def test_infer_mime_handles_common_image_types():
+    assert infer_mime("mug.png") == "image/png"
+    assert infer_mime("mug.JPG") == "image/jpeg"
+    assert infer_mime("mug.jpeg") == "image/jpeg"
+    assert infer_mime("mug.webp") == "image/webp"
+
+
+# -- end-to-end HTTP server + client ---------------------------------------------------------
+
+
+def test_server_health_and_predict_image_bytes(mock_vlm_server):
+    base_url, _ = mock_vlm_server
+    client = VLMGrabClient(url=base_url)
+
+    health = client.health()
+    assert health == {
+        "ok": True,
+        "backend": "mock",
+        "model": "mock",
+        "device": "cpu",
+        "cuda_available": False,
+    }
+
+    img = b"\xff\xd8\xff\xe0fake-jpeg-payload"
+    pred1 = client.predict_image_bytes(img, object_name="mug", mime="image/jpeg")
+    pred2 = client.predict_image_bytes(img, object_name="mug", mime="image/jpeg")
+    pred_other_obj = client.predict_image_bytes(img, object_name="spoon", mime="image/jpeg")
+    pred_other_img = client.predict_image_bytes(b"different-bytes", object_name="mug")
+
+    assert isinstance(pred1, GrabPrediction)
+    assert 0.2 <= pred1.x <= 0.8
+    assert 0.2 <= pred1.y <= 0.8
+    assert pred1.label == "mug"
+    assert "mug" in pred1.reasoning
+    assert pred1.latency_ms >= 0.0
+    assert pred1.model == "mock"
+    assert (pred1.x, pred1.y) == (pred2.x, pred2.y)
+    assert (pred1.x, pred1.y) != (pred_other_obj.x, pred_other_obj.y)
+    assert (pred1.x, pred1.y) != (pred_other_img.x, pred_other_img.y)
+
+    with pytest.raises(ValueError, match="empty"):
+        client.predict_image_bytes(b"")
+
+
+def test_client_predict_file(mock_vlm_server, tmp_path):
+    base_url, _ = mock_vlm_server
+    client = VLMGrabClient(url=base_url)
+
+    png_path = tmp_path / "wrench.png"
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+    webp_path = tmp_path / "pen.webp"
+    webp_path.write_bytes(b"RIFF\x00\x00\x00\x00WEBPfake")
+
+    pred_png = client.predict_file(png_path)
+    assert pred_png.label == "wrench"
+    assert 0.2 <= pred_png.x <= 0.8
+    assert 0.2 <= pred_png.y <= 0.8
+
+    pred_custom = client.predict_file(webp_path, object_name="blue pen", prompt="grab cap")
+    assert pred_custom.label == "blue pen"
+    assert 0.2 <= pred_custom.x <= 0.8
+
+    with pytest.raises(FileNotFoundError):
+        client.predict_file(tmp_path / "missing.jpg")
+
+
+def _raw_post(url: str, body: bytes) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        url, data=body, method="POST", headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as res:
+            return res.status, json.loads(res.read())
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read())
+
+
+def test_server_error_responses(mock_vlm_server):
+    base_url, server_mod = mock_vlm_server
+
+    # Bad base64
+    code, payload = _raw_post(f"{base_url}/predict", json.dumps({"image_b64": "!!!"}).encode())
+    assert code == 400 and payload["ok"] is False
+
+    # Missing image_b64
+    code, payload = _raw_post(f"{base_url}/predict", json.dumps({"object": "mug"}).encode())
+    assert code == 400 and payload["ok"] is False
+
+    # Invalid JSON
+    code, payload = _raw_post(f"{base_url}/predict", b"{not valid json")
+    assert code == 400 and payload["ok"] is False
+
+    # Non-object JSON
+    code, payload = _raw_post(f"{base_url}/predict", b"[1, 2, 3]")
+    assert code == 400 and payload["ok"] is False
+
+    # 404 on unknown POST and GET
+    code, payload = _raw_post(f"{base_url}/does-not-exist", b"{}")
+    assert code == 404 and payload["ok"] is False
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        urllib.request.urlopen(f"{base_url}/does-not-exist", timeout=5.0)
+    assert missing.value.code == 404
+
+    # Oversized Content-Length -> 413 without needing to stream 10 MB
+    parts = urlsplit(base_url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5.0)
+    try:
+        conn.putrequest("POST", "/predict")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(server_mod.MAX_BODY_BYTES + 1))
+        conn.endheaders()
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        assert response.status == 413
+        assert body["ok"] is False
+    finally:
+        conn.close()
+
+
+def test_client_unreachable_gives_actionable_hint():
+    # Bind and immediately close an ephemeral port so nothing listens there.
+    server_mod = load_script("vlm_server")
+    temp = server_mod.make_server("127.0.0.1", 0, server_mod.create_backend("mock"), quiet=True)
+    closed_port = temp.server_address[1]
+    temp.server_close()
+
+    client = VLMGrabClient(url=f"http://127.0.0.1:{closed_port}", timeout_s=2.0)
+    with pytest.raises(VLMError, match="VLM_URL"):
+        client.health()
+
+
+def test_vlm_predict_cli(mock_vlm_server, tmp_path, capsys):
+    base_url, _ = mock_vlm_server
+    predict_mod = load_script("vlm_predict")
+
+    img = tmp_path / "mug.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0test-image")
+
+    code = predict_mod.main(
+        ["--image", str(img), "--object", "mug", "--url", base_url, "--append-objects"]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "object:    mug" in out
+    assert "Dry-run preview for app/objects.json" in out
+    assert '"image": "mug.jpg"' in out
+
+    code = predict_mod.main(["--image", str(img), "--url", base_url, "--json", "--append-objects"])
+    assert code == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["label"] == "mug"
+    assert 0.2 <= parsed["x"] <= 0.8
+    assert parsed["objects_entry_preview"]["image"] == "mug.jpg"
+
+    code = predict_mod.main(["--image", str(tmp_path / "nope.jpg"), "--url", base_url])
+    assert code == 1
+    assert "Error:" in capsys.readouterr().err
+
+
+def test_server_returns_502_when_backend_output_cannot_be_parsed():
+    server_mod = load_script("vlm_server")
+
+    class BadOutputBackend:
+        name = "bad"
+        model_name = "bad-model"
+        device_name = "cpu"
+        cuda_available = False
+
+        def predict(self, image_bytes, object_name, prompt=None, mime="image/jpeg"):
+            raise ValueError("Could not parse grab point from VLM output")
+
+    server = server_mod.make_server("127.0.0.1", 0, BadOutputBackend(), quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        client = VLMGrabClient(url=base_url)
+        with pytest.raises(VLMError, match="HTTP 502"):
+            client.predict_image_bytes(b"fake-bytes", object_name="mug")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+# -- regression tests for review fixes & hardening -------------------------------------------
+
+
+def test_parse_continues_after_invalid_candidates():
+    # Out-of-range first fenced block followed by a valid second fenced block.
+    two_fences = (
+        '```json\n{"x": 1.5, "y": 0.5}\n```\n'
+        "Adjusted:\n"
+        '```json\n{"x": 0.4, "y": 0.6, "reasoning": "mug handle"}\n```'
+    )
+    x, y, reasoning = parse_grab_point(two_fences)
+    assert (x, y, reasoning) == (pytest.approx(0.4), pytest.approx(0.6), "mug handle")
+
+    # Invalid JSON object followed by valid JSON object in the same snippet.
+    same_snippet = 'First try {"x": -0.1, "y": 0.5}; corrected {"x": 0.3, "y": 0.7}'
+    x, y, reasoning = parse_grab_point(same_snippet)
+    assert (x, y, reasoning) == (pytest.approx(0.3), pytest.approx(0.7), "")
+
+    # Pixel dimensions tuple followed by a valid normalized coordinate pair.
+    prose_pairs = "Image size is (1920, 1080); grasp at (0.42, 0.61)."
+    x, y, reasoning = parse_grab_point(prose_pairs)
+    assert (x, y, reasoning) == (pytest.approx(0.42), pytest.approx(0.61), "")
+
+    # Multiple invalid blocks with no valid candidate must still be rejected.
+    all_bad = '```json\n{"x": 1.5, "y": 0.5}\n```\n```json\n{"x": -0.2, "y": 0.5}\n```'
+    with pytest.raises(ValueError):
+        parse_grab_point(all_bad)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:8090",
+        "127.0.0.1:8090",
+        "http://",
+        "http://127.0.0.1:8090?foo=bar",
+        "http://127.0.0.1:8090#frag",
+    ],
+)
+def test_client_and_default_url_reject_non_http_urls(monkeypatch, bad_url):
+    with pytest.raises(ValueError, match="http"):
+        VLMGrabClient(url=bad_url)
+
+    monkeypatch.setattr(config, "load_env", lambda path=config.ENV_FILE: None)
+    monkeypatch.setenv("VLM_URL", bad_url)
+    with pytest.raises(ValueError, match="http"):
+        default_vlm_url()
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1.0, float("nan"), float("inf"), True])
+def test_client_rejects_invalid_timeout(bad_timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        VLMGrabClient(url="http://127.0.0.1:8090", timeout_s=bad_timeout)
+
+
+def test_client_rejects_oversized_response():
+    big_payload = b'{"ok": true, "pad": "' + (b"a" * 1_100_000) + b'"}'
+
+    class HugeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(big_payload)))
+            self.end_headers()
+            self.wfile.write(big_payload)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HugeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = VLMGrabClient(url=f"http://127.0.0.1:{server.server_address[1]}", timeout_s=5.0)
+        with pytest.raises(VLMError, match="exceeds"):
+            client.health()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_vlm_predict_cli_handles_invalid_config_cleanly(monkeypatch, tmp_path, capsys):
+    predict_mod = load_script("vlm_predict")
+    img = tmp_path / "mug.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0test")
+
+    # Non-HTTP URL is rejected before urlopen touches the filesystem.
+    code = predict_mod.main(["--image", str(img), "--url", "file:///etc/passwd"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "Error:" in err and "http" in err
+
+    # Invalid VLM_PORT in env produces a clean CLI error instead of a traceback.
+    monkeypatch.setattr(config, "load_env", lambda path=config.ENV_FILE: None)
+    monkeypatch.delenv("VLM_URL", raising=False)
+    monkeypatch.setenv("VLM_PORT", "not-a-port")
+    code = predict_mod.main(["--image", str(img)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "Error:" in err and "VLM_PORT" in err
+
+
+def _install_fake_gpu_modules(monkeypatch, *, processor, model_loaded_flag, pil_image_factory):
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float32 = "fp32"
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.inference_mode = lambda: types.SimpleNamespace(
+        __enter__=lambda self: None, __exit__=lambda self, *exc: False
+    )
+
+    class FakeModel:
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+        def parameters(self):
+            return iter([types.SimpleNamespace(device="cpu")])
+
+    class FakeAutoModel:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            model_loaded_flag["called"] = True
+            return FakeModel()
+
+    class FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            return processor
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.__version__ = "4.56.2"
+    fake_transformers.AutoProcessor = FakeAutoProcessor
+    fake_transformers.AutoModelForImageTextToText = FakeAutoModel
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.open = pil_image_factory
+    fake_pil.Image = fake_pil_image
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil_image)
+
+
+def test_hf_auto_rejects_processor_without_chat_template(monkeypatch):
+    server_mod = load_script("vlm_server")
+    model_loaded = {"called": False}
+
+    class NoTemplateProcessor:
+        chat_template = None
+        tokenizer = types.SimpleNamespace(chat_template=None)
+
+        def apply_chat_template(self, *_args, **_kwargs):
+            raise ValueError("Cannot use apply_chat_template because chat_template is not set")
+
+    _install_fake_gpu_modules(
+        monkeypatch,
+        processor=NoTemplateProcessor(),
+        model_loaded_flag=model_loaded,
+        pil_image_factory=lambda _bio: None,
+    )
+
+    with pytest.raises(RuntimeError, match="chat template"):
+        server_mod.HFAutoBackend(model_name="Salesforce/blip2-flan-t5-xl", device="cpu")
+    # Fail fast before downloading/loading model weights.
+    assert model_loaded["called"] is False
+
+
+def test_hf_auto_template_error_and_image_pixel_limit(monkeypatch):
+    server_mod = load_script("vlm_server")
+    model_loaded = {"called": False}
+    convert_called = {"called": False}
+
+    class BrokenTemplateProcessor:
+        chat_template = "{{ messages }}"
+
+        def apply_chat_template(self, *_args, **_kwargs):
+            raise ValueError("broken template")
+
+    class FakeImage:
+        def __init__(self, width: int, height: int):
+            self.width = width
+            self.height = height
+            self.closed = False
+
+        def convert(self, _mode):
+            convert_called["called"] = True
+            return self
+
+        def close(self):
+            self.closed = True
+
+    next_size = {"size": (10_000, 10_000)}
+    _install_fake_gpu_modules(
+        monkeypatch,
+        processor=BrokenTemplateProcessor(),
+        model_loaded_flag=model_loaded,
+        pil_image_factory=lambda _bio: FakeImage(*next_size["size"]),
+    )
+
+    backend = server_mod.HFAutoBackend(model_name="org/fake-chat-vlm", device="cpu")
+    assert model_loaded["called"] is True
+
+    # 100 MP decompression bomb must be rejected before .convert("RGB") decompresses it.
+    with pytest.raises(server_mod.BadInputError, match="pixels"):
+        backend.predict(b"fake-bomb", object_name="mug")
+    assert convert_called["called"] is False
+
+    # Normal image hits broken chat template -> RuntimeError (HTTP 500), not ValueError (HTTP 502).
+    next_size["size"] = (640, 480)
+    with pytest.raises(RuntimeError, match="chat prompt"):
+        backend.predict(b"fake-small-image", object_name="mug")
+
+
+def test_server_limits_concurrent_predictions_with_503():
+    server_mod = load_script("vlm_server")
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingBackend:
+        name = "blocking"
+        model_name = "blocking-model"
+        device_name = "cpu"
+        cuda_available = False
+
+        def predict(self, image_bytes, object_name, prompt=None, mime="image/jpeg"):
+            entered.set()
+            release.wait(timeout=5.0)
+            return 0.5, 0.5, "ok"
+
+    server = server_mod.make_server("127.0.0.1", 0, BlockingBackend(), quiet=True, max_in_flight=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    client = VLMGrabClient(url=base_url, timeout_s=5.0)
+    first_result: list[GrabPrediction] = []
+    first_error: list[Exception] = []
+
+    def run_first():
+        try:
+            first_result.append(client.predict_image_bytes(b"img-1", object_name="mug"))
+        except Exception as err:  # pragma: no cover - surfaced by assertion below
+            first_error.append(err)
+
+    worker = threading.Thread(target=run_first, daemon=True)
+    try:
+        worker.start()
+        assert entered.wait(timeout=2.0)
+
+        # Second concurrent request must be rejected immediately with HTTP 503.
+        with pytest.raises(VLMError, match="HTTP 503"):
+            client.predict_image_bytes(b"img-2", object_name="mug")
+
+        # Release the first request; it completes and frees the slot for a follow-up request.
+        release.set()
+        worker.join(timeout=2.0)
+        assert not first_error
+        assert len(first_result) == 1
+        assert (first_result[0].x, first_result[0].y) == (0.5, 0.5)
+
+        follow_up = client.predict_image_bytes(b"img-3", object_name="mug")
+        assert (follow_up.x, follow_up.y) == (0.5, 0.5)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_server_times_out_stalled_request_body():
+    server_mod = load_script("vlm_server")
+    backend = server_mod.create_backend("mock")
+    server = server_mod.make_server("127.0.0.1", 0, backend, quiet=True, request_timeout_s=0.25)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    parts = urlsplit(f"http://127.0.0.1:{server.server_address[1]}")
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=3.0)
+    try:
+        conn.putrequest("POST", "/predict")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "200")
+        conn.endheaders()
+        # Send only a few bytes and stall so the server socket timeout fires.
+        conn.send(b'{"image_b64":')
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        assert response.status == 408
+        assert body["ok"] is False
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
