@@ -8,7 +8,7 @@ Usage with any LeRobot `Robot`:
 """
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 # Largest change, in degrees, one action may ask of any joint; LeRobot clips bigger targets.
@@ -47,6 +47,7 @@ def _stop(robot: Any) -> None:
         if bus is not None and bus.is_connected:
             bus.disconnect(disable_torque=True)
     finally:
-        for camera in getattr(robot, "cameras", {}).values():
-            if camera.is_connected:
-                camera.disconnect()
+        with ExitStack() as cleanup:  # runs every disconnect even if one of them raises
+            for camera in getattr(robot, "cameras", {}).values():
+                if camera.is_connected:
+                    cleanup.callback(camera.disconnect)
