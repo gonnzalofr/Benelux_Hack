@@ -1,7 +1,10 @@
 """Calibrate the C920 cameras against the board on the tablet, then locate a marked object.
 
-Show the board on the tablet first: `python scripts/board_server.py`, open it on the tablet, tap
-for full screen (that writes results/board.json, the board's size). Then, per camera:
+The tablet shows the board through the app's one URL: run `python app/server.py`, open
+http://LAPTOP-IP:5000/ on the tablet once and tap it for full screen. `focus`, `views` and `pose`
+switch it to the board themselves (that writes results/board.json, the board's size) and back to
+the tap app at the end; without the app server they warn and use the board already showing
+(`python scripts/board_server.py` still works). Then, per camera:
 
     python scripts/camera_calibrate.py list                # cameras on the Jetson (wendy:N)
     python scripts/camera_calibrate.py focus --cam 1       # pick a fixed focus (+/-), Q quits
@@ -23,6 +26,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -46,6 +50,7 @@ from benelux_hack.cameras import (  # noqa: E402
     open_camera,
     set_focus,
 )
+from benelux_hack.screen import try_set_screen  # noqa: E402
 from benelux_hack.vision import (  # noqa: E402
     OBJECT_MARKER_IDS,
     CameraPose,
@@ -73,7 +78,8 @@ VIEW_RE = re.compile(r"view_(\d+)\.png$")
 def load_board() -> dict:
     if not BOARD_FILE.exists():
         raise SystemExit(
-            "No results/board.json: run scripts/board_server.py, open it on the tablet and tap it"
+            "No results/board.json: open http://LAPTOP-IP:5000/ on the tablet (python "
+            "app/server.py), tap it once, then run this again (or use scripts/board_server.py)"
         )
     return json.loads(BOARD_FILE.read_text())
 
@@ -87,6 +93,28 @@ def load_spec(args, need_fullscreen: bool) -> BoardSpec:
             raise SystemExit(f"{problem}. (--allow-windowed overrides this.)")
         print(f"warning: {problem}", file=sys.stderr)
     return spec_from_record(record)
+
+
+# Steps that need the board on the tablet: they switch the app's screen to it and back.
+BOARD_STEPS = ("focus", "views", "pose")
+
+
+def show_board_on_tablet(timeout: float = 3.0) -> bool:
+    """Switch the tablet to the board and wait for the page to save results/board.json."""
+    before = BOARD_FILE.stat().st_mtime if BOARD_FILE.exists() else 0.0
+    if not try_set_screen("board"):
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if BOARD_FILE.exists() and BOARD_FILE.stat().st_mtime > before:
+            return True
+        time.sleep(0.1)
+    print(
+        "warning: the tablet did not save results/board.json: tap the page once (full screen) "
+        "so it knows it is the tablet; using the board.json already there",
+        file=sys.stderr,
+    )
+    return True
 
 
 def views_dir(cam) -> Path:
@@ -387,15 +415,20 @@ def main() -> int:
     args = parser.parse_args()
     if args.step == "list":
         return cmd_list(args)
-    spec = load_spec(args, need_fullscreen=args.step in ("pose", "locate"))
-    steps = {
-        "focus": cmd_focus,
-        "views": cmd_views,
-        "intrinsics": cmd_intrinsics,
-        "pose": cmd_pose,
-        "locate": cmd_locate,
-    }
-    return steps[args.step](args, spec)
+    switched = args.step in BOARD_STEPS and show_board_on_tablet()
+    try:
+        spec = load_spec(args, need_fullscreen=args.step in ("pose", "locate"))
+        steps = {
+            "focus": cmd_focus,
+            "views": cmd_views,
+            "intrinsics": cmd_intrinsics,
+            "pose": cmd_pose,
+            "locate": cmd_locate,
+        }
+        return steps[args.step](args, spec)
+    finally:
+        if switched:
+            try_set_screen("app", wait=0)
 
 
 if __name__ == "__main__":

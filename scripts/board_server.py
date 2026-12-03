@@ -2,6 +2,10 @@
 
     python scripts/board_server.py            # then open http://LAPTOP-IP:8060/ on the tablet
 
+Default now: the tablet app's single URL. Open http://LAPTOP-IP:5000/ once on the tablet and
+switch it with `python scripts/ipad_screen.py board` (docs/CAMERAS.md). This standalone page
+still works without the app server.
+
 The page measures the tablet's viewport in physical pixels and asks for a board image of exactly
 that size, so every square is a whole number of screen pixels (src/benelux_hack/board.py). The
 pixel pitch comes from TABLET_PPI (env or .env; 264 for most iPads).
@@ -16,20 +20,21 @@ off in y: see docs/CAMERAS.md. The page shows the square size in mm: check one w
 from __future__ import annotations
 
 import argparse
-import json
 import sys
-import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import cv2
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config  # noqa: E402
-from benelux_hack.board import BoardSpec, ppi_to_mm_per_px  # noqa: E402
-from benelux_hack.vision import board_image  # noqa: E402
+from benelux_hack.board import (  # noqa: E402
+    BoardSpec,
+    board_png,
+    board_record,
+    ppi_to_mm_per_px,
+    save_board_record,
+)
 
 SPEC_FILE = config.REPO_ROOT / "results" / "board.json"
 DEFAULT_PORT = 8060
@@ -83,40 +88,6 @@ show();
 </script></body></html>"""
 
 
-def board_png(spec: BoardSpec) -> bytes:
-    """The full-viewport image the tablet shows (white, board at spec.origin_px)."""
-    ok, png = cv2.imencode(".png", board_image(spec))
-    if not ok:
-        raise RuntimeError("could not encode the board image")
-    return png.tobytes()
-
-
-def board_record(spec: BoardSpec, query: dict[str, list[str]], client: str) -> dict:
-    """What results/board.json holds: the spec plus the viewport the page really used."""
-
-    def num(key: str) -> float | None:
-        try:
-            return float(query[key][0])
-        except (KeyError, ValueError):
-            return None
-
-    display = query.get("display", ["unknown"])[0]
-    return {
-        "screen_px": list(spec.screen_px),
-        "mm_per_px": spec.mm_per_px,
-        "squares": list(spec.squares),
-        "margin_px": spec.margin_px,
-        "marker_ratio": spec.marker_ratio,
-        "square_mm": round(spec.square_mm, 4),
-        "css_px": [num("css_w"), num("css_h")],
-        "device_pixel_ratio": num("dpr"),
-        "display": display,  # "fullscreen", "standalone" (home-screen app) or "browser"
-        "fullscreen": display in ("fullscreen", "standalone"),
-        "client": client,
-        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-
-
 def make_server(
     host: str, port: int, mm_per_px: float, spec_file: Path = SPEC_FILE
 ) -> ThreadingHTTPServer:
@@ -140,20 +111,7 @@ def make_server(
                 self.send_error(HTTPStatus.NOT_FOUND)
 
         def _save(self, record: dict) -> None:
-            try:
-                old = json.loads(spec_file.read_text())
-            except (OSError, ValueError):
-                old = {}
-            if old.get("client") not in (None, record["client"]):
-                print(f"note: board.json was from {old['client']}, now from {record['client']}")
-            spec_file.parent.mkdir(parents=True, exist_ok=True)
-            spec_file.write_text(json.dumps(record, indent=2))
-            w, h = record["screen_px"]
-            mode = "full screen" if record["fullscreen"] else "NOT FULL SCREEN"
-            print(
-                f"saved: {w}x{h} px (dpr {record['device_pixel_ratio']}), {mode}, "
-                f"square {record['square_mm']:.2f} mm, from {record['client']}"
-            )
+            print(save_board_record(record, spec_file))
 
         def _send(self, body: bytes, content_type: str, headers: dict | None = None) -> None:
             self.send_response(HTTPStatus.OK)

@@ -31,9 +31,16 @@ exact mounting. Mount both cameras rigidly: a bumped camera means re-running the
 
 ## At the table
 
-1. `python scripts/board_server.py`, open `http://LAPTOP-IP:8060/` on the tablet and tap once for
-   full screen. It sizes the board to the tablet's viewport in physical pixels and, after that tap,
-   saves the viewport it really used to `results/board.json`: physical and CSS pixels,
+1. `python app/server.py`, open `http://LAPTOP-IP:5000/` on the tablet **once** and tap once for
+   full screen. That one page shows the tap app, the board, the latency clock or a blank screen,
+   switched from the laptop without touching the tablet (app/API.md "Screen mode"):
+   `python scripts/ipad_screen.py board` (and `app`, `latency`, `blank`).
+   `camera_calibrate.py focus|views|pose` switch it to the board themselves and back to the app
+   at the end; `camera_latency.py` switches it to the clock. (The old standalone pages,
+   `python scripts/board_server.py` on 8060 and `scripts/latency_page.py` on 8061, still work
+   without the app server; the scripts then warn that they could not switch the tablet.)
+   The board view sizes the board to the tablet's viewport in physical pixels and, once the page
+   was tapped, saves the viewport it really used to `results/board.json`: physical and CSS pixels,
    `devicePixelRatio` and whether it was full screen (or a Home Screen web app). Opening the page
    on the laptop without tapping saves nothing. The status line shows the square size in mm:
    check one square with a ruler (a wrong `TABLET_PPI` or iPad Display Zoom shows up here).
@@ -134,9 +141,11 @@ and the link. For a live view or tracking, 1280x720 gives more fps and a bit les
 End to end, from the light leaving the tablet to the frame in Python, with a clock on the tablet:
 
 1. Close anything else using the cameras (e.g. `camera_view.py`; `netstat -ano | findstr 8092`).
-2. `python scripts/latency_page.py` (port `LATENCY_PORT`, default 8061), then open
-   `http://LAPTOP-IP:8061/` on the iPad, tap once for full screen, and lay it in view of both
-   cameras. The page shows ArUco marker `floor(laptop_ms / 100) % 50` from `DICT_4X4_50` (not the
+2. The iPad shows the clock on the app's one URL (`http://LAPTOP-IP:5000/`, opened once and tapped
+   once for full screen): `camera_latency.py` switches it to `latency` itself (or
+   `python scripts/ipad_screen.py latency`) and back to `app` at the end. Lay it in view of both
+   cameras. (Standalone alternative: `python scripts/latency_page.py`, port `LATENCY_PORT`,
+   default 8061, `http://LAPTOP-IP:8061/`.) The page shows ArUco marker `floor(laptop_ms / 100) % 50` from `DICT_4X4_50` (not the
    board's dictionary), synced to the laptop's clock over HTTP: the corner shows the sync round
    trip, and the clock is good to about half of it.
 3. `python scripts/camera_latency.py --cams wendy:0,wendy:1 --seconds 10` (or local indices).

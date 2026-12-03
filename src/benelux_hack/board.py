@@ -10,8 +10,12 @@ above the glass has a negative z. Screen pixels map to it with `px_to_mm`.
 
 from __future__ import annotations
 
+import json
 import math
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -75,7 +79,69 @@ def ppi_to_mm_per_px(ppi: float) -> float:
     return 25.4 / ppi
 
 
-# -- results/board.json (written by scripts/board_server.py) ---------------------------------
+# -- results/board.json (written by the app's /board.png, or scripts/board_server.py) --------
+
+
+def board_png(spec: BoardSpec) -> bytes:
+    """The full-viewport PNG the tablet shows (white, board at spec.origin_px). Needs OpenCV."""
+    import cv2
+
+    from .vision import board_image
+
+    ok, png = cv2.imencode(".png", board_image(spec))
+    if not ok:
+        raise RuntimeError("could not encode the board image")
+    return png.tobytes()
+
+
+def board_record(spec: BoardSpec, query: Mapping[str, Sequence[str]], client: str) -> dict:
+    """What results/board.json holds: the spec plus the viewport the page really used.
+
+    `query` is the page's /board.png query string as lists of values (`parse_qs`):
+    css_w, css_h, dpr and display ("fullscreen", "standalone" or "browser").
+    """
+
+    def num(key: str) -> float | None:
+        try:
+            return float(query[key][0])
+        except (KeyError, IndexError, ValueError):
+            return None
+
+    display = (query.get("display") or ["unknown"])[0]
+    return {
+        "screen_px": list(spec.screen_px),
+        "mm_per_px": spec.mm_per_px,
+        "squares": list(spec.squares),
+        "margin_px": spec.margin_px,
+        "marker_ratio": spec.marker_ratio,
+        "square_mm": round(spec.square_mm, 4),
+        "css_px": [num("css_w"), num("css_h")],
+        "device_pixel_ratio": num("dpr"),
+        "display": display,  # "fullscreen", "standalone" (home-screen app) or "browser"
+        "fullscreen": display in ("fullscreen", "standalone"),
+        "client": client,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+
+
+def save_board_record(record: dict, path: str | Path) -> str:
+    """Write `record` to results/board.json (`path`); returns a one-line summary to print."""
+    path = Path(path)
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    note = ""
+    if old.get("client") not in (None, record["client"]):
+        note = f" (board.json was from {old['client']} before)"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2))
+    w, h = record["screen_px"]
+    mode = "full screen" if record["fullscreen"] else "NOT FULL SCREEN"
+    return (
+        f"saved board.json: {w}x{h} px (dpr {record['device_pixel_ratio']}), {mode}, "
+        f"square {record['square_mm']:.2f} mm, from {record['client']}{note}"
+    )
 
 
 def spec_from_record(data: dict) -> BoardSpec:

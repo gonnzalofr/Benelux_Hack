@@ -4,8 +4,11 @@ Run it on the laptop (conda env "lerobot", after `pip install flask`):
 
     python app/server.py
 
-Then open http://LAPTOP-IP:5000/ on the tablet (same Wi-Fi). The contract with the page is in
-app/API.md: read it before changing anything here.
+Then open http://LAPTOP-IP:5000/ on the tablet (same Wi-Fi) and tap it once for full screen. That
+one page also shows the calibration board, the latency clock or a blank screen when a script
+switches the "screen mode" (`python scripts/ipad_screen.py board`, POST /api/screen), so the
+tablet never needs another URL. The contract with the page is in app/API.md: read it before
+changing anything here.
 """
 
 from __future__ import annotations
@@ -16,17 +19,26 @@ import math
 import random
 import sys
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
 OBJECTS_FILE = APP_DIR / "objects.json"
 TAPS_FILE = REPO_ROOT / "results" / "taps.csv"
+BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=1
+
+# What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
+# board, the latency clock marker, or nothing. Only "app" records taps.
+SCREEN_MODES = ("app", "board", "latency", "blank")
+# Largest board image /board.png draws (px per side): bigger than any tablet, small enough to
+# never eat the laptop's memory on a bad query.
+MAX_BOARD_PX = 8192
 
 # Column order of results/taps.csv. Keep in sync with app/API.md.
 CSV_COLUMNS = [
@@ -53,6 +65,13 @@ TRIAL_HISTORY_SIZE = 1000
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
+from benelux_hack.board import (  # noqa: E402
+    BoardSpec,
+    board_png,
+    board_record,
+    ppi_to_mm_per_px,
+    save_board_record,
+)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 
@@ -84,6 +103,13 @@ tapped_trials: set[tuple[str, int]] = set()
 # The last TRIAL_HISTORY_SIZE trials: trial_id -> {"target", "object", "angle"}. A tap is scored
 # against its own trial from here, so a late tap (sent after the next trial started) is still right.
 trial_history: OrderedDict[int, dict] = OrderedDict()
+
+# The screen mode. `version` goes up on every POST /api/screen, so the page re-draws even when
+# the mode is the same (e.g. a fresh board). `shown` is what the page last reported showing.
+screen = {"mode": "app", "version": 0, "changed_at": None, "shown": None}
+
+# Marker bits for the latency clock, made once (needs OpenCV) on the first /api/latency_markers.
+latency_markers: dict | None = None
 
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
@@ -225,6 +251,12 @@ def next_trial():
 def tap():
     """Record one touch and return how far it was from the target."""
     data = request.get_json(force=True)
+    with lock:
+        mode = screen["mode"]
+    if mode != "app":
+        # The board, the clock or a blank screen is showing: a touch there is not a trial tap.
+        message = f"screen mode is {mode!r}, not 'app': tap not recorded"
+        return jsonify({"ok": False, "ignored": True, "screen": mode, "message": message}), 423
     touch = data["touch"]
     trial_id = data.get("trial_id")
     raw_run_id = data.get("run_id")
@@ -300,6 +332,103 @@ def taps():
         with TAPS_FILE.open(newline="", encoding="utf-8") as f:
             rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
     return jsonify(rows)
+
+
+def screen_state() -> dict:
+    """GET /api/screen's reply (call while holding `lock`)."""
+    return {**screen, "modes": list(SCREEN_MODES)}
+
+
+@app.get("/api/screen")
+def get_screen():
+    """The screen mode. The page polls this ~4x a second with what it shows now:
+    ?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H (all optional)."""
+    args = request.args
+    with lock:
+        if "shown" in args:
+            screen["shown"] = {
+                "version": args.get("shown", type=int),
+                "mode": args.get("mode"),
+                "display": args.get("display"),
+                "css_px": [args.get("w", type=float), args.get("h", type=float)],
+                "at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            }
+        return jsonify(screen_state())
+
+
+@app.post("/api/screen")
+def set_screen():
+    """Switch what the tablet shows: body {"mode": "app" | "board" | "latency" | "blank"}."""
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode")
+    if mode not in SCREEN_MODES:
+        message = f"unknown screen mode {mode!r}: use one of {', '.join(SCREEN_MODES)}"
+        return jsonify({"ok": False, "message": message}), 400
+    with lock:
+        screen.update(
+            mode=mode,
+            version=screen["version"] + 1,
+            changed_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        )
+        return jsonify({"ok": True, **screen_state()})
+
+
+def tablet_mm_per_px() -> float:
+    """Pixel pitch of the tablet (TABLET_PPI in .env, default 264 ppi like most iPads)."""
+    raw = config.get("TABLET_PPI") or "264"
+    try:
+        ppi = float(raw)
+    except ValueError:
+        ppi = math.nan
+    if not math.isfinite(ppi) or ppi <= 0:
+        raise ValueError(f"TABLET_PPI={raw!r} in .env must be a number of pixels per inch > 0")
+    return ppi_to_mm_per_px(ppi)
+
+
+@app.get("/board.png")
+def board():
+    """The calibration board for a w x h physical-px viewport (like scripts/board_server.py).
+
+    With ?save=1 (the tablet page, after its full-screen tap) it also writes results/board.json
+    with the viewport the page reported: css_w, css_h, dpr and display.
+    """
+    w, h = request.args.get("w", type=int), request.args.get("h", type=int)
+    if not w or not h or not (0 < w <= MAX_BOARD_PX and 0 < h <= MAX_BOARD_PX):
+        return jsonify({"ok": False, "message": f"need ?w=<px>&h=<px>, 1..{MAX_BOARD_PX}"}), 400
+    try:
+        spec = BoardSpec((w, h), tablet_mm_per_px())
+        png = board_png(spec)  # needs OpenCV
+    except (ValueError, ImportError) as error:
+        return jsonify({"ok": False, "message": f"cannot draw the board: {error}"}), 500
+    if request.args.get("save") == "1":
+        record = board_record(spec, request.args.to_dict(flat=False), request.remote_addr or "")
+        print(save_board_record(record, BOARD_FILE))
+    return Response(
+        png,
+        mimetype="image/png",
+        headers={"X-Square-Mm": f"{spec.square_mm:.2f}", "Cache-Control": "no-store"},
+    )
+
+
+@app.get("/time")
+def laptop_time():
+    """This laptop's clock in ms since the epoch: the latency clock page syncs to it."""
+    return jsonify({"ms": time.time() * 1000})
+
+
+@app.get("/api/latency_markers")
+def get_latency_markers():
+    """The latency clock's markers (src/benelux_hack/latency.py): slot length, count, bits."""
+    global latency_markers
+    if latency_markers is None:
+        from benelux_hack.latency import DICTIONARY, N_IDS, SLOT_MS, marker_bits
+
+        try:
+            bits = marker_bits(DICTIONARY)
+        except ImportError as error:
+            return jsonify({"ok": False, "message": f"needs OpenCV: {error}"}), 500
+        latency_markers = {"slot_ms": SLOT_MS, "n": N_IDS, "bits": bits}
+    return jsonify(latency_markers)
 
 
 if __name__ == "__main__":

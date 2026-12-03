@@ -44,20 +44,27 @@ Done now, while the iPad can still show the board: switching the iPad's page lat
 the app's viewport after calibrating. Intrinsics are done once per camera (they only change with
 focus or resolution); the pose is re-run **every setup**, with the iPad in its final spot:
 
+**Open `http://LAPTOP-IP:5000/` once on the iPad** and tap it once for full screen. That is the
+only URL the iPad ever needs: from then on the laptop switches what it shows (the tap app, the
+calibration board, the latency clock or blank) with `python scripts/ipad_screen.py MODE`, and the
+calibration scripts do it themselves, so the viewport (and full screen) never changes between the
+board and the app.
+
 ```bash
-python scripts/board_server.py                          # iPad opens http://LAPTOP-IP:8060/, tap once
-python scripts/camera_calibrate.py pose --cam 1
+python app/server.py                                    # leave it running; iPad: http://LAPTOP-IP:5000/, tap once
+python scripts/camera_calibrate.py pose --cam 1         # shows the board on the iPad, back to the app after
 python scripts/camera_calibrate.py pose --cam 2
 python scripts/camera_calibrate.py locate --cams 1,2    # check: marker 90 at a known spot
 ```
 
 Good: reprojection error < 0.5 px per camera, and a marker placed on a known spot reads back within
-a few mm. Stop `board_server.py`.
+a few mm. (Without the app server, `python scripts/board_server.py` on port 8060 still works.)
 
 ## 3. Tablet app
 
 ```bash
-python app/server.py          # on the laptop; the iPad opens http://LAPTOP-IP:5000/
+python app/server.py          # already running from step 2; the iPad shows http://LAPTOP-IP:5000/
+python scripts/ipad_screen.py app   # if a script left it on another screen
 ```
 
 - **Finger mode off** (the default; never open `/?finger=1` for a robot run).

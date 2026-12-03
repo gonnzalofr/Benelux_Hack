@@ -1,7 +1,11 @@
 """Measure each camera's end-to-end latency with the clock marker of scripts/latency_page.py.
 
-    python scripts/latency_page.py                       # tablet: open http://LAPTOP-IP:8061/
     python scripts/camera_latency.py --cams wendy:0,wendy:1 --seconds 10
+
+The tablet shows the clock through the app's one URL (http://LAPTOP-IP:5000/, app/server.py):
+this script switches it to `latency` and back to the tap app at the end. Without the app
+server it warns and uses whatever the tablet shows, e.g. the standalone
+`python scripts/latency_page.py` (http://LAPTOP-IP:8061/).
 
 All cameras stream at once (as in the real bench), each read in its own thread. For every frame:
 `read()` duration, and, if the clock marker is found, latency = laptop time right after `read()`
@@ -25,6 +29,7 @@ import cv2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.cameras import camera_indices, default_focus, open_camera  # noqa: E402
 from benelux_hack.latency import DICTIONARY, latency_ms, percentile  # noqa: E402
+from benelux_hack.screen import try_set_screen  # noqa: E402
 
 
 @dataclass
@@ -115,6 +120,9 @@ def main() -> None:
     cams = camera_indices(args.cams)
     focus = default_focus() if args.focus is None else args.focus
     caps = []
+    switched = try_set_screen("latency")
+    if switched:
+        time.sleep(1.0)  # the page syncs its clock to the laptop before the first marker
     try:
         for cam in cams:
             caps.append(open_camera(cam, focus, args.allow_resolution))
@@ -135,12 +143,14 @@ def main() -> None:
             report(s)
         if not any(s.latency for s in stats):
             print(
-                "\nNo marker seen: is http://LAPTOP-IP:8061/ open full screen on the tablet, "
-                "in view and in focus?"
+                "\nNo marker seen: is http://LAPTOP-IP:5000/ open full screen on the tablet "
+                "(showing the clock), in view and in focus?"
             )
     finally:
         for cap in caps:
             cap.release()
+        if switched:
+            try_set_screen("app", wait=0)
 
 
 if __name__ == "__main__":
