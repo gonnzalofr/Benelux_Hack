@@ -1,0 +1,143 @@
+# Tap bench: correction loop and simulator
+
+The learning part of the [project plan](PROJECT_PLAN.md) (role C), runnable today without the arm
+or the tablet app. The same code runs on the real bench: only the `tap` function changes.
+
+## Run the simulator
+
+No extra packages (pure Python). From the repo root:
+
+```bash
+python scripts/sim_tap_bench.py                     # 200 taps, bump at tap 100, logs results/trials.csv
+python scripts/sim_tap_bench.py --delay 0.5         # one tap every 0.5 s, to develop the live chart
+python scripts/sim_tap_bench.py --calibrate         # fit the tablet frame from 4 corner taps first
+python scripts/sim_tap_bench.py --plot curve.png    # learning-curve PNG (needs matplotlib)
+```
+
+Other options: `--trials`, `--bump-at`, `--bump-mm`, `--bump-deg`, `--seed`, `--log` (which
+corrector goes to the CSV: `affine`, `offset` or `none`) and `--out`. `results/` is gitignored.
+
+`results/trials.csv` has the plan's columns: `trial_id, target_x_mm, target_y_mm, command_x_mm,
+command_y_mm, touch_x_mm, touch_y_mm, error_mm, time` (Unix seconds). Each row is flushed as soon as
+the tap is done, so a chart can re-read the file live.
+
+## How the code is laid out
+
+- `src/benelux_hack/bench.py`: hardware-free core.
+  - `TabletFrame`: tablet px <-> arm mm, an affine map. Affine is enough because the screen and
+    the arm's tapping plane are both flat: the map is rotation + translation + pixel pitch + the
+    axis flip. `calibrate()` taps near the 4 corners and fits it by least squares.
+  - Correctors: `NoCorrection` (baseline), `MeanOffsetCorrector` (moving average of the offset) and
+    `AffineCorrector` (the one to use, below).
+  - `TrialLog` writes `results/trials.csv`; `run_trial()` is one tap: command, tap, learn, log.
+- `src/benelux_hack/bench_sim.py`: `SimTablet`, a 10.1" tablet (1920 x 1200 px, 218 x 136 mm)
+  centred 220 mm in front of a Dobot-sized arm. A tap lands at the command plus a mounting error
+  (3.6 mm offset, 1.5 deg rotation, 1 % scale), a smooth nonlinearity (up to 0.4 mm at the edges)
+  and Gaussian noise (0.3 mm per axis). `bump()` shifts it 4 mm in a random direction and turns it
+  1 deg. Seeded, so every run repeats.
+- `scripts/sim_tap_bench.py`: runs all three correctors on the same targets and bump, prints the
+  table below and logs one of them.
+
+## The corrector
+
+`AffineCorrector` keeps an online model of where a tap lands: `touch = command + G (command -
+centre) / 100 mm + h`, which covers offset (`h`), rotation and scale (`G`). Every tap updates it with
+recursive least squares with a forgetting factor of 0.95 (a memory of about 20 taps, so it follows
+slow drift). The command it sends is the inverse of the model, the point that lands on the target.
+When a tap misses the model's prediction by more than 2 mm (about 7 sigma of the tap noise), the
+setup has moved: it resets the RLS covariance, so the next 2-3 taps re-learn the new pose instead of
+being averaged against the old one. Without that reset, recovery took about 27 taps at 0.95
+(13 at 0.9), averaged over 30 seeds.
+
+## Measured in sim
+
+`python scripts/sim_tap_bench.py` (seed 0, nominal frame, bump at tap 100). Mean error in mm:
+start = taps 0-9, pre-bump = the 20 taps before it, post-bump peak = worst of the 5 taps after it,
+taps to <1 mm = taps after the bump until the next 5 average under 1 mm, final = last 20.
+
+| corrector | start | pre-bump | post-bump peak | taps to <1 mm | final |
+|---|---|---|---|---|---|
+| none | 4.22 | 3.67 | 4.58 | never | 2.13 |
+| offset | 2.67 | 1.74 | 5.14 | never | 2.32 |
+| **affine** | 1.41 | **0.35** | 4.66 | **2** | **0.48** |
+
+Averaged over 30 seeds, affine: start 1.34, pre-bump 0.42, post-bump peak 3.98, recovers in 2.3
+taps, final 0.40. The noise alone gives about 0.38 mm (0.3 mm per axis), so that is the floor. The
+mean-offset corrector cannot remove a rotation: 1.5 deg is up to 3 mm at the screen corners.
+
+With `--calibrate` the 4-corner fit absorbs the mounting error, so every corrector starts at about
+0.5 mm and only the bump shows a difference (affine back under 1 mm in 3 taps, offset in 91, none
+never).
+
+**For the demo:** if the frame is calibrated right before the demo, the start of the chart is flat
+and the story is the bump. To also show learning from the start, calibrate earlier (or with the
+plan's deliberate fake offset) so the first taps are a few mm off.
+
+## On the real bench
+
+Swap the simulated tap for the real one; the rest stays:
+
+```python
+frame = calibrate(tap_px, guess_frame)  # tap_px(mm) moves the arm, returns the touch px
+corrector = AffineCorrector(centre=frame.to_mm((w / 2, h / 2)))
+with TrialLog() as log:
+    for trial_id, target_px in enumerate(targets_px):
+        target = frame.to_mm(target_px)
+        run_trial(trial_id, target, corrector, lambda mm: frame.to_mm(tap_px(mm)), log)
+```
+
+`jump_mm` (2 mm) assumes taps repeat within about 0.3 mm. If the real stylus is noisier, raise it,
+or every noisy tap restarts the learning.
+
+## Run against the tablet app
+
+`scripts/run_tap_bench.py` runs the same loop through the tablet app (`app/server.py`, contract in
+`app/API.md`). Start the app first (`python app/server.py`), then from the repo root:
+
+```bash
+python scripts/run_tap_bench.py --tapper sim --trials 60 --bump-at 30   # no hardware at all
+python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes   # moves the arm
+```
+
+Each trial: `POST /api/next` gives a target (normalised) -> mm -> `corrector.command` -> tap ->
+the touch is saved by the app -> `GET /api/taps?since=` reads it back -> mm -> `corrector.update` ->
+one row in `results/trials.csv`. Its `trial_id` is the app's, so it joins `results/taps.csv` (the
+app's log, in normalised units) row for row.
+
+- `--tapper sim`: `SimTablet` decides where the stylus lands and the script POSTs that touch to
+  `/api/tap` exactly as the page does, so the server, its CSV and the loop all run for real.
+  `--bump-at N` knocks the simulated tablet before trial N; `--seed` picks the sim's noise.
+- `--tapper dobot`: `DobotArm.from_config()` taps and the page on the tablet POSTs the touch.
+  Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
+  Ctrl+C (or any error) halts it and lifts the stylus.
+- `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
+  `--corrector affine|offset|none`, `--calibrate` (4 corner taps, each one app trial, before the
+  run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+
+**Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
+y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just
+`(x * w, y * h)` with `frame.size_px`; the flip onto the arm's axes (screen down = arm -x, screen
+right = arm -y) is inside the frame's affine map. The pixel size is only a unit: the browser's CSS
+pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever unit is used.
+
+**Before a real run:**
+- Untick **finger mode** on the page. It calls `/api/next` by itself 0.8 s after every touch, which
+  steals the loop's trials (the script warns when trial ids jump).
+- Open the page full screen and keep it that way: the touch is normalised by the browser viewport,
+  so showing or hiding the address bar changes the mapping. Calibrate after the last layout change.
+- The tablet must be roughly where the frame guess puts it (`bench_sim.nominal_frame`: a
+  1920 x 1200, 218 x 136 mm screen centred 220 mm in front of the base, top edge away from the arm)
+  so the corner taps land on the screen; `--calibrate` then fits the real pose.
+
+Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
+
+| corrector | first 10 | 10 before bump | bump peak | last 10 |
+|---|---|---|---|---|
+| none | 3.93 | 3.52 | 7.72 | 7.44 |
+| **affine** | 1.00 | 0.47 | 4.19 | 0.38 |
+| affine + `--calibrate` | 0.59 | 0.46 | 3.75 | 0.47 |
+
+The affine corrector is back under 1 mm by the third tap after the bump (4.19, 1.43, 0.62 mm).
+These numbers are better than the table above because the app only shows 3 targets (the grab
+points in `app/objects.json`), so the corrector only has to get 3 points right; spread the grab
+points out for a fairer test.
