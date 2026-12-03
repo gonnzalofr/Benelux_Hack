@@ -1,21 +1,20 @@
-# Project plan: SO-101 grasp-accuracy self-test bench
+# Project plan: grasp-accuracy self-test bench
 
 ## The idea (proposal)
 
 A robot that **tests and improves its own accuracy**.
 
-- A tablet lies flat in front of the SO-101 and shows photos of real objects (mug, pen, screw).
+- A tablet lies flat in front of the Dobot Magician and shows photos of real objects (mug, pen, screw).
   Each photo has a marked grab point.
 - The arm taps the grab point with a stylus. The touchscreen records exactly where it landed, so the
   **error is measured automatically**, in millimetres, with no human in the loop.
 - After every tap the arm **corrects itself**. Over hundreds of runs the error drops, and a live chart
   shows it.
 
-> **Update, Thu 3 Dec afternoon:** the tapping arm is now the **Dobot Magician** (Gonzalo owns it;
-> it holds a stylus like a pen). Daniel owns simulation and the cloud side (Google Cloud, the
-> Hugging Face dataset and Space). The correction loop is developed against a simulated tablet
-> first, so it works before the hardware does. Wherever this plan says SO-101 for the tapping
-> arm, read Dobot.
+> **Update, Thu 3 Dec afternoon:** we switched the tapping arm from the SO-101 to the **Dobot
+> Magician** (Gonzalo owns it; it holds a stylus in the pen holder). Daniel owns simulation, the
+> correction loop and the cloud side (Google Cloud, the Hugging Face dataset and Space). The
+> correction loop is developed against a simulated tablet first, so it works before the hardware does.
 
 **Why it matters:** robots in factories and labs lose accuracy (wear, a bumped mount, temperature).
 Re-calibrating them needs an expert and expensive tools. This bench does it with a €200 tablet, by itself.
@@ -37,13 +36,20 @@ execution (calibration, error model, before/after numbers), build in public (a t
   workspace) (#24, #28, Daniel).
 - Dobot Magician driver with safety defaults and homing (#21, Daniel; Gonzalo owns the arm) and the
   required tablet-height check before a real run (#30, Gonzalo).
-- Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime).
+- Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime), plus the
+  per-tap object card (#40).
 - Visual 2D simulator and real-to-sim fit `bench_fit.py` (#34, Gonzalo).
-- Top-down object pictures with a random rotation (#33, Tuana).
+- Top-down object pictures with a random rotation (#33, Tuana) and tablet app trial history,
+  tap-to-full-screen and `run_id` (#41).
+- Arm-only Dobot grid test `scripts/dobot_grid_test.py` (#36) and 11" iPad default frame with
+  corner preflight in `run_tap_bench.py` (#37).
+- Hardened tap-bench correctors (step clamp, outlier guard), clean `DobotError`/`WorkspaceError`
+  exit handling and Windows `127.0.0.1` default URL (#44).
+- GPU VLM grab-point server, client and CLI (`docs/GPU_VLM.md`, #42) and interactive isometric
+  pitch architecture figure (`docs/pitch/`, #39).
 
 **In review:** #32 cameras: two C920s calibrated on a ChArUco board shown on the iPad (Daniel,
-draft until run on hardware). #36 arm-only Dobot grid test, #37 the real bench assumes the iPad
-11", #38 docs polish and `docs/REVIEW_OF_APPROACH.md`.
+draft until run on hardware).
 
 **Next:**
 
@@ -63,7 +69,7 @@ the sim then matches the real bench.
 
 | Role | Owns | Done when |
 |---|---|---|
-| **A. Arm & calibration** | Clamp the arm, calibrate the motors, stylus mount, "move tip to (x, y)" | The arm taps any tablet point within about 1 cm |
+| **A. Arm & calibration** | Home the Dobot, measure tablet height (`DOBOT_TABLET_Z`), stylus in pen holder, `DobotArm.tap(x, y)` | The arm taps any tablet point within about 1 cm |
 | **B. Test app** | A web page on the tablet: shows the target, records the touch, sends both to the laptop | Every tap shows up on the laptop as one line of data |
 | **C. Learning & correction** | Turns errors into a correction, run loop of hundreds of taps | Error after 100 taps is clearly lower than at the start |
 | **D. Results & show** | Live accuracy chart, demo script, video, X/LinkedIn post, pitch | A 2-minute demo that works and a posted video |
@@ -72,14 +78,14 @@ the sim then matches the real bench.
 
 Everything runs from one laptop, on the same Wi-Fi as the tablet.
 
-1. **C picks a target** (object photo plus grab point) and sends it to the app: `{trial_id, image, target_px: [x, y]}`.
+1. **C asks the app for a target** (`POST /api/next`): the app picks an object from `app/objects.json` and returns `{trial_id, object, image, target: {x, y}}` (normalised `0..1`, see `app/API.md`).
 2. **B's app shows it** on the tablet.
 3. **C asks A to move:** `arm.tap(x_mm, y_mm)`. It goes to the target plus the current correction, presses down, and lifts.
-4. **B's app records the touch** and sends it back: `{trial_id, touch_px: [x, y], time}`.
+4. **B's app records the touch** (`POST /api/tap`, normalised `touch: {x, y}`) to `results/taps.csv`, and C reads it back via `GET /api/taps?since=`.
 5. **C logs the error** (touch minus target, in mm) to `results/trials.csv` and updates the correction.
 6. **D's chart reads** `results/trials.csv` and plots the error per trial live.
 
-Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simple mapping (A and C together).
+Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simple mapping (`--calibrate` in `scripts/run_tap_bench.py`).
 
 ## Steps and timeline
 
@@ -87,9 +93,9 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 
 | Time | A. Arm | B. App | C. Learning | D. Results |
 |---|---|---|---|---|
-| 12:30–13:30 | Clamp the arm (no hand-holding!), calibrate, test teleop | Web page that shows an image and logs touches | Plan the data format, write `trials.csv` logger | Find object photos, mark grab points |
-| 13:30–14:30 | Tape the stylus in the gripper; **check the tablet registers it** | Send touches to the laptop (small Flask server) | 4-corner calibration: tablet px ↔ arm mm | Chart script reading `trials.csv` |
-| 14:30–16:00 | `tap(x, y)` function using `arm.py` + `safe_robot()` | Full screen, big photos, test on the tablet | **First full loop: target → tap → error logged** | Film the first taps, draft the post |
+| 12:30–13:30 | Home the Dobot, measure tablet height, check pose (`scripts/dobot_check.py`) | Web page that shows an image and logs touches | Plan the data format, write `trials.csv` logger | Find object photos, mark grab points |
+| 13:30–14:30 | Mount the stylus in the pen holder; **check the tablet registers it** | Send touches to the laptop (small Flask server) | 4-corner calibration: tablet px ↔ arm mm | Chart script reading `trials.csv` |
+| 14:30–16:00 | `DobotArm.tap(x, y)` in `dobot.py` (workspace-checked, lifts on stop) | Full screen, big photos, test on the tablet | **First full loop: target → tap → error logged** | Film the first taps, draft the post |
 
 **Goal by 16:00:** one full loop works, even if it's inaccurate.
 
@@ -112,7 +118,9 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 
 ## Using the repo
 
-- Arm code goes in `src/benelux_hack/` and uses `arm.py` and `safe_robot()` (torque off on stop).
+- Arm code goes in `src/benelux_hack/`: `dobot.py` (`DobotArm` context manager: halts on
+  error/Ctrl+C and lifts to hover once settled) for the Dobot tap bench, and `arm.py` +
+  `safe_robot()` for the SO-101.
 - No ports in code: put them in `.env` (see `.env.example`).
 - Tap logs (`results/`) stay out of git.
 - One small PR per part. Branches are named `<name>/<topic>`, e.g. `tuana/test-app`.
@@ -136,11 +144,14 @@ sends every touch to the server, which saves it to `results/taps.csv`.
 **Setup (both laptops):**
 
 1. GitHub Desktop: **Fetch origin**, **Pull**.
-2. `conda activate lerobot`, then `pip install flask`.
-3. Start the server: `python app/server.py`. Open `http://localhost:5000/?finger=1` and click: a row
-   appears in `results/taps.csv`.
-4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/` on the tablet.
-   If it doesn't load, allow Python through the Windows firewall (private networks).
+2. Activate your Python 3.12 environment (`conda activate lerobot` or your `.venv`), then `pip install flask` (if not already installed).
+3. Start the server: `python app/server.py`. Open `http://localhost:5000/?finger=1` (port `5000`
+   is the default; use `APP_PORT` if configured differently) and click: a row appears in
+   `results/taps.csv`.
+4. Find the laptop's IP with `ipconfig` (IPv4 address) and open `http://LAPTOP-IP:5000/?finger=1`
+   on the tablet for the finger-tap test (leave off `?finger=1` during a robot run, since finger
+   mode is off by default; replace `5000` with `APP_PORT` if configured differently). If it doesn't
+   load, allow Python through the Windows firewall (private networks).
 
 **How you two work together:**
 
@@ -155,8 +166,8 @@ sends every touch to the server, which saves it to `results/taps.csv`.
 |---|---|---|
 | 1 | Run the starter, tap with a finger, see the red dot | Run the starter, check `taps.csv` fills |
 | 2 | Full-screen button, bigger target, hide the controls | Keep a history of targets per `trial_id` |
-| 3 | Test with the stylus on the real tablet | `GET /api/taps` filters for C's loop; a reset endpoint |
-| 4 | Show the last error big on screen for the demo | Help C: `POST /api/next`, wait for the tap, read the error |
+| 3 | Test with the stylus on the real tablet | `GET /api/taps?since=` & double-tap guard (done); optional reset endpoint |
+| 4 | Show the last error big on screen for the demo | Test C's loop (`scripts/run_tap_bench.py`) end to end against the app |
 
 **First goal:** a finger tap on the tablet makes a new row in `results/taps.csv`. The starter code
 already does this, so step 1 is just checking it works on your laptops and the tablet.
