@@ -12,6 +12,7 @@ pytest.importorskip("flask")
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "app" / "server.py"
+CLI = ROOT / "scripts" / "ipad_screen.py"
 
 
 @pytest.fixture
@@ -26,14 +27,17 @@ def server(tmp_path, monkeypatch):
 
 
 def test_screen_starts_in_app_mode(server):
+    from benelux_hack.screen import MODES
+
     state = server.app.test_client().get("/api/screen").get_json()
     assert state["mode"] == "app" and state["version"] == 0
-    assert state["modes"] == ["app", "board", "latency", "blank"]
+    assert state["modes"] == ["app", "board", "latency", "blank", "centre"]
+    assert list(MODES) == state["modes"]
 
 
 def test_switching_modes_bumps_the_version(server):
     client = server.app.test_client()
-    for i, mode in enumerate(["board", "latency", "blank", "board", "app"], start=1):
+    for i, mode in enumerate(["board", "latency", "blank", "centre", "board", "app"], start=1):
         reply = client.post("/api/screen", json={"mode": mode})
         assert reply.status_code == 200 and reply.get_json()["version"] == i
         assert client.get("/api/screen").get_json()["mode"] == mode
@@ -41,7 +45,7 @@ def test_switching_modes_bumps_the_version(server):
 
 def test_unknown_mode_is_refused(server):
     client = server.app.test_client()
-    for body in ({"mode": "disco"}, {}, None):
+    for body in ({"mode": "disco"}, {"mode": "dot"}, {}, None):
         assert client.post("/api/screen", json=body).status_code == 400
     state = client.get("/api/screen").get_json()
     assert state["mode"] == "app" and state["version"] == 0
@@ -55,15 +59,22 @@ def test_page_reports_what_it_shows(server):
     assert shown["version"] == 1 and shown["mode"] == "board"
     assert shown["display"] == "fullscreen" and shown["css_px"] == [1180, 820]
 
+    client.post("/api/screen", json={"mode": "centre"})
+    client.get("/api/screen?shown=2&mode=centre&display=fullscreen&w=1180&h=820")
+    shown = client.get("/api/screen").get_json()["shown"]
+    assert shown["version"] == 2 and shown["mode"] == "centre"
+    assert shown["display"] == "fullscreen" and shown["css_px"] == [1180, 820]
 
-@pytest.mark.parametrize("mode", ["board", "latency", "blank"])
+
+@pytest.mark.parametrize("mode", ["board", "latency", "blank", "centre"])
 def test_taps_are_not_recorded_outside_app_mode(server, mode):
     client = server.app.test_client()
     trial = client.post("/api/next").get_json()
     client.post("/api/screen", json={"mode": mode})
     tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
     reply = client.post("/api/tap", json=tap)
-    assert reply.status_code == 423 and reply.get_json()["ignored"] is True
+    body = reply.get_json()
+    assert reply.status_code == 423 and body["ignored"] is True and body["screen"] == mode
     assert not server.TAPS_FILE.exists()
     # Back in app mode the same trial still takes its one tap.
     client.post("/api/screen", json={"mode": "app"})
@@ -72,10 +83,20 @@ def test_taps_are_not_recorded_outside_app_mode(server, mode):
 
 
 def test_shell_page_loads_the_screen_script(server):
+    import re
+
     client = server.app.test_client()
     page = client.get("/").get_data(as_text=True)
-    assert 'id="screenLayer"' in page and "/static/screen.js" in page
+    assert 'id="screenLayer"' in page and 'id="centreView"' in page
+    assert "/static/screen.js" in page
     assert client.get("/static/screen.js").status_code == 200
+    # Centre view draws 50%/50% crosshairs and the #e00 r=9 red centre dot.
+    assert 'y1="50%"' in page and 'x1="50%"' in page
+    assert 'cx="50%" cy="50%" r="9" fill="#e00"' in page
+    # Screen layer sits strictly above the app controls/settings panel.
+    layer_css = re.search(r"#screenLayer\s*\{[^}]*z-index:\s*(\d+)", page)
+    assert layer_css and int(layer_css.group(1)) >= 100
+    assert not re.search(r"#(?:controls|panel)\s*\{[^}]*z-index:", page)
 
 
 def test_time_is_the_laptop_clock(server):
@@ -140,14 +161,44 @@ def test_set_screen_helper_against_a_live_server(server):
     try:
         state = set_screen("latency", server=url)
         assert state["mode"] == "latency" and get_screen(url)["mode"] == "latency"
+        state = set_screen("centre", server=url)
+        assert state["mode"] == "centre" and get_screen(url)["mode"] == "centre"
         # No page polling: waiting for the iPad times out with confirmed False.
         assert set_screen("board", server=url, wait=0.3)["confirmed"] is False
         with pytest.raises(ScreenError):
             set_screen("disco", server=url)
+        with pytest.raises(ScreenError):
+            set_screen("dot", server=url)
     finally:
         http.shutdown()
     with pytest.raises(ScreenError, match="not reachable"):
         set_screen("app", server=url, timeout=0.5)
+
+
+def test_ipad_screen_cli_accepts_centre_and_rejects_dot(server, capsys):
+    from werkzeug.serving import make_server
+
+    from benelux_hack.screen import get_screen
+
+    spec = importlib.util.spec_from_file_location("ipad_screen_cli", CLI)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    http = make_server("127.0.0.1", 0, server.app, threaded=True)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{http.server_port}"
+    try:
+        assert cli.main(["centre", "--server", url, "--wait", "0"]) == 0
+        out = capsys.readouterr().out
+        assert "screen mode centre set" in out
+        assert get_screen(url)["mode"] == "centre"
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["dot", "--server", url, "--wait", "0"])
+        assert exc.value.code == 2
+        assert "centre" in capsys.readouterr().err
+    finally:
+        http.shutdown()
 
 
 def test_set_screen_preserves_switch_when_confirm_get_fails(monkeypatch):
@@ -217,6 +268,7 @@ const els = {{
   screenLayer: {{ hidden: true, className: "", addEventListener() {{}} }},
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
+  centreView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -335,6 +387,7 @@ const els = {{
   screenLayer: {{ hidden: true, className: "", addEventListener() {{}} }},
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
+  centreView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -449,6 +502,7 @@ const els = {{
   screenLayer: {{ hidden: true, className: "", addEventListener() {{}} }},
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
+  centreView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -545,3 +599,114 @@ const flush = async () => {{
     assert res["drawCalls"] > 0
     assert res["shownAfterFail"] == -1
     assert res["shownAfterReady"] == {"shown": 2, "mode": "latency"}
+
+
+def test_screen_js_switches_to_centre_and_confirms_immediately():
+    screen_js = (ROOT / "app" / "static" / "screen.js").as_posix()
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync({json.dumps(screen_js)}, "utf8");
+
+const els = {{
+  screenLayer: {{ hidden: true, className: "", addEventListener() {{}} }},
+  boardView: {{ hidden: true }},
+  clockView: {{ hidden: true }},
+  centreView: {{ hidden: true }},
+  boardImg: {{ src: "", style: {{}} }},
+  boardHint: {{ textContent: "", style: {{}}, hidden: false }},
+  clock: {{
+    width: 0, height: 0, style: {{}},
+    getContext: () => ({{ fillStyle: "", fillRect() {{}} }}),
+  }},
+  clockInfo: {{ textContent: "" }},
+}};
+let pollFn = null;
+const screenPolls = [];
+let serverState = {{ mode: "centre", version: 1 }};
+
+const sandbox = {{
+  document: {{ getElementById: (id) => els[id], addEventListener() {{}} }},
+  window: {{ devicePixelRatio: 2, addEventListener() {{}} }},
+  innerWidth: 1180,
+  innerHeight: 820,
+  fullscreenAsked: true,
+  displayMode: () => "fullscreen",
+  enterFullscreen: () => {{}},
+  showViewport: () => {{}},
+  URLSearchParams,
+  URL: {{ createObjectURL: () => "blob:1", revokeObjectURL() {{}} }},
+  Date: {{ now: () => 12345 }},
+  performance: {{ now: () => 1000 }},
+  navigator: {{}},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: (fn, ms) => {{ if (ms === 250) pollFn = fn; return 1; }},
+  clearInterval: () => {{}},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {{}},
+  fetch: (url) => {{
+    if (url.startsWith("/api/screen")) {{
+      const q = new URLSearchParams(url.split("?")[1] || "");
+      screenPolls.push({{ shown: Number(q.get("shown")), mode: q.get("mode") }});
+      return Promise.resolve({{
+        ok: true, status: 200,
+        json: () => Promise.resolve(serverState),
+      }});
+    }}
+    throw new Error("unexpected fetch: " + url);
+  }},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+
+const flush = async () => {{
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+}};
+
+(async () => {{
+  await flush();
+  const inCentre = {{
+    layerHidden: els.screenLayer.hidden,
+    layerClass: els.screenLayer.className,
+    boardHidden: els.boardView.hidden,
+    clockHidden: els.clockView.hidden,
+    centreHidden: els.centreView.hidden,
+    currentMode: sandbox.window.currentScreenMode(),
+  }};
+
+  await pollFn();
+  await flush();
+  const confirmedCentre = screenPolls[screenPolls.length - 1];
+
+  serverState = {{ mode: "app", version: 2 }};
+  await pollFn();
+  await flush();
+  const backInApp = {{
+    layerHidden: els.screenLayer.hidden,
+    centreHidden: els.centreView.hidden,
+    currentMode: sandbox.window.currentScreenMode(),
+  }};
+  await pollFn();
+  await flush();
+  const confirmedApp = screenPolls[screenPolls.length - 1];
+
+  console.log(JSON.stringify({{ inCentre, confirmedCentre, backInApp, confirmedApp }}));
+}})();
+"""
+    res = _run_node(script)
+    assert res["inCentre"] == {
+        "layerHidden": False,
+        "layerClass": "centre",
+        "boardHidden": True,
+        "clockHidden": True,
+        "centreHidden": False,
+        "currentMode": "centre",
+    }
+    assert res["confirmedCentre"] == {"shown": 1, "mode": "centre"}
+    assert res["backInApp"] == {
+        "layerHidden": True,
+        "centreHidden": True,
+        "currentMode": "app",
+    }
+    assert res["confirmedApp"] == {"shown": 2, "mode": "app"}
