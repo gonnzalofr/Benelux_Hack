@@ -31,3 +31,28 @@ join the venue's open network, which sends no password:
   (browser sign-in) and `wendy device build-host enable`. BuildKit isn't on the device yet.
 
 Ask the Wendy team on site which they recommend before installing anything.
+
+## App config: GPU access
+
+Each app declares what it may use in `wendy.json` at its root. Without the `gpu` entitlement the
+app sees no GPU at all:
+
+```json
+{
+  "$schema": "https://wendy.dev/schemas/wendy.json",
+  "appId": "so101-inference",
+  "platform": "linux",
+  "version": "0.1.0",
+  "language": "python",
+  "entitlements": [{ "type": "gpu" }, { "type": "camera" }, { "type": "network", "mode": "host" }]
+}
+```
+
+`wendy project entitlements add gpu` adds it for you. WendyOS is on JetPack 7.2 (CUDA 13), so pick
+PyTorch wheels or base images built for JetPack 7.2. A build for a newer JetPack or CUDA can need
+driver features 7.2 lacks: check `wendy device info` for the installed version first.
+
+## Training goes elsewhere
+
+The Orin Nano is far slower than a desktop or cloud GPU. Train ACT on a cloud GPU or a laptop
+GPU, push the checkpoint to the HF Hub, and pull it onto the Jetson for inference.
