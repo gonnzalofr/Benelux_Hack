@@ -3,8 +3,10 @@
 Two Logitech C920 webcams locate objects in 3D for the tap bench. The C920 is a plain 2D colour
 camera (1920x1080, ~70 deg horizontal field of view, no depth sensor), so 3D comes from **stereo**:
 both cameras see the same point and we triangulate it. Both are calibrated against a ChArUco board
-shown on the tablet itself, so every position comes out in the tablet's coordinates, the same ones
-the tablet app and the tap bench use.
+shown on the tablet itself, so every position comes out in the tablet's screen frame (mm), which
+maps to the tablet app's normalised coordinates and, through the tap bench's 4-corner fit, to the
+Dobot's mm (see "From the screen to the arm"). Two conditions: the board page and the tablet app
+must use the **same viewport** (both full screen), and the tablet must not move after the fit.
 
 ## Layout: why "C"
 
@@ -30,22 +32,60 @@ exact mounting. Mount both cameras rigidly: a bumped camera means re-running the
 ## At the table
 
 1. `python scripts/board_server.py`, open `http://LAPTOP-IP:8060/` on the tablet and tap once for
-   full screen. It sizes the board to the tablet's viewport in physical pixels and writes
-   `results/board.json`. `TABLET_PPI` in `.env` sets the pixel pitch (264 for most iPads, 326 for
-   an iPad mini).
-2. Per camera (`--cam` or `CAMERAS=1,2` in `.env`; index 0 is usually the laptop's own camera):
+   full screen. It sizes the board to the tablet's viewport in physical pixels and, after that tap,
+   saves the viewport it really used to `results/board.json`: physical and CSS pixels,
+   `devicePixelRatio` and whether it was full screen (or a Home Screen web app). Opening the page
+   on the laptop without tapping saves nothing. The status line shows the square size in mm:
+   check one square with a ruler (a wrong `TABLET_PPI` or iPad Display Zoom shows up here).
+   `TABLET_PPI` in `.env` sets the pixel pitch (264 for most iPads, 326 for an iPad mini).
+   If iPadOS refuses full screen, add the page to the Home Screen and open it from there.
+2. **The tablet app must run full screen too.** The app reports touches as fractions of its own
+   viewport; with Safari's address bar showing (~75 CSS px on an iPad) its viewport is shorter
+   than the full-screen board's, and every camera position lands up to ~14 mm off in y. `pose`
+   and `locate` refuse a board that was not full screen (`--allow-windowed` overrides). The app
+   side (a full-screen button) is issue #25.
+3. Plug each C920 into its own USB port, not a shared hub: two 1080p streams on one controller
+   often fall back to 640x480, and `camera_calibrate.py` then exits (`--allow-resolution`
+   overrides, but the calibration is only valid at the resolution it was made at).
+4. Per camera (`--cam 1`, then `--cam 2`; without `--cam` these steps use only the first index
+   in `CAMERAS`; index 0 is usually the laptop's own camera):
+   - `python scripts/camera_calibrate.py focus --cam 1`: sweeps a few focus values with the
+     tablet at its working distance and prints a sharpness score of the board area; fine-tune with
+     +/- in the window. Put the value in `.env` as `CAMERA_FOCUS` (or pass `--focus` to every
+     step): the lens model is only valid at the focus it was made with.
    - `python scripts/camera_calibrate.py views --cam 1`: a live window shows the detected corners.
      Hold the tablet at 10-15 different tilts and distances, including near the image corners, and
-     press SPACE for each. Q quits.
+     press SPACE for each. Q quits. The views folder keeps a copy of `board.json`; `views` refuses
+     to mix views of a different board.
    - `python scripts/camera_calibrate.py intrinsics --cam 1`: the lens model. Good if RMS < 0.5 px.
+     Views whose corners are too few or lie along one line are skipped (and counted).
    - Put the tablet flat where it stays, then `python scripts/camera_calibrate.py pose --cam 1`.
-     Good if the reprojection error is < 0.5 px. Repeat whenever a camera or the tablet moves.
-3. `python scripts/camera_calibrate.py locate --cams 1,2`: put an object with ArUco marker 90
-   (DICT_5X5_100) in view; both windows show its position in mm and in tablet coordinates. With
-   one camera it assumes the object's height (`--height`, mm).
+     It averages 10 frames, prints how far single-frame poses spread, and does not save if the
+     reprojection error is over 0.5 px (`--max-rms`). The last frame is saved next to it to look
+     at. Repeat whenever a camera or the tablet moves.
+5. `python scripts/camera_calibrate.py locate --cams 1,2`: put an object with ArUco marker 90
+   (DICT_5X5_100) in view; both windows show its position in mm, in tablet coordinates and, if the
+   tap bench saved a tablet frame, in arm mm. It also shows how well the cameras agree
+   (reprojection, px); above `--max-reproj` (10 px) it shows no position rather than a wrong one,
+   and with 3+ cameras it drops the one that disagrees. With one camera it assumes the object's
+   height (`--height`, mm).
 
-Autofocus is switched off and focus fixed (`--focus`, default 20) when a camera opens: refocusing
-changes the lens model. Results live in `results/cameras/` (gitignored).
+Autofocus is switched off and focus fixed (`--focus`, `CAMERA_FOCUS`, default 50) when a camera
+opens: refocusing changes the lens model. C920 focus runs 0 (infinity) to 250 (~10 cm) in steps of
+5; if the steps are roughly linear in dioptres, 40-70 cm is about 35-60, so 50 is a **guess** for
+~50 cm. Use the `focus` step. Results live in `results/cameras/` (gitignored).
+
+## From the screen to the arm
+
+`python scripts/run_tap_bench.py --tapper dobot --calibrate --yes` taps the 4 corners and fits the
+`TabletFrame` (app coordinates -> arm mm); it now saves it to `results/tablet_frame.json`.
+`board.screen_mm_to_arm_mm(spec, frame, x, y)` maps a camera result through the app's normalised
+coordinates into that frame; an object's arm z is `DOBOT_TABLET_Z - z` (screen z is negative above
+the glass). `board.check_tablet_frame_scale(spec, frame)` compares the fit's pixel pitch with
+25.4 / `TABLET_PPI` on both axes (5 %) and checks the axis flip: a wrong PPI, Display Zoom or a
+board/app viewport mismatch fails it before anything moves. `locate` runs that check and shows arm
+mm when the file exists. Before trusting it, stick marker 90 on the glass and compare `locate`'s
+arm x, y with where the stylus touches. Re-run the 4-corner fit whenever the tablet moves.
 
 ## Calibration maths
 
@@ -66,15 +106,24 @@ the top-left pixel is (0, 0)); screen pixels for the tablet app are continuous (
 2. Intrinsics, once per camera: ~10-15 views of the tablet held at different tilts (20-50 deg),
    distances and image positions, including the image corners; `calibrate_intrinsics` (k3 fixed
    at 0) then `Intrinsics.save("cam0_intrinsics.json")`. Expect RMS < 0.5 px.
-3. Extrinsics, every time a camera or the tablet moves: tablet flat in its working spot, one frame
-   per camera, `camera_pose(img, intr, spec)` then `.save(...)`. Check `pose.rms` (< 0.5 px).
+   Views with too few corners, or corners along one line (`view_problem`), are skipped.
+3. Extrinsics, every time a camera or the tablet moves: tablet flat in its working spot,
+   `camera_pose_frames(frames, intr, spec)` (corners averaged over the frames, one fit) or
+   `camera_pose(img, intr, spec)` for one frame, then `.save(...)`. Check `pose.rms` (< 0.5 px).
+   Both refuse a frame whose size is not `intr.image_size`, too few or collinear corners, a NaN
+   fit and a camera behind the screen.
 4. Locating: `triangulate([(intr0, pose0, px0), (intr1, pose1, px1)])` (undistorts, DLT, then
-   Gauss-Newton on pixel error), or with one camera `ray_plane(intr, pose, px, z=-height_mm)`.
+   Gauss-Newton on pixel error; refuses the same camera twice, near-parallel rays and points
+   behind a camera), or `triangulate_robust(...)`, which also returns each camera's reprojection
+   error, refuses a disagreement over `max_reproj_px` and with 3+ cameras drops the outlier. With
+   one camera, `ray_plane(intr, pose, px, z=-height_mm)`.
 5. Objects carry an ArUco marker from the same dictionary with id 90-99; `detect_marker` returns
    the intersection of its diagonals (the exact projected centre, unlike the corner mean).
 
 **Synthetic accuracy** (iPad Pro 12.9" 2732x2048 at 264 ppi, 28.3 mm squares; C920-like
-1920x1080, 70 deg HFOV; layout C cameras 40 cm apart, 45 deg down, 0.5 m from the board):
+1920x1080, 70 deg HFOV; layout C cameras 40 cm apart, 45 deg down, 0.5 m from the board). The
+renders have no lens distortion and no image noise, so these are best cases; measured with
+`detect(refine_win=5)`, the default 3 gives the same corner RMS within 0.01 px:
 
 | Quantity | Result |
 | --- | --- |
