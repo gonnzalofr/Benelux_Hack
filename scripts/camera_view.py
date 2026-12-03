@@ -83,19 +83,19 @@ def display_name(cam) -> str:
     return f"webcam {cam}" if isinstance(cam, int) else text
 
 
-def open_source(cam, device: str | None):
+def open_source(cam, device: str | None, size: tuple[int, int] = (1920, 1080)):
     """A cv2.VideoCapture-like reader that changes no camera setting (read-only viewer)."""
     if isinstance(cam, str):
         from benelux_hack.wendy_camera import WendyCamera
 
-        return WendyCamera(cam, 1920, 1080, device=device)
+        return WendyCamera(cam, size[0], size[1], device=device)
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(cam, backend)
     if not cap.isOpened():
         raise RuntimeError(f"camera {cam} did not open (plugged in? used by another program?)")
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
     return cap
 
 
@@ -317,8 +317,8 @@ def camera_worker(hub: Hub, name: str, opener) -> None:
                         f"{old[0]}x{old[1]}",
                         "warn",
                     )
+            hub.publish(name, frame)  # the preview first, so detection never delays it
             result = detector.process(frame, track.intr, at)
-            hub.publish(name, frame)
             with hub.lock:
                 hub.scene.update(name, result)
     finally:
@@ -457,6 +457,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results", type=Path, default=config.REPO_ROOT / "results")
     parser.add_argument("--device", help="Jetson for wendy:N cameras (default WENDY_DEVICE)")
     parser.add_argument("--height", type=float, default=20.0, help="object height (mm), 1 camera")
+    parser.add_argument(
+        "--size",
+        default="1920x1080",
+        help="capture size; 1280x720 is faster with less delay (calibrate at 1920x1080)",
+    )
     parser.add_argument("--sim-size", default="1280x720", help="virtual camera resolution")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -474,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             openers[name], slugs[name] = (lambda cam=cam: cam), ""
     else:
         device = args.device or config.get("WENDY_DEVICE")
+        size = tuple(int(v) for v in args.size.lower().split("x"))
         for cam in camera_indices(args.cams):
             slug = camera_slug(cam)
             folder = args.results / "cameras"
@@ -487,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
                 pose,
                 slug,
             )
-            openers[name], slugs[name] = (lambda cam=cam: open_source(cam, device)), slug
+            openers[name], slugs[name] = (lambda cam=cam: open_source(cam, device, size)), slug
     hub = Hub(scene, args.results, slugs)
     hub.names = list(scene.tracks)
     threads = [

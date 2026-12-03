@@ -10,8 +10,14 @@ calibration.
 ```bash
 python scripts/camera_view.py --sim --open                       # two virtual cameras, no hardware
 python scripts/camera_view.py --cams wendy:0,wendy:2 --open      # the C920s on the Jetson
+python scripts/camera_view.py --size 1280x720                     # less delay: ~16 fps, ~0.2 s
 python scripts/camera_view.py --results ../Benelux_Hack/results  # another checkout's calibration
 ```
+
+At 1920x1080 the Jetson cameras run at ~10 fps each with ~0.25 s delay (PR #48). `--size
+1280x720` is the low-delay live mode; a lens calibrated at 1080p is scaled to it (the page logs
+it), but calibrate at 1080p. The preview is published before detection runs, so a slow frame
+never delays the picture.
 
 `--cams` defaults to CAMERAS in `.env`, `--device` to WENDY_DEVICE. The page is
 http://localhost:8090/ (`--port`). Lens models and saved poses are read from
