@@ -279,11 +279,15 @@ def test_remote_mode_requires_jetson_tablet_height_even_if_local_env_set(monkeyp
         ({"DOBOT_TABLET_Z": "not-a-number"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "5.0"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "-95.0"}, "FAIL"),
-        # Stricter DOBOT_Z_MIN is enforced; looser DOBOT_Z_MIN cannot bypass DobotArm's -80 floor.
+        # DOBOT_Z_MIN shifts DobotArm's floor within HARD_Z_MIN_RANGE (-140..-20 mm).
         ({"DOBOT_Z_MIN": "-60", "DOBOT_TABLET_Z": "-52.0"}, "OK"),
         ({"DOBOT_Z_MIN": "-60", "DOBOT_TABLET_Z": "-65.0"}, "FAIL"),
-        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-79.5"}, "FAIL"),
+        ({"DOBOT_TABLET_Z": "-79.5"}, "FAIL"),
+        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-79.5"}, "OK"),
+        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-99.5"}, "FAIL"),
         ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-52.0"}, "OK"),
+        ({"DOBOT_Z_MIN": "-150", "DOBOT_TABLET_Z": "-52.0"}, "FAIL"),
+        ({"DOBOT_Z_MIN": "-10", "DOBOT_TABLET_Z": "-52.0"}, "FAIL"),
         ({"DOBOT_Z_MIN": "5", "DOBOT_TABLET_Z": "-50.0"}, "FAIL"),
         ({"DOBOT_Z_MIN": "nan", "DOBOT_TABLET_Z": "-50.0"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "-79.5", "DOBOT_PRESS_MM": "2.0"}, "FAIL"),
@@ -624,7 +628,7 @@ def test_probe_http_json_converts_json_decoder_limits_to_probe_error(monkeypatch
         return srv, f"http://127.0.0.1:{srv.server_port}"
 
     huge_int_srv, huge_int_url = _make_raw_server(b'{"ok": true, "n": ' + b"9" * 5000 + b"}")
-    deep_srv, deep_url = _make_raw_server(b"[" * 5000 + b"]" * 5000)
+    ok_srv, ok_url = _make_raw_server(b'{"ok": true}')
     try:
         # Optional VLM endpoint returning a 5,000-digit integer must produce WARN, not crash.
         _patch_env(monkeypatch, {"VLM_URL": huge_int_url})
@@ -633,10 +637,15 @@ def test_probe_http_json_converts_json_decoder_limits_to_probe_error(monkeypatch
         assert rep.failures == 0
         assert rep.warnings == 1
 
+        # Deterministic RecursionError check across platforms regardless of C stack depth.
+        def _raise_recursion(_text: str) -> Any:
+            raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+
+        monkeypatch.setattr(preflight.json, "loads", _raise_recursion)
         with pytest.raises(preflight.ProbeError, match="invalid JSON"):
-            preflight.probe_http_json(f"{deep_url}/health", timeout=2.0)
+            preflight.probe_http_json(f"{ok_url}/health", timeout=2.0)
     finally:
-        for srv in (huge_int_srv, deep_srv):
+        for srv in (huge_int_srv, ok_srv):
             srv.shutdown()
             srv.server_close()
 

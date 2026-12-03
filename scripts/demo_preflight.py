@@ -259,6 +259,7 @@ def check_calibration_files(
             rep.report("FAIL", f"{anchor_path.name} is unreadable or invalid JSON ({error})")
         else:
             anchor_z = _extract_anchor_z(record)
+            z_above = finite_number(record.get("z_above_glass"))
             tilt = finite_number(record.get("tilt_deg"))
             xy = _extract_anchor_xy(record)
             warnings = _parse_warnings_field(anchor_path.name, record, rep)
@@ -266,6 +267,8 @@ def check_calibration_files(
             parts = []
             if anchor_z is not None:
                 parts.append(f"z={anchor_z:.2f} mm")
+            if z_above is not None:
+                parts.append(f"z_above_glass={z_above:.2f} mm")
             if tilt is not None:
                 parts.append(f"tilt={tilt:.2f} deg")
             if xy is not None:

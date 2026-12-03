@@ -21,7 +21,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from benelux_hack import config
-from benelux_hack.dobot import TABLET_Z_RANGE, DobotArm, TabletSetup
+from benelux_hack.dobot import (
+    HARD_Z_MIN_RANGE,
+    TABLET_Z_RANGE,
+    DobotArm,
+    TabletSetup,
+    dobot_z_min,
+)
 
 HTTP_TIMEOUT_S = 2.0
 MAX_HTTP_BYTES = 65_536
@@ -512,33 +518,19 @@ def check_dobot_tablet_z(
 ) -> float | None:
     """Validate tablet height for the active backend (Jetson service in remote mode, else local).
 
-    In local mode, reuses `DobotArm.from_config()` validation (workspace floor, press/hover bounds)
-    and also enforces any stricter optional `DOBOT_Z_MIN` floor. Returns active surface z (mm) if
-    valid, else None.
+    In local mode, delegates directly to `dobot_z_min()` and `DobotArm.from_config()` so preflight
+    enforces the exact same `DOBOT_Z_MIN`, tablet height, press/hover, and workspace bounds as the
+    arm driver. Returns active surface z (mm) if valid, else None.
     """
-    _, z_max = TABLET_Z_RANGE
-    custom_min: float | None = None
-    raw_z_min = config.get("DOBOT_Z_MIN")
-    if raw_z_min is not None:
-        try:
-            custom_min = parse_finite_float("DOBOT_Z_MIN", raw_z_min)
-        except ValueError as error:
-            rep.report("FAIL", str(error))
-            return None
-        if custom_min >= z_max:
-            rep.report("FAIL", f"DOBOT_Z_MIN={custom_min:g} mm must be below {z_max:g} mm")
-            return None
-        rep.report("INFO", f"DOBOT_Z_MIN={custom_min:g} mm")
-
     if status is None:
         mode = "remote" if config.get("DOBOT_URL") else "local"
         status = DobotStatus(mode=mode, healthy=mode != "remote")
 
     if status.mode == "remote":
-        if config.get("DOBOT_TABLET_Z") is not None:
+        if config.get("DOBOT_TABLET_Z") is not None or config.get("DOBOT_Z_MIN") is not None:
             rep.report(
                 "INFO",
-                "local DOBOT_TABLET_Z is ignored while DOBOT_URL is active "
+                "local DOBOT_TABLET_Z / DOBOT_Z_MIN are ignored while DOBOT_URL is active "
                 "(the Jetson service uses its own tablet setup)",
             )
         if not status.healthy:
@@ -550,24 +542,27 @@ def check_dobot_tablet_z(
                 "Jetson; set DOBOT_TABLET_Z and redeploy, docs/DOBOT_ON_JETSON.md)",
             )
             return None
+        # The Jetson service may configure DOBOT_Z_MIN down to HARD_Z_MIN_RANGE[0] (-140 mm).
+        hard_floor = HARD_Z_MIN_RANGE[0]
         try:
-            TabletSetup(surface_z=status.remote_surface_z)
+            TabletSetup(surface_z=status.remote_surface_z, z_min=hard_floor)
         except ValueError as error:
             rep.report("FAIL", f"remote Dobot surface_z invalid: {error}")
-            return None
-        if custom_min is not None and status.remote_surface_z < custom_min:
-            rep.report(
-                "FAIL",
-                f"remote Dobot surface_z={status.remote_surface_z:g} mm is below "
-                f"DOBOT_Z_MIN={custom_min:g} mm",
-            )
             return None
         rep.report(
             "OK",
             f"remote Dobot surface_z={status.remote_surface_z:g} mm "
-            f"(within [{TABLET_Z_RANGE[0]:g}, {z_max:g}])",
+            f"(within [{hard_floor:g}, {TABLET_Z_RANGE[1]:g}])",
         )
         return status.remote_surface_z
+
+    if config.get("DOBOT_Z_MIN") is not None:
+        try:
+            z_floor = dobot_z_min()
+        except ValueError as error:
+            rep.report("FAIL", str(error))
+            return None
+        rep.report("INFO", f"DOBOT_Z_MIN={z_floor:g} mm")
 
     if config.get("DOBOT_TABLET_Z") is None:
         rep.report(
@@ -593,27 +588,10 @@ def check_dobot_tablet_z(
         )
         return None
 
-    effective_floor = (
-        max(arm.workspace.z[0], custom_min) if custom_min is not None else arm.workspace.z[0]
-    )
-    if tablet.surface_z < effective_floor:
-        rep.report(
-            "FAIL",
-            f"DOBOT_TABLET_Z={tablet.surface_z:g} mm is below z floor {effective_floor:g} mm",
-        )
-        return None
-    if tablet.tap_z < effective_floor:
-        rep.report(
-            "FAIL",
-            f"DOBOT_TABLET_Z ({tablet.surface_z:g}) - DOBOT_PRESS_MM ({tablet.press_mm:g}) = "
-            f"{tablet.tap_z:g} mm is below z floor {effective_floor:g} mm",
-        )
-        return None
-
     rep.report(
         "OK",
         f"DOBOT_TABLET_Z={tablet.surface_z:g} mm (tap_z={tablet.tap_z:g}, "
-        f"hover_z={tablet.hover_z:g}, z floor {effective_floor:g})",
+        f"hover_z={tablet.hover_z:g}, z floor {arm.workspace.z[0]:g})",
     )
     return tablet.surface_z
 
