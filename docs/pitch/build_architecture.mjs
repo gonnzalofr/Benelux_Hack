@@ -115,7 +115,6 @@ const P = k.fitProjection(
   { pad: 24, headroom: 12, azimuth: AZIMUTH, elevation: ELEVATION },
 );
 
-const V = G.viewOf(P);
 const at = (pt) => k.iso(pt, P);
 const S = (paths, style) => k.solidSvg(paths, style);
 const L = (d, style) => k.lineSvg(d, style);
@@ -187,7 +186,6 @@ function buildBenchPlate() {
     const fl = addCyl("stand", fx, fy, 7.6, -PLATE_H - FOOT_H, 1.8, { tone: "lo" }, {
       name: `stand.footFlange${idx}`,
       ground: true,
-      extra: idx === 0 ? "" : "",
     });
     // Put bench halo on the very first (furthest back) foot item
     if (idx === 0) R.items[R.items.length - 1].svg = halo + R.items[R.items.length - 1].svg;
@@ -1001,6 +999,7 @@ const armElbowEl = svg.querySelector('[data-arm="elbow"]');
 const armForeEl = svg.querySelector('[data-arm="forearm"]');
 const btnTap = document.querySelector('[data-act="tap"]');
 const btnBump = document.querySelector('[data-act="bump"]');
+const btnPause = document.querySelector('[data-act="pause"]');
 const btnReset = document.querySelector('[data-act="reset"]');
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -1026,12 +1025,17 @@ function makeGauss(rng) {
   };
 }
 
+const BASE_OFFSET = [3.0, -2.0]; // hypot = 3.61 mm nominal mounting offset
+const BASE_ROT = (1.5 * Math.PI) / 180;
+const BUMP_DIR = 0.72;
+const BUMP_VIS_SCALE = 0.65; // world-units/mm so 4 mm jolt stays crisp inside the 4.2u bumper gap
+
 function createSim(seed = 7) {
   const rng = mulberry32(seed);
   const gauss = makeGauss(rng);
   const state = {
-    offset: [3.0, -2.0], // hypot = 3.61 mm nominal mounting offset
-    rotation: (1.5 * Math.PI) / 180,
+    offset: [...BASE_OFFSET],
+    rotation: BASE_ROT,
     scale: 1.01,
     nonlinearity: 0.4,
     noise: 0.3,
@@ -1054,14 +1058,19 @@ function createSim(seed = 7) {
       const [lx, ly] = this.landing(cmd);
       return [lx + gauss(state.noise), ly + gauss(state.noise)];
     },
-    bump(shiftMm = 4.2, rotDeg = 1.0) {
-      const dir = state.bumped ? -0.45 : 0.72;
-      state.offset = [state.offset[0] + shiftMm * Math.cos(dir), state.offset[1] + shiftMm * Math.sin(dir)];
-      state.rotation += ((state.bumped ? -rotDeg : rotDeg) * Math.PI) / 180;
+    bump(shiftMm = 4.0, rotDeg = 1.0) {
       state.bumped = !state.bumped;
-      const sx = state.bumped ? 2.4 : -1.8;
-      const sy = state.bumped ? 1.8 : -1.4;
-      state.physShift = [sx, sy];
+      if (!state.bumped) {
+        state.offset = [...BASE_OFFSET];
+        state.rotation = BASE_ROT;
+        state.physShift = [0, 0];
+        return;
+      }
+      const dxMm = shiftMm * Math.cos(BUMP_DIR);
+      const dyMm = shiftMm * Math.sin(BUMP_DIR);
+      state.offset = [BASE_OFFSET[0] + dxMm, BASE_OFFSET[1] + dyMm];
+      state.rotation = BASE_ROT + (rotDeg * Math.PI) / 180;
+      state.physShift = [dxMm * BUMP_VIS_SCALE, -dyMm * BUMP_VIS_SCALE];
     },
   };
 }
@@ -1276,45 +1285,65 @@ function solveArm(tip) {
   const d = Math.min(DATA.ARM_L1 + DATA.ARM_L2 - 1, Math.max(Math.abs(DATA.ARM_L1 - DATA.ARM_L2) + 1, Math.hypot(rw, dz)));
   const cosA = Math.min(1, Math.max(-1, (DATA.ARM_L1 ** 2 + d * d - DATA.ARM_L2 ** 2) / (2 * DATA.ARM_L1 * d)));
   const alpha = Math.atan2(dz, rw) + Math.acos(cosA);
-  const elbow = [sh[0] + ux * DATA.ARM_L1 * Math.cos(alpha), sh[1] + uy * DATA.ARM_L1 * Math.sin(alpha), sh[2] + DATA.ARM_L1 * Math.sin(alpha)];
+  const er = DATA.ARM_L1 * Math.cos(alpha);
+  const elbow = [sh[0] + ux * er, sh[1] + uy * er, sh[2] + DATA.ARM_L1 * Math.sin(alpha)];
   return { ux, uy, shoulder: sh, elbow, wrist };
 }
 
 // --- Simulation & animation state ---
 const MAX_HIST = 24;
-let sim, corr, history, bumpAtIdx, trialIdx, trail;
+let sim, corr, history, bumpAtIdx, lastBumpTrial, trialIdx, trail;
 let tipNow = [...DATA.REST_TIP];
 let tipGoal = [...DATA.REST_TIP];
 let ipadPos = [0, 0], ipadVel = [0, 0], ipadGoal = [0, 0];
 let activeTargetMm = TARGETS_MM[0];
 let activeCmdMm = TARGETS_MM[0];
+let activeTapUser = false;
+let activeTapPrefix = "";
+let pendingBump = null;
 let lastTouchWorld = mmToWorld(TARGETS_MM[0]);
 let phase = "idle"; // idle | move | press | lift
 let phaseClock = 0;
 let pulseGlow = 0;
-let rippleAge = 1;
+let rippleAge = 1.5;
+let paused = still.matches;
 let touring = !still.matches;
 let tourWait = 0.6;
 let frame = 0, lastTs = 0, visible = false, idleTimer = 0;
 
-function resetSim(seed = 7) {
+function resetSim(seed = 7, instant = false) {
   sim = createSim(seed);
   corr = createCorrector();
   history = [];
   trail = [];
   bumpAtIdx = -1;
+  lastBumpTrial = -1;
   trialIdx = 0;
+  activeTapUser = false;
+  activeTapPrefix = "";
+  pendingBump = null;
   ipadGoal = [0, 0];
   phase = "idle";
   phaseClock = 0;
+  pulseGlow = 0;
+  rippleAge = 1.5;
   tourWait = 0.5;
   activeTargetMm = TARGETS_MM[0];
   activeCmdMm = corr.command(activeTargetMm);
   const w = mmToWorld(activeTargetMm);
   tipGoal = [w[0], w[1], DATA.HOVER_Z];
+  if (instant) {
+    ipadPos = [0, 0];
+    ipadVel = [0, 0];
+    tipNow = [...tipGoal];
+  }
+  touchTrail.innerHTML = "";
+  touchDot.style.opacity = "0";
+  touchRipple.style.opacity = "0";
   updateTargetVisual();
   updateChart();
   setReadout("ready · tap 0 · RLS 0.95");
+  if (instant) drawGeometry();
 }
 
 function setReadout(text) {
@@ -1333,6 +1362,7 @@ function updateTouchVisual(touchWorld) {
   const sc = iso([touchWorld[0], touchWorld[1], DATA.IPAD_TOP], P);
   touchDot.setAttribute("cx", sc[0].toFixed(1));
   touchDot.setAttribute("cy", sc[1].toFixed(1));
+  touchDot.style.opacity = "1";
   touchRipple.setAttribute("d", ring(touchWorld[0], touchWorld[1], 2.2 + 2.8 * Math.min(1, rippleAge), DATA.IPAD_TOP, P, 18));
   touchRipple.style.opacity = String(Math.max(0, 1 - rippleAge * 1.1).toFixed(2));
   touchTrail.innerHTML = trail
@@ -1358,6 +1388,7 @@ function updateChart() {
     chartDots.innerHTML = "";
     bumpLine.style.opacity = "0";
     if (scrVal) scrVal.textContent = "— mm";
+    if (scrMode) scrMode.textContent = "RLS 0.95";
     return;
   }
 
@@ -1394,6 +1425,10 @@ function updateChart() {
 }
 
 function commitTap() {
+  const isUserTap = activeTapUser;
+  const prefix = activeTapPrefix;
+  activeTapUser = false;
+  activeTapPrefix = "";
   const touchMm = sim.tap(activeCmdMm);
   const err = Math.hypot(touchMm[0] - activeTargetMm[0], touchMm[1] - activeTargetMm[1]);
   corr.update(activeCmdMm, touchMm);
@@ -1413,11 +1448,16 @@ function commitTap() {
   updateChart();
   const tag = wasReset ? "RLS reset" : err < 1.0 ? "affine RLS" : "learning";
   setReadout("tap " + trialIdx + " · err " + err.toFixed(2) + " mm · " + tag);
+  if (isUserTap && statusEl) {
+    statusEl.textContent = (prefix ? prefix + " " : "") + "Tap " + trialIdx + ", error " + err.toFixed(2) + " mm, " + tag + ".";
+  }
 }
 
-function startNextTap(instant = false) {
+function startNextTap(instant = false, isUser = false, statusPrefix = "") {
   activeTargetMm = TARGETS_MM[trialIdx % TARGETS_MM.length];
   activeCmdMm = corr.command(activeTargetMm);
+  activeTapUser = isUser;
+  activeTapPrefix = statusPrefix;
   const wCmd = mmToWorld(activeCmdMm);
   const worldTap = [wCmd[0] + ipadGoal[0], wCmd[1] + ipadGoal[1]];
   updateTargetVisual();
@@ -1435,20 +1475,36 @@ function startNextTap(instant = false) {
   run();
 }
 
-function triggerBump(instant = false) {
+function applyBump(instant = false, isUser = false) {
   sim.bump(4.0, 1.0);
   bumpAtIdx = history.length;
+  lastBumpTrial = trialIdx;
   ipadGoal = [...sim.state.physShift];
+  const bumpMsg = "Tablet bumped 4 mm and rotated 1 degree.";
   if (instant) {
     ipadPos = [...ipadGoal];
     ipadVel = [0, 0];
-    startNextTap(true);
+    startNextTap(true, isUser, isUser ? bumpMsg : "");
     return;
   }
-  if (statusEl) statusEl.textContent = "Tablet bumped 4 mm and rotated 1 degree.";
+  if (isUser && statusEl) statusEl.textContent = bumpMsg;
   setReadout("tap " + trialIdx + " · bumped 4 mm · re-aiming");
-  if (phase === "idle") startNextTap(false);
+  startNextTap(false, isUser);
   run();
+}
+
+function triggerBump(instant = false, isUser = false) {
+  if (instant) {
+    pendingBump = null;
+    applyBump(true, isUser);
+    return;
+  }
+  if (phase !== "idle") {
+    pendingBump = { isUser: Boolean(isUser || (pendingBump && pendingBump.isUser)) };
+    run();
+    return;
+  }
+  applyBump(false, isUser);
 }
 
 function drawGeometry() {
@@ -1552,18 +1608,25 @@ function tick(now) {
     if (t >= 1) {
       tipNow[2] = DATA.HOVER_Z;
       phase = "idle"; phaseClock = 0;
-      tourWait = 0.55;
+      if (pendingBump) {
+        const queued = pendingBump;
+        pendingBump = null;
+        applyBump(false, queued.isUser);
+      } else {
+        tourWait = 0.55;
+      }
     }
   } else if (touring && !calm) {
     tourWait -= dt;
     if (tourWait <= 0) {
+      const minResetTrial = lastBumpTrial >= 0 ? Math.max(19, lastBumpTrial + 4) : 19;
       if (trialIdx === 9 && bumpAtIdx < 0) {
-        triggerBump(false);
-      } else if (trialIdx >= 19) {
+        triggerBump(false, false);
+      } else if (trialIdx >= minResetTrial) {
         resetSim(7 + ((Math.floor(now / 1000) % 5) + 1));
-        startNextTap(false);
+        startNextTap(false, false);
       } else {
-        startNextTap(false);
+        startNextTap(false, false);
       }
     }
   }
@@ -1572,8 +1635,19 @@ function tick(now) {
   pulseGlow = Math.max(0, pulseGlow - dt * 1.8);
   drawGeometry();
 
-  const moving = phase !== "idle" || touring || pulseGlow > 0 || rippleAge < 1.2 || Math.hypot(ipadVel[0], ipadVel[1]) > 0;
+  const moving = !isSettled() || touring;
   frame = visible && moving && !calm ? requestAnimationFrame(tick) : 0;
+}
+
+function isSettled() {
+  return (
+    phase === "idle" &&
+    !pendingBump &&
+    pulseGlow <= 0 &&
+    rippleAge >= 1.2 &&
+    Math.hypot(ipadGoal[0] - ipadPos[0], ipadGoal[1] - ipadPos[1]) <= 0.005 &&
+    Math.hypot(ipadVel[0], ipadVel[1]) <= 0.005
+  );
 }
 
 function run() {
@@ -1583,62 +1657,136 @@ function run() {
 function takeOver() {
   touring = false;
   clearTimeout(idleTimer);
+  idleTimer = 0;
+  if (paused || still.matches) return;
   idleTimer = setTimeout(() => {
-    if (still.matches) return;
+    if (paused || still.matches) return;
     touring = true;
     tourWait = 0.4;
     run();
   }, 9500);
 }
 
+function updatePauseUi() {
+  if (!btnPause) return;
+  const isPaused = paused || still.matches;
+  btnPause.setAttribute("aria-pressed", String(isPaused));
+  btnPause.textContent = still.matches ? "Tour off" : isPaused ? "Resume · P" : "Pause · P";
+  btnPause.disabled = still.matches;
+}
+
+function togglePause() {
+  if (still.matches) return;
+  paused = !paused;
+  clearTimeout(idleTimer);
+  idleTimer = 0;
+  if (paused) {
+    touring = false;
+    if (frame && isSettled()) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    if (statusEl) statusEl.textContent = "Automatic tour paused.";
+  } else {
+    touring = true;
+    tourWait = 0.25;
+    if (statusEl) statusEl.textContent = "Automatic tour resumed.";
+    run();
+  }
+  updatePauseUi();
+}
+
+function handleReset() {
+  takeOver();
+  resetSim(7, still.matches);
+  if (statusEl) statusEl.textContent = "Simulation reset to baseline.";
+  if (still.matches) return;
+  if (paused) {
+    tipNow = [...tipGoal];
+    drawGeometry();
+    if (!isSettled()) run();
+  } else {
+    startNextTap(false, false);
+  }
+}
+
 new IntersectionObserver((entries) => {
   visible = entries[entries.length - 1].isIntersecting;
-  if (visible) run();
+  if (!visible && frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  } else if (visible && (touring || !isSettled())) {
+    run();
+  }
 }, { rootMargin: "120px 0px" }).observe(stage);
 
-// User interaction: click / Space taps, B bumps, R resets
+if (still.addEventListener) {
+  still.addEventListener("change", () => {
+    if (still.matches) {
+      touring = false;
+      clearTimeout(idleTimer);
+      idleTimer = 0;
+      if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    } else if (!paused) {
+      touring = true;
+      tourWait = 0.4;
+      run();
+    }
+    updatePauseUi();
+  });
+}
+
+// User interaction: click / Space taps, B bumps, P pauses/resumes tour, R resets
 stage.addEventListener("click", () => {
   takeOver();
-  if (still.matches) startNextTap(true);
-  else if (phase === "idle") startNextTap(false);
+  if (still.matches) startNextTap(true, true);
+  else if (phase === "idle") startNextTap(false, true);
   stage.focus({ preventScroll: true });
 });
 
-stage.addEventListener("keydown", (ev) => {
-  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+window.addEventListener("keydown", (ev) => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.repeat) return;
+  const target = ev.target instanceof Element ? ev.target : null;
+  if (target && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable]"))) return;
   if (ev.key === " " || ev.key === "Enter") {
-    ev.preventDefault(); takeOver();
-    if (still.matches) startNextTap(true);
-    else if (phase === "idle") startNextTap(false);
+    if (target && target.closest("button, a")) return;
+    ev.preventDefault();
+    takeOver();
+    if (still.matches) startNextTap(true, true);
+    else if (phase === "idle") startNextTap(false, true);
   } else if (ev.key === "b" || ev.key === "B") {
-    ev.preventDefault(); takeOver();
-    triggerBump(still.matches);
+    ev.preventDefault();
+    takeOver();
+    triggerBump(still.matches, true);
+  } else if (ev.key === "p" || ev.key === "P") {
+    ev.preventDefault();
+    togglePause();
   } else if (ev.key === "r" || ev.key === "R") {
-    ev.preventDefault(); takeOver();
-    resetSim(7);
-    if (still.matches) seedStillCurve();
-    else startNextTap(false);
+    ev.preventDefault();
+    handleReset();
   }
 });
 
-if (btnTap) btnTap.addEventListener("click", (e) => { e.stopPropagation(); takeOver(); if (still.matches) startNextTap(true); else if (phase === "idle") startNextTap(false); });
-if (btnBump) btnBump.addEventListener("click", (e) => { e.stopPropagation(); takeOver(); triggerBump(still.matches); });
-if (btnReset) btnReset.addEventListener("click", (e) => { e.stopPropagation(); takeOver(); resetSim(7); if (still.matches) seedStillCurve(); else startNextTap(false); });
+if (btnTap) btnTap.addEventListener("click", (e) => { e.stopPropagation(); takeOver(); if (still.matches) startNextTap(true, true); else if (phase === "idle") startNextTap(false, true); });
+if (btnBump) btnBump.addEventListener("click", (e) => { e.stopPropagation(); takeOver(); triggerBump(still.matches, true); });
+if (btnPause) btnPause.addEventListener("click", (e) => { e.stopPropagation(); togglePause(); });
+if (btnReset) btnReset.addEventListener("click", (e) => { e.stopPropagation(); handleReset(); });
 
 // Seed a representative initial curve so the laptop screen is immediately informative at load!
 function seedStillCurve() {
-  resetSim(7);
-  for (let i = 0; i < 9; i++) startNextTap(true);
-  triggerBump(true);
-  for (let i = 0; i < 6; i++) startNextTap(true);
+  resetSim(7, true);
+  for (let i = 0; i < 9; i++) startNextTap(true, false);
+  triggerBump(true, false);
+  for (let i = 0; i < 6; i++) startNextTap(true, false);
 }
 
+updatePauseUi();
 if (still.matches) {
   seedStillCurve();
 } else {
   // Start with 5 initial converging taps already visible, then continue smoothly in tour!
-  resetSim(7);
-  for (let i = 0; i < 5; i++) startNextTap(true);
+  resetSim(7, true);
+  for (let i = 0; i < 5; i++) startNextTap(true, false);
   tourWait = 0.7;
   drawGeometry();
 }
@@ -1682,6 +1830,8 @@ const css = `<style>
 .tb-btn{appearance:none;background:var(--anatomy-card);color:var(--anatomy-text);border:1px solid var(--anatomy-lo);padding:5px 10px;font-family:var(--anatomy-mono);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;transition:border-color 180ms var(--anatomy-ease),color 180ms var(--anatomy-ease)}
 .tb-btn:hover,.tb-btn:focus-visible{border-color:var(--anatomy-hi);color:var(--anatomy-strong);outline:none}
 .tb-btn[data-accent="red"]:hover,.tb-btn[data-accent="red"]:focus-visible{border-color:var(--anatomy-red);color:var(--anatomy-red)}
+.tb-btn[aria-pressed="true"]{border-color:var(--anatomy-blue);color:var(--anatomy-blue)}
+.tb-btn:disabled{opacity:.45;cursor:default}
 .tb-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (max-width:560px){.iso-plate{padding:44px 10px 66px}}
 </style>`;
@@ -1689,13 +1839,14 @@ const css = `<style>
 const controlsHtml = `<div class="tb-controls" role="group" aria-label="Tap-bench simulation controls">
   <button type="button" class="tb-btn" data-act="tap">Tap · Space</button>
   <button type="button" class="tb-btn" data-act="bump" data-accent="red">Bump 4 mm · B</button>
+  <button type="button" class="tb-btn" data-act="pause" aria-pressed="false">Pause · P</button>
   <button type="button" class="tb-btn" data-act="reset">Reset · R</button>
 </div>`;
 
 const plate = k.plateHtml({
   fig: "Fig 1",
   title: "Self-Testing Tap-Bench Architecture",
-  hint: "Click to tap · B to bump tablet · R to reset",
+  hint: "Click to tap · B to bump · P to pause · R to reset",
   readout: "tap 5 · err 0.48 mm · affine RLS",
   keys: [
     { mark: "lit", label: "Dobot Magician & capacitive stylus (Role A · dobot.py)" },
@@ -1705,7 +1856,7 @@ const plate = k.plateHtml({
   ],
   caption:
     "The Dobot Magician taps target grab points on a flat iPad while twin Logitech C920 cameras monitor the bench; each touch returns over Wi-Fi to the host laptop. Online recursive least squares (forgetting 0.95, covariance reset above 2 mm) updates an affine and residual correction after every tap, converging under 0.5 mm and recovering from a 4 mm bump in 2–3 taps.",
-  body: `<div class="iso-stage" tabindex="0" role="group" aria-label="Self-testing tap bench: click or press Space to tap, B to bump the tablet 4 mm, R to reset.">${svg}<span class="tb-sr" role="status" aria-live="polite" data-status></span></div>`,
+  body: `<div class="iso-stage" tabindex="0" role="group" aria-label="Self-testing tap bench: click or press Space to tap, B to bump the tablet 4 mm, P to pause or resume the tour, R to reset.">${svg}<span class="tb-sr" role="status" aria-live="polite" data-status></span></div>`,
 });
 
 // Insert subtle controls neatly between .iso-plate and .iso-legend inside the figure
