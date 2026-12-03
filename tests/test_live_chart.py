@@ -54,36 +54,82 @@ class FakeApi:
     def create_repo(self, repo_id, **kwargs):
         self.calls.append(("create", repo_id, kwargs))
 
-    def upload_file(self, **kwargs):
-        self.calls.append(("upload", kwargs["repo_id"], kwargs["path_in_repo"]))
+    def create_commit(self, **kwargs):
+        self.calls.append(("commit", kwargs["repo_id"], list(kwargs["operations"])))
 
 
-def test_push_refuses_without_yes(tap_log, capsys):
+@pytest.fixture
+def push(monkeypatch):
+    module = load("push_results_hf")
+    monkeypatch.setattr(module, "add_operation", lambda upload: upload.path_in_repo)
+    return module
+
+
+def test_push_refuses_without_yes(push, tap_log, capsys):
     api = FakeApi()
-    code = load("push_results_hf").main(["--csv", str(tap_log), "--repo", "org/data"], api=api)
+    code = push.main(["--csv", str(tap_log), "--repo", "org/data"], api=api)
     assert code == 2
     assert api.calls == []
     assert "Dry run" in capsys.readouterr().out
 
 
-def test_push_uploads_csv_card_and_space(tap_log):
+def test_push_commits_csv_card_and_space(push, tap_log):
     api = FakeApi()
-    push = load("push_results_hf")
     argv = ["--csv", str(tap_log), "--repo", "org/data", "--space", "org/chart", "--yes"]
     assert push.main(argv, api=api) == 0
     creates = [(c[1], c[2]["repo_type"], c[2]["private"]) for c in api.calls if c[0] == "create"]
     assert creates == [("org/data", "dataset", False), ("org/chart", "space", False)]
-    uploads = [c[1:] for c in api.calls if c[0] == "upload"]
-    assert uploads == [
-        ("org/data", "trials.csv"),
-        ("org/data", "README.md"),
-        ("org/chart", "index.html"),
-        ("org/chart", "README.md"),
+    commits = [c[1:] for c in api.calls if c[0] == "commit"]  # one per repo, dataset first
+    assert commits == [
+        ("org/data", ["trials.csv", "README.md"]),
+        ("org/chart", ["index.html", "README.md"]),
     ]
 
 
-def test_dataset_card_reports_the_run(tap_log):
-    push = load("push_results_hf")
-    card = push.dataset_card("org/data", push.run_stats(tap_log))
+def test_dataset_card_reports_the_run(push, tap_log):
+    card = push.dataset_card("org/data", push.run_stats(tap_log), "other/chart")
     assert "30 taps" in card
     assert "data_files: trials.csv" in card
+    assert "https://huggingface.co/spaces/other/chart" in card
+    assert "removes" not in card  # no command/touch columns: no improvement claimed
+    assert "spaces/" not in push.dataset_card("org/data", push.run_stats(tap_log))
+
+
+def write_log(path, rows):
+    head = "trial_id,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm\n"
+    path.write_bytes((head + "".join(rows)).encode())
+    return path
+
+
+def test_improvement_matches_the_chart(push, tmp_path):
+    # 25 taps; the last 20 land 0.5 mm from the target and 2 mm from the command (3-4-5 * 0.4).
+    rows = [f"{i},0,0,3,4,5.0\n" for i in range(5)]
+    rows += [f"{i},10,10,11.2,11.6,0.5\n" for i in range(5, 25)]
+    stats = push.run_stats(write_log(tmp_path / "t.csv", rows))
+    assert stats["taps"] == 25
+    assert stats["corrected"] == pytest.approx(0.5)
+    assert stats["uncorrected"] == pytest.approx(2.0)
+    assert stats["improvement"] == pytest.approx(0.75)
+    card = push.dataset_card("org/data", stats)
+    assert "removes 75% of the error" in card
+
+
+def test_improvement_needs_five_taps_and_a_nonzero_uncorrected_error(push, tmp_path):
+    few = push.run_stats(write_log(tmp_path / "few.csv", ["0,0,0,3,4,1.0\n"] * 4))
+    assert few["improvement"] is None
+    still = push.run_stats(write_log(tmp_path / "still.csv", ["0,1,1,1,1,0.0\n"] * 6))
+    assert still["uncorrected"] == 0 and still["improvement"] is None
+
+
+def test_half_written_rows_are_skipped(push, tmp_path):
+    rows = ["0,0,0,3,4,1.0\n", "1,0,0,3,4,\n", "2,0,0,3,4"]  # empty cell, then a cut-off row
+    stats = push.run_stats(write_log(tmp_path / "t.csv", rows))
+    assert stats["taps"] == 1
+    assert stats["corrected"] == pytest.approx(1.0)
+
+
+def test_log_without_error_column_exits_clearly(push, tmp_path):
+    path = tmp_path / "t.csv"
+    path.write_bytes(b"trial_id,x\n0,1\n")
+    with pytest.raises(SystemExit, match="no error_mm column"):
+        push.run_stats(path)

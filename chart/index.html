@@ -74,7 +74,7 @@
   .chip.warn i { background: var(--warn); box-shadow: 0 0 10px var(--warn); }
   .chip.bad i { background: var(--bad); box-shadow: 0 0 10px var(--bad); }
 
-  /* Correction: the arm alone vs corrected, same taps */
+  /* Correction: uncorrected vs corrected error, same taps */
   .compare { display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
   .compare-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
   .better { font-size: clamp(34px, 3.8vw, 64px); font-weight: 600; letter-spacing: -.035em;
@@ -165,7 +165,7 @@
         <div class="better" id="better">–<small id="betterNote">less error</small></div>
       </div>
       <div class="bars">
-        <div class="bar"><span>Arm alone</span><div class="track"><div class="fill raw" id="rawBar"></div></div><b id="raw">–</b></div>
+        <div class="bar" title="touch minus command: the error without the correction (arm, tablet mounting, calibration and touch noise)"><span>Uncorrected</span><div class="track"><div class="fill raw" id="rawBar"></div></div><b id="raw">–</b></div>
         <div class="bar"><span>Corrected</span><div class="track"><div class="fill corr" id="recentBar"></div></div><b id="recent">–</b></div>
       </div>
     </article>
@@ -207,14 +207,16 @@ const CSV_URL = params.get("csv") ||
 const POLL_MS = Number(params.get("poll")) || (CSV_URL === "trials.csv" ? 500 : 15000);
 const ROLL = 5;            // taps in the rolling mean (short, so the line follows a recovery)
 const TARGET_MM = 1.0;    // the line the arm should get under
-const BUMP_JUMP_MM = 2.0; // a tap this far above the rolling mean marks a bump
+// A tap this far above the rolling mean marks a bump. 2 mm was tuned on the simulator: check it
+// after the first real run and override it with ?bump=<mm> (docs/LIVE_CHART.md).
+const BUMP_JUMP_MM = Number(params.get("bump")) > 0 ? Number(params.get("bump")) : 2.0;
 const BUMP_GAP = 10;      // taps before the first bump mark, and between two marks
-const RECENT = 20;        // taps in the "arm alone" and "corrected" means
+const RECENT = 20;        // taps in the "uncorrected" and "corrected" means
 
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 let errors = []; // error_mm per tap: how far the touch landed from the target, with the correction
-let raw = [];    // per tap: how far it landed from where the arm was sent, i.e. the arm on its own
+let raw = [];    // per tap: how far it landed from the command sent, i.e. the uncorrected error
 let hover = null; // tap index under the pointer, for the readout
 let layout = null; // the plot's x mapping from the last draw, so hover can invert it
 
@@ -224,9 +226,13 @@ function parseCsv(text) {
   const head = lines[0].split(",");
   const err = head.indexOf("error_mm");
   if (err < 0) throw new Error("no error_mm column");
-  const rows = lines.slice(1).map((l) => l.split(",").map(Number))
+  // An empty or missing cell (a half-written row) is NaN, not 0: Number("") would be a perfect tap.
+  const num = (s) => (s === undefined || s.trim() === "" ? NaN : Number(s));
+  const rows = lines.slice(1).map((l) => l.split(",").map(num))
     .filter((c) => Number.isFinite(c[err]));
-  // The command already includes the correction, so touch minus command is the arm's own error.
+  // The command already includes the correction, and the touch is mapped to the arm frame through
+  // the tablet calibration, so touch minus command is the error without the correction: the arm,
+  // the tablet mounting, the calibration and the touch noise together (not the arm alone).
   const [tx, ty, cx, cy] = ["touch_x_mm", "touch_y_mm", "command_x_mm", "command_y_mm"]
     .map((name) => head.indexOf(name));
   const hasRaw = Math.min(tx, ty, cx, cy) >= 0;
@@ -290,12 +296,13 @@ function updateStats(isNew) {
   // Same taps with and without the correction: what the learning is worth right now.
   const recentTaps = errors.slice(-RECENT);
   const recent = mean(recentTaps);
-  const arm = raw.length ? mean(raw.slice(-RECENT)) : NaN;
+  const rawTaps = raw.slice(-RECENT).filter(Number.isFinite);
+  const arm = rawTaps.length ? mean(rawTaps) : NaN;
   $("raw").textContent = `${fmt(arm)} mm`;
   $("recent").textContent = `${fmt(recent)} mm`;
   const scale = Math.max(arm || 0, recent);
   $("rawBar").style.width = arm > 0 ? `${(arm / scale) * 100}%` : "0";
-  $("recentBar").style.width = `${(recent / scale) * 100}%`;
+  $("recentBar").style.width = scale > 0 ? `${(recent / scale) * 100}%` : "0";
   const better = n >= ROLL && arm > 0 ? Math.round((1 - recent / arm) * 100) : null;
   $("better").firstChild.textContent = better === null ? "–" : `${better}%`;
   $("betterNote").textContent = better !== null && better < 0 ? "more error" : "less error";

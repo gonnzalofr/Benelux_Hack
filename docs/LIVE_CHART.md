@@ -28,10 +28,17 @@ python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100   # or th
 - Hover (or touch) the chart to read any tap's error and the rolling mean at that tap.
 - The rolling mean covers 5 taps and restarts after each bump, so it shows the recovery as it
   happens instead of averaging in the taps from before the bump.
-- "Arm alone" is how far the last 20 taps landed from where the arm was sent (`touch` minus
-  `command`: the arm's own error, no correction). "Corrected" is how far the same 20 taps landed from
-  the target (`error_mm`). "Improvement" compares the two, so it is what the correction is worth
-  right now. A log without the `command_*` and `touch_*` columns shows "–" for both.
+- "Uncorrected" is how far the last 20 taps landed from the command sent (`touch` minus
+  `command`). `command` is the corrected command in the arm's mm frame and `touch` is the measured
+  touch converted to that frame through the tablet calibration, so this is the error the whole
+  system would have without the correction: the arm, the tablet mounting, the calibration and the
+  touch noise together, not the arm alone. "Corrected" is how far the same 20 taps landed from the
+  target (`error_mm`). The improvement is `1 - mean(error_mm) / mean(|touch - command|)` over those
+  20 taps (shown from the 5th tap on), so it is what the correction is worth right now. A log
+  without the `command_*` and `touch_*` columns shows "–" for both.
+- Bump threshold: a tap more than 2 mm above the rolling mean marks a bump. The 2 mm was tuned on
+  the simulator; check it after the first real run (real touch noise may be larger) and change it
+  with `?bump=<mm>`, e.g. `http://127.0.0.1:8050/?bump=3`.
 
 ## Publish to Hugging Face (build in public)
 
@@ -45,7 +52,10 @@ python scripts/push_results_hf.py --space VitruvianHackathon/tap-bench-chart --y
 ```
 
 - Dataset: `--repo`, else `HF_RESULTS_REPO`, else `VitruvianHackathon/tap-bench-results`. It gets
-  `trials.csv` and a README card with the run's numbers.
+  `trials.csv` and a README card with the run's numbers (the same last-20 improvement as the chart,
+  and a link to the Space when `--space` is given).
+- Each repo is updated in one commit, the dataset first. If the Space commit fails, the dataset is
+  already current: run the same command again (it is safe to repeat).
 - Space: `chart/index.html` plus `space/README.md` (static SDK). On `*.hf.space` the page reads the
   dataset's `trials.csv` by itself and refreshes every 15 s. Any copy of the page can also be
   pointed at a CSV with `?csv=<url>`.
