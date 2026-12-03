@@ -1,0 +1,5 @@
+[
+  {"object": "mug", "image": null, "grab": {"x": 0.30, "y": 0.45}},
+  {"object": "pen", "image": null, "grab": {"x": 0.65, "y": 0.35}},
+  {"object": "screw", "image": null, "grab": {"x": 0.50, "y": 0.70}}
+]

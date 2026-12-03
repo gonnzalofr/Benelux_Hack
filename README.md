@@ -14,6 +14,7 @@ Then copy `.env.example` to `.env`, fill it in, and check everything with
   has `safe_robot()` (torque off on exit, error or Ctrl+C) and the conservative motion default.
   `arm.py` is the backend-neutral SO-101 interface; `sim.py` implements it in MuJoCo.
 - `scripts/`: command-line tools: `doctor.py`, and the simulation demo `sim_pick_place.py`.
+- `app/`: Task B tablet test app (Flask server + one HTML page). Contract in `app/API.md`.
 - `tests/`: pytest, run in CI.
 
 - [Hackathon day brief](docs/BRIEF.md): the challenge, judging criteria, the two arms and the suggested workflow.
