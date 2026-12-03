@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="none">
+  <!-- Spoon seen from above. Grab point: the handle at (600, 500). -->
+  <rect x="440" y="482" width="460" height="36" rx="18" fill="#cfcfcf"/>
+  <ellipse cx="1010" cy="500" rx="125" ry="88" fill="#dcdcdc"/>
+  <ellipse cx="1015" cy="500" rx="95" ry="64" fill="#bdbdbd"/>
+</svg>

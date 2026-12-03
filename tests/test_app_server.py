@@ -70,3 +70,79 @@ def test_a_tap_whose_save_failed_can_be_sent_again(server, monkeypatch):
     monkeypatch.setattr(server, "save_tap", real_save)
     assert client.post("/api/tap", json=tap).status_code == 200
     assert len(client.get("/api/taps").get_json()) == 1
+
+
+def test_every_object_has_its_picture(server):
+    for obj in server.load_objects():
+        assert (server.STATIC_DIR / "images" / obj["image"]).exists()
+
+
+def test_no_rotation_until_screen_size_is_known(server):
+    client = server.app.test_client()
+    trial = client.post("/api/next", json={"object": "mug"}).get_json()
+    assert trial["angle"] == 0
+    assert trial["target"] == {"x": 0.625, "y": 0.5}
+
+
+def test_grab_point_turns_with_the_picture(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")  # the page reports a 16:10 screen
+    # Mug handle is 200 px right of centre (on a 1600 px wide screen). Turned 90 degrees
+    # clockwise it must be 200 px below the centre: y = 0.5 + 200 / 1000.
+    trial = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    assert trial["target"]["x"] == pytest.approx(0.5)
+    assert trial["target"]["y"] == pytest.approx(0.7)
+
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.7}})
+    row = client.get("/api/taps").get_json()[-1]
+    assert float(row["angle_deg"]) == 90 and float(row["dist"]) == pytest.approx(0)
+
+
+def test_random_angle_keeps_target_on_screen(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1280&h=800")
+    for _ in range(200):
+        t = client.post("/api/next").get_json()["target"]
+        assert 0.05 < t["x"] < 0.95 and 0.05 < t["y"] < 0.95
+
+
+def test_trial_records_the_screen_shape_it_was_turned_for(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    trial = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    assert trial["aspect"] == pytest.approx(1.6)
+    client.get("/api/current?w=1200&h=900")  # the page reloads at another shape
+    assert client.get("/api/current").get_json()["target"] == trial["target"]  # target kept
+
+
+def test_bad_angles_are_clear_errors(server, monkeypatch):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    reply = client.post("/api/next", json={"object": "mug", "angle": "x"})
+    assert reply.status_code == 400 and "angle" in reply.get_json()["message"]
+    monkeypatch.setenv("APP_MAX_ANGLE", "lots")
+    reply = client.post("/api/next", json={"object": "mug"})
+    assert reply.status_code == 500 and "APP_MAX_ANGLE" in reply.get_json()["message"]
+
+
+def test_old_taps_file_is_kept_aside_not_appended_to(server):
+    old_header = ",".join(server.CSV_COLUMNS[:-1])  # the 14 columns before angle_deg
+    server.TAPS_FILE.write_text(old_header + "\n1,mug" + ",0" * 13 + "\n", encoding="utf-8")
+    client = server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    assert client.post("/api/tap", json=tap).status_code == 200
+    assert client.get("/api/taps").status_code == 200
+    assert len(list(server.TAPS_FILE.parent.glob("taps-old-*.csv"))) == 1
+
+
+def test_a_late_tap_is_saved_with_its_own_trials_angle(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    first = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    client.post("/api/next", json={"object": "mug", "angle": 0})
+    tap = {"trial_id": first["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    client.post("/api/tap", json=tap)  # arrives after trial 2 started
+    client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
+    rows = client.get("/api/taps?since=-1").get_json()
+    assert [(r["trial_id"], float(r["angle_deg"])) for r in rows] == [("1", 90.0), ("0", 0.0)]
