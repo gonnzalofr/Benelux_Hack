@@ -94,3 +94,76 @@ older server), the server renames it to `taps-old-<date>-<time>.csv` and starts 
 ```
 `image` is a file name inside `app/static/images/` (or `null`). `grab` is normalised and is the
 grab point **before** rotation. Pictures are top-down views, 16:10, object near the middle.
+
+---
+
+## PROPOSED: calibration mode (not implemented yet)
+
+> **Status: PROPOSED.** Owner: **Tuana** (the page; the server part with her teammate). Nothing in
+> this section exists yet, and the contract above stays as it is until it is built. When it is,
+> move this into the contract above in the same PR. Why: the setup is reassembled every time, so a
+> 4-corner calibration runs before every run
+> ([docs/SETUP_AND_CALIBRATION.md](../docs/SETUP_AND_CALIBRATION.md)). Today those taps are
+> ordinary trials, scored against whatever object was shown (#25 item 7).
+
+### Request a corner: `POST /api/next` with `calibration`
+
+```json
+{"calibration": true, "corner": 0}
+```
+
+- `corner`: `0` top-left, `1` top-right, `2` bottom-right, `3` bottom-left.
+- The target is the corner inset by about 100 CSS px of the full-screen viewport, sent normalised
+  like every coordinate. On the demo iPad (iPad A16 11-inch, landscape, 1180 x 820 CSS px =
+  2360 x 1640 physical px) that is `x` = 0.085 or 0.915 and `y` = 0.122 or 0.878, about 19 mm from
+  the edges, which keeps all four corners inside the Dobot's workspace box (docs/DOBOT.md) when
+  the iPad is centred 220 mm in front of the base.
+  Optional `"inset": {"x": 0.085, "y": 0.122}` (normalised) overrides it.
+- It is a normal trial: it takes the next `trial_id`, and the one-tap-per-trial rule applies.
+- Reply (and `GET /api/current` while it is shown): the usual shape plus three fields.
+
+```json
+{"trial_id": 12, "object": null, "image": null, "target": {"x": 0.085, "y": 0.122},
+ "calibration": true, "corner": 0, "calibration_id": "2026-12-03T15:02:11+01:00"}
+```
+
+`calibration_id` is the server time (ISO 8601) when corner 0 was requested; corners 1-3 reuse it.
+Normal trials return `"calibration": false` and no `corner` or `calibration_id`.
+
+### What the page shows
+
+- No photo: a plain dark screen with a thin white crosshair and a small ring centred exactly on
+  `target`, and "Calibration: corner 1 of 4" in small text well away from the corner.
+- No error display. Touches are ignored until the next target, as for normal trials.
+- Finger testing: with finger mode on, a "calibrate" button walks corners 0-3 itself (one
+  `POST /api/next` after each touch), then goes back to normal targets. With finger mode off (the
+  robot), the page never calls `/api/next`.
+
+### What the server stores
+
+- `POST /api/tap` is unchanged. If its `trial_id` is a calibration trial, the tap is written to
+  `results/calibration.csv` and **not** to `results/taps.csv`; the reply adds `"calibration": true`.
+- `results/calibration.csv` (gitignored), one row per corner tap, columns in this order:
+  `calibration_id, trial_id, corner, target_x, target_y, touch_x, touch_y, touch_px_x, touch_px_y, screen_w, screen_h, server_time`
+- `GET /api/taps` never returns calibration taps.
+- New `GET /api/calibration?id=latest` (or an exact id): that calibration's taps, numbers as
+  numbers (not strings), `complete` once all 4 corners are in:
+
+```json
+{"calibration_id": "2026-12-03T15:02:11+01:00", "complete": false,
+ "taps": [{"trial_id": 12, "corner": 0, "target": {"x": 0.085, "y": 0.122},
+           "touch": {"x": 0.087, "y": 0.119}, "screen_px": {"w": 1180, "h": 820}}]}
+```
+
+### How `scripts/run_tap_bench.py --calibrate` would use it
+
+Today `calibrate_via_app` (`src/benelux_hack/bench_app.py`) runs 4 ordinary trials
+(`POST /api/next`), ignores their targets and commands the guess frame's corners. With this mode:
+
+1. For corner k = 0..3: `POST /api/next {"calibration": true, "corner": k}`, command
+   `norm_to_mm(guess, target)` (so the arm aims at the crosshair), tap, then poll
+   `GET /api/calibration?id=<calibration_id>` until corner k's touch arrives.
+2. Fit `TabletFrame.from_taps(touches_px, commands, size_px)` exactly as today.
+3. Keep `calibration_id` and `screen_px` for the run. The run uses only the calibration it just
+   made, never an older one, and stops if a later tap's `screen_px` differs from the calibration's
+   (the viewport changed: recalibrate).

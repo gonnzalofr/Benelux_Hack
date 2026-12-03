@@ -26,6 +26,37 @@ the arm learns it back down in front of them.
 **Judging fit:** creativity (the robot grades itself), live demo (the chart moves live), technical
 execution (calibration, error model, before/after numbers), build in public (a time-lapse of the chart).
 
+## Status, Thu 3 Dec ~15:00
+
+**Merged and working (in simulation and against the real app; not yet on the real arm):**
+
+- Tablet app with first-tap and double-tap fixes (#23, #26, Tuana).
+- Tap bench core, simulator and the loop joined to the app, `scripts/run_tap_bench.py` (#24, #27,
+  Daniel).
+- Fast correction (affine, resets on a bump) and slow correction (residual map over the arm
+  workspace) (#24, #28, Daniel).
+- Dobot Magician driver with safety defaults and homing (#21, Daniel; Gonzalo owns the arm) and the
+  required tablet-height check before a real run (#30, Gonzalo).
+- Live accuracy chart and Hugging Face publish script (#29 with #31, Daniel and Jaime).
+
+**In review:** #32 cameras: two C920s calibrated on a ChArUco board shown on the iPad (Daniel,
+draft until run on hardware). #34 visual simulator and real-to-sim fit `bench_fit.py` (Gonzalo).
+#33 top-down object pictures with random rotation (Tuana).
+
+**Next:**
+
+1. First real Dobot run through the app, following
+   [SETUP_AND_CALIBRATION.md](SETUP_AND_CALIBRATION.md) (Gonzalo on the arm, Daniel on the loop).
+2. Calibration mode in the app, spec "PROPOSED: calibration mode" in
+   [app/API.md](../app/API.md) (Tuana).
+3. Overnight rendered simulation on a cloud L4 GPU, tonight only: it stops at 07:00 and writes its
+   results to a Cloud Storage bucket (Daniel).
+
+**Simulation honesty:** the simulator's default error (offset, rotation, scale, arm error field,
+noise) is a model we chose, so the sim numbers only show that the pipeline works. Once real trials
+exist, Gonzalo's fit (#34) sets the simulator's error model from the real `results/trials.csv`, so
+the sim then matches the real bench.
+
 ## Roles (4 people)
 
 | Role | Owns | Done when |
