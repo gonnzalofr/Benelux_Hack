@@ -179,6 +179,14 @@ def test_server_serves_the_scene_and_refuses_unknown_cameras(tmp_path):
         with urllib.request.urlopen(snap) as res:
             folder = Path(json.loads(res.read())["path"])
         assert (folder / "scene.json").exists()
+        # MJPEG: every part is followed at once by the next boundary, so browsers show it now
+        with urllib.request.urlopen(f"{base}/cam/0.mjpg", timeout=5) as stream:
+            assert stream.read(9) == b"--frame\r\n"
+            hub.publish("sim", np.zeros((72, 128, 3), np.uint8))
+            head = stream.readline() + stream.readline() + stream.readline()
+            length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+            body = stream.read(length + 11)
+        assert head.startswith(b"Content-Type: image/jpeg") and body.endswith(b"\r\n--frame\r\n")
     finally:
         hub.stop.set()
         server.shutdown()

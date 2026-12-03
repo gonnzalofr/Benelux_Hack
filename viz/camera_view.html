@@ -177,7 +177,7 @@ async function poll() {
   } catch (e) {
     document.getElementById("pills").innerHTML = '<span class="pill bad"><i></i>server not reachable</span>';
   }
-  setTimeout(poll, 250);
+  setTimeout(poll, 100);  // chained, so slow replies never pile up
 }
 async function post(path, body) {
   try {

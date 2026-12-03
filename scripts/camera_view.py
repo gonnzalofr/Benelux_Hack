@@ -397,6 +397,9 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                 hub.viewers[name] = hub.viewers.get(name, 0) + 1
             seen = 0
             try:
+                # Each part ends with the next boundary: browsers show a part only once they see
+                # the boundary after it, so sending it late would hold every frame back by one.
+                self.wfile.write(b"--frame\r\n")
                 while not hub.stop.is_set():
                     with hub.cond:
                         hub.cond.wait_for(
@@ -408,8 +411,9 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                         seen, jpeg = hub.jpegs.get(name, (0, b""))
                     if not jpeg:
                         continue
-                    head = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}"
-                    self.wfile.write(head.encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+                    head = f"Content-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
+                    self.wfile.write(head.encode() + jpeg + b"\r\n--frame\r\n")
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             finally:
