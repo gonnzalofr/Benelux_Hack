@@ -11,6 +11,22 @@ same PR and tell the other person.
 - The page shows each photo stretched to fill the whole screen (`object-fit: fill`), so a grab point
   in the photo and a point on the screen are the same thing.
 - Pixels are only sent for debugging (`touch_px`, `screen_px`). Millimetres are Task A/C's job.
+- "Screen" means the page's **viewport** (`innerWidth` x `innerHeight` CSS px). It changes when
+  Safari's address bar shows or hides, so run the page **full screen**, like the calibration board
+  page (`scripts/board_server.py`): see "Full screen" below.
+
+## Full screen
+
+- The **first tap** on the page only asks for full screen (`requestFullscreen`, or
+  `webkitRequestFullscreen` on Safari). It is **not** sent as a trial tap. Every later tap is sent,
+  even if full screen was refused or left. Opened from the iPad home screen (the page has
+  `<meta name="apple-mobile-web-app-capable" content="yes">`) there is no address bar, and the
+  first tap is sent like any other.
+- So: before a robot run, tap the page once with a finger. Otherwise the robot's first tap is
+  used up going full screen and the loop waits for a tap that never comes.
+- A small grey line in the bottom-right corner shows the viewport in CSS px, `devicePixelRatio`
+  and `fullscreen` / `standalone` / `NOT full screen`. It must match what the calibration board
+  page reported for the same tablet, or camera-located targets will be offset.
 
 ## Flow
 
@@ -30,10 +46,14 @@ Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
 The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
-{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6}
+{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00"}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
+
+`run_id` is when this server started (ISO 8601 text). `trial_id` starts again at 1 when the
+server restarts, so compare `run_id` too: a new `run_id` means a restart (the page redraws, the
+robot loop should ignore rows of other runs). Treat it as an opaque string.
 
 ### `POST /api/next`
 Starts a new trial: picks an object from `app/objects.json` and returns it in the same shape as
@@ -58,6 +78,7 @@ Sent by the page on every touch.
 ```json
 {
   "trial_id": 3,
+  "run_id": "2026-12-03T15:02:11+01:00",
   "touch": {"x": 0.44, "y": 0.60},
   "touch_px": {"x": 563, "y": 480},
   "screen_px": {"w": 1280, "h": 800},
@@ -68,9 +89,20 @@ Reply:
 ```json
 {"ok": true, "error": {"dx": 0.02, "dy": -0.01, "dist": 0.0224}}
 ```
-`error` = touch minus target, in normalised units. A tap with an old `trial_id` is still saved.
+`error` = touch minus target, in normalised units, against **the target of the tap's own
+trial** (`trial_id`), not the one shown now: a late tap for trial 3 that arrives after trial 4
+started is still scored against trial 3's target, object and angle. The server remembers the last
+1000 trials for this.
 A tap sent with `trial_id` 0 (the sender saw no target) is saved with empty target and error
 columns, and `error` is `null`, even if a trial has started since.
+A tap for a trial the server doesn't know (it restarted, the trial is more than 1000 trials old,
+or the optional `run_id` is not this server's) is saved with empty `object`, target, error and
+`angle_deg` columns; the reply has `error: null` and a `note` saying why:
+```json
+{"ok": true, "error": null, "note": "trial 7 is unknown to this server run (...): tap saved without target or error"}
+```
+`run_id` in the tap is optional (the robot loop's simulated tapper doesn't send it); the page
+sends the `run_id` of the trial it tapped.
 **One tap per trial:** a second tap with the same `trial_id` (not 0) is not saved; the reply is
 HTTP 409 `{"ok": false, "message": "..."}`. The page also ignores touches until the next target.
 
@@ -82,10 +114,14 @@ Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for
 
 One row per tap, columns in this order:
 
-`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg`
+`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, run_id`
 
-`angle_deg` is the photo rotation of that trial. If `taps.csv` has other columns (written by an
-older server), the server renames it to `taps-old-<date>-<time>.csv` and starts a new file. `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
+`angle_deg` is the photo rotation of that trial. `run_id` is the server run that saved the row
+(see `GET /api/current`), so rows with the same `trial_id` from different runs can be told apart.
+New columns are only ever added at the end. If `taps.csv` has other columns (written by an
+older server), the server renames it to `taps-old-<date>-<time>.csv` and starts a new file.
+`GET /api/taps` returns these rows as they are in the CSV: every value is a string (empty for
+"none"). `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
 
 ## `app/objects.json`
 

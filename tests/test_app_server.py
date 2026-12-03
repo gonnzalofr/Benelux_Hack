@@ -126,7 +126,7 @@ def test_bad_angles_are_clear_errors(server, monkeypatch):
 
 
 def test_old_taps_file_is_kept_aside_not_appended_to(server):
-    old_header = ",".join(server.CSV_COLUMNS[:-1])  # the 14 columns before angle_deg
+    old_header = ",".join(server.CSV_COLUMNS[:-1])  # an older server: no run_id column yet
     server.TAPS_FILE.write_text(old_header + "\n1,mug" + ",0" * 13 + "\n", encoding="utf-8")
     client = server.app.test_client()
     trial = client.post("/api/next").get_json()
@@ -146,3 +146,62 @@ def test_a_late_tap_is_saved_with_its_own_trials_angle(server):
     client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
     rows = client.get("/api/taps?since=-1").get_json()
     assert [(r["trial_id"], float(r["angle_deg"])) for r in rows] == [("1", 90.0), ("0", 0.0)]
+
+
+def test_a_late_tap_is_scored_against_its_own_trials_target(server):
+    client = server.app.test_client()
+    client.get("/api/current?w=1600&h=1000")
+    first = client.post("/api/next", json={"object": "mug", "angle": 90}).get_json()
+    second = client.post("/api/next", json={"object": "mug", "angle": 0}).get_json()
+    assert first["target"] != second["target"]
+    touch = {"x": first["target"]["x"] + 0.03, "y": first["target"]["y"] - 0.04}
+    reply = client.post("/api/tap", json={"trial_id": first["trial_id"], "touch": touch})
+    error = reply.get_json()["error"]  # arrives after trial 2 started: still trial 1's target
+    assert error["dx"] == pytest.approx(0.03) and error["dy"] == pytest.approx(-0.04)
+    assert error["dist"] == pytest.approx(0.05)
+    row = client.get("/api/taps").get_json()[-1]
+    assert float(row["target_x"]) == pytest.approx(first["target"]["x"])
+    assert float(row["target_y"]) == pytest.approx(first["target"]["y"])
+    assert float(row["dx"]) == pytest.approx(0.03) and float(row["angle_deg"]) == 90
+
+
+def test_a_tap_for_an_unknown_trial_is_saved_without_error(server):
+    client = server.app.test_client()
+    client.post("/api/next")
+    reply = client.post("/api/tap", json={"trial_id": 99, "touch": {"x": 0.5, "y": 0.5}})
+    assert reply.status_code == 200
+    body = reply.get_json()
+    assert body["ok"] and body["error"] is None and "unknown" in body["note"]
+    row = client.get("/api/taps").get_json()[-1]
+    assert row["trial_id"] == "99" and row["touch_x"] == "0.5"
+    assert row["target_x"] == row["dx"] == row["dist"] == row["angle_deg"] == ""
+
+
+def test_a_tap_from_an_earlier_server_run_is_not_scored(server):
+    client = server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}, "run_id": "old"}
+    body = client.post("/api/tap", json=tap).get_json()
+    assert body["error"] is None and "unknown" in body["note"]
+
+
+def test_trial_history_is_bounded(server, monkeypatch):
+    monkeypatch.setattr(server, "TRIAL_HISTORY_SIZE", 5)
+    client = server.app.test_client()
+    for _ in range(8):
+        client.post("/api/next")
+    assert list(server.trial_history) == [4, 5, 6, 7, 8]
+    reply = client.post("/api/tap", json={"trial_id": 1, "touch": {"x": 0.5, "y": 0.5}})
+    assert reply.get_json()["error"] is None  # forgotten: saved, but not scored
+
+
+def test_run_id_is_in_every_trial_reply_and_tap_row(server):
+    client = server.app.test_client()
+    assert client.get("/api/current").get_json()["run_id"] == server.RUN_ID
+    trial = client.post("/api/next").get_json()
+    assert trial["run_id"] == server.RUN_ID
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}})
+    row = client.get("/api/taps").get_json()[-1]
+    assert row["run_id"] == server.RUN_ID
+    header = server.TAPS_FILE.read_text(encoding="utf-8").splitlines()[0]
+    assert header.split(",") == server.CSV_COLUMNS and header.endswith(",angle_deg,run_id")
