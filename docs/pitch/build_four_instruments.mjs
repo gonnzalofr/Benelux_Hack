@@ -522,7 +522,7 @@ function buildScreenMode2Board() {
     squares.join(""),
     markers.join(""),
     `<g data-part="board-corners">${corners.join("")}${outerLock}</g>`,
-    `<text class="fi-ch-caption" x="${(GLASS.w / 2).toFixed(1)}" y="${(GLASS.d - 3.6).toFixed(1)}" font-size="2.75" text-anchor="middle">CHARUCO 9×6 · DICT_5X5 · &lt;0.5 PX REPROJ · LOCKED VIEWPORT</text>`,
+    `<text class="fi-ch-caption" x="${(GLASS.w / 2).toFixed(1)}" y="${(GLASS.d - 3.6).toFixed(1)}" font-size="2.75" text-anchor="middle">CHARUCO 9×6 (ILLUSTRATIVE) · &lt;0.5 PX REPROJ · LOCKED VIEWPORT</text>`,
     `</g>`,
   ].join("");
 }
@@ -566,24 +566,24 @@ function buildScreenMode3Latency() {
   return [
     `<g data-screen="3" class="fi-scr-layer" style="opacity:0">`,
     `<rect class="fi-scr-frame" x="2.2" y="2.2" width="${(GLASS.w - 4.4).toFixed(1)}" height="${(GLASS.d - 4.4).toFixed(1)}" rx="1.2"/>`,
-    `<text class="fi-hud-title" x="5.2" y="7.4" font-size="3.1">OPTICAL CLOCK · DICT_4X4_50</text>`,
-    `<text data-part="clk-id-hud" class="fi-hud-blue" x="${(GLASS.w - 5.2).toFixed(1)}" y="7.4" font-size="3.2" text-anchor="end">ID 24 · 246 MS</text>`,
+    `<text class="fi-hud-title" x="5.2" y="7.4" font-size="3.0">OPTICAL CLOCK · ILLUSTRATIVE 4×4 CODE</text>`,
+    `<text data-part="clk-id-hud" class="fi-hud-blue" x="${(GLASS.w - 5.2).toFixed(1)}" y="7.4" font-size="3.2" text-anchor="end">SLOT 24 · 246 MS</text>`,
     // Outer & inner precision millisecond clock rings
     `<circle class="fi-clk-ring" cx="${cx}" cy="${cy}" r="${rOut}"/>`,
     `<circle class="fi-clk-ring-in" cx="${cx}" cy="${cy}" r="${rIn}"/>`,
     ticks.join(""),
     `<path data-part="clk-arc" class="fi-clk-arc" d=""/>`,
     `<circle data-part="clk-hand-dot" class="fi-blue-dot" cx="${cx}" cy="${(cy - rOut).toFixed(2)}" r="1.5"/>`,
-    // High-contrast central white quiet-zone tile + DICT_4X4_50 marker
+    // High-contrast central white quiet-zone tile + illustrative 4x4 marker graphic
     `<rect class="fi-ch-paper" x="${(mx0 - 2.0).toFixed(2)}" y="${(my0 - 2.0).toFixed(2)}" width="${(mSize + 4.0).toFixed(2)}" height="${(mSize + 4.0).toFixed(2)}" rx="0.9"/>`,
     `<rect class="fi-ch-dark" x="${mx0.toFixed(2)}" y="${my0.toFixed(2)}" width="${mSize.toFixed(2)}" height="${mSize.toFixed(2)}"/>`,
     bitCells.join(""),
-    // Left side: real Jetson latency debugging breakthrough callout
+    // Left side: real Jetson latency debugging breakthrough callout (measured separately)
     `<rect class="fi-clk-card" x="5.2" y="22.0" width="26.5" height="35.5" rx="1.2"/>`,
-    `<text class="fi-hud-sub" x="7.6" y="28.0" font-size="2.4">BEFORE FIX</text>`,
+    `<text class="fi-hud-sub" x="7.6" y="28.0" font-size="2.3">MEASURED BEFORE</text>`,
     `<text class="fi-hud-red" x="7.6" y="34.2" font-size="3.5">&gt;5,000 ms</text>`,
     `<line class="fi-clk-div" x1="5.2" y1="39.5" x2="31.7" y2="39.5"/>`,
-    `<text class="fi-hud-sub" x="7.6" y="45.2" font-size="2.4">JETSON FIX</text>`,
+    `<text class="fi-hud-sub" x="7.6" y="45.2" font-size="2.3">MEASURED JETSON</text>`,
     `<text class="fi-hud-green" x="7.6" y="52.4" font-size="4.3">246 ms</text>`,
     // Right side: slot timing stats
     `<rect class="fi-clk-card" x="88.3" y="22.0" width="26.5" height="35.5" rx="1.2"/>`,
@@ -1375,6 +1375,8 @@ const DATA = {
 const live = `
 const DATA = ${JSON.stringify(DATA)};
 const P = DATA.P;
+const isoRoot = document.querySelector(".iso");
+const demoRoot = document.querySelector(".iso-figure");
 const stage = document.querySelector(".iso-stage");
 const svg = stage.querySelector("svg");
 const readoutEl = document.querySelector("[data-readout]");
@@ -1592,11 +1594,14 @@ function solveArm(tip) {
 }
 
 // --- Live state ---
-const TOUR_PERIOD_S = 4.5;
+// Probe mode needs 5 * 2.05 = 10.25 s for all 5 contacts; give it 10.5 s in the auto-tour.
+const TOUR_PERIODS_S = [4.5, 10.5, 4.5, 4.5];
 let mode = 0;
 let modeClock = 0;
+let clockElapsed = 0;
 let tourClock = 0;
-let paused = still.matches;
+let motionPaused = false;
+let tourManuallyStopped = false;
 let touring = !still.matches;
 let visible = true;
 let frame = 0;
@@ -1619,6 +1624,28 @@ const APP_SAMPLES = [
   { du: 2.6, dv: -2.9, mm: 0.39 },
 ];
 
+function applyAppSample(sampleIdx, ripple) {
+  const samp = APP_SAMPLES[sampleIdx % APP_SAMPLES.length];
+  const lu = DATA.MUG_GRAB_LOCAL[0] + samp.du;
+  const lv = DATA.MUG_GRAB_LOCAL[1] + samp.dv;
+  if (appTouch) { appTouch.setAttribute("cx", lu.toFixed(1)); appTouch.setAttribute("cy", lv.toFixed(1)); }
+  if (appErrVec) { appErrVec.setAttribute("x2", lu.toFixed(1)); appErrVec.setAttribute("y2", lv.toFixed(1)); }
+  if (appRipple) {
+    appRipple.setAttribute("cx", lu.toFixed(1));
+    appRipple.setAttribute("cy", lv.toFixed(1));
+    appRipple.setAttribute("r", (2.0 + ripple * 4.4).toFixed(2));
+    appRipple.style.opacity = (ripple > 0.01 && ripple < 0.98 ? (1 - ripple) * 0.95 : 0).toFixed(2);
+  }
+  const mmStr = samp.mm.toFixed(2);
+  if (appErrHud) appErrHud.textContent = "Δ = " + mmStr + " MM";
+  if (appVecLbl) {
+    appVecLbl.textContent = "Δ " + mmStr + " mm";
+    appVecLbl.setAttribute("x", (lu + 4.2).toFixed(1));
+    appVecLbl.setAttribute("y", (lv + 4.4).toFixed(1));
+  }
+  return samp;
+}
+
 function updateClockVisual(id) {
   if (id === lastClkId) return;
   lastClkId = id;
@@ -1630,7 +1657,7 @@ function updateClockVisual(id) {
     }
   }
   const padId = String(id).padStart(2, "0");
-  if (clkIdHud) clkIdHud.textContent = "ID " + padId + " · 246 MS";
+  if (clkIdHud) clkIdHud.textContent = "SLOT " + padId + " · 246 MS";
   if (clkSlotTxt) clkSlotTxt.textContent = padId + " / 50";
   const cx = DATA.GLASS.w / 2, cy = 40.5, rOut = 24.5;
   const ang = -Math.PI / 2 + (id / 50) * Math.PI * 2;
@@ -1666,12 +1693,13 @@ function updateProbeMarkers(activeIdx, contactFlash) {
 function setMode(nextMode, { user = false, instant = false } = {}) {
   mode = ((nextMode % 4) + 4) % 4;
   modeClock = 0;
+  clockElapsed = 0;
   tourClock = 0;
   rfPulse = 1.0;
-  if (mode === 1) probeVisited = [true, false, false, false, false];
+  if (mode === 1) probeVisited = [false, false, false, false, false];
   if (user) {
     touring = false;
-    paused = true;
+    tourManuallyStopped = true;
     updatePauseUi();
   }
   const m = MODES[mode];
@@ -1685,18 +1713,23 @@ function setMode(nextMode, { user = false, instant = false } = {}) {
   });
   camLeds.forEach((el) => el.setAttribute("data-on", String(mode === 2 || mode === 3)));
 
-  if (instant || still.matches) {
+  if (instant || still.matches || motionPaused) {
     screenAlpha = [0, 0, 0, 0];
     screenAlpha[mode] = 1;
     boardOpticsA = mode === 2 ? 1 : 0;
     latencyOpticsA = mode === 3 ? 1 : 0;
     dialAngle = m.dialAngle;
-    if (mode === 0) tipNow = [DATA.MUG_GRAB_WORLD[0] + 3.4, DATA.MUG_GRAB_WORLD[1] + 2.6, DATA.TAP_Z + 1.2];
-    else if (mode === 1) {
+    if (mode === 0) {
+      // Apply the same sample (index 0) to both the tip pose and all screen indicators.
+      const s0 = applyAppSample(0, 0);
+      tipNow = [DATA.MUG_GRAB_WORLD[0] + s0.du, DATA.MUG_GRAB_WORLD[1] + s0.dv, DATA.TAP_Z + 1.2];
+    } else if (mode === 1) {
       probeVisited = [true, true, true, true, true];
       const p0 = DATA.PROBE_PTS_LOCAL[0];
-      tipNow = [DATA.GLASS.x + p0.u, DATA.GLASS.y + p0.v, DATA.TAP_Z + 1.6];
+      tipNow = [DATA.GLASS.x + p0.u, DATA.GLASS.y + p0.v, DATA.TAP_Z];
       updateProbeMarkers(0, 0);
+      if (probeStepLbl) probeStepLbl.textContent = "CAPACITIVE CONTACT · Z = " + p0.zMm.toFixed(2) + " MM · PLANE FIT OK";
+      if (probeZBar) probeZBar.setAttribute("y", (15 + 45.6).toFixed(1));
     } else {
       tipNow = [...DATA.PARK_TIP];
     }
@@ -1707,7 +1740,7 @@ function setMode(nextMode, { user = false, instant = false } = {}) {
   }
 }
 
-function computeModeTargets(t) {
+function computeModeTargets(t, clkT) {
   if (mode === 0) {
     // Calm tap cycle on the rotated mug handle (2.2 s per tap)
     const cycle = 2.2;
@@ -1732,25 +1765,8 @@ function computeModeTargets(t) {
       tz = DATA.TAP_Z + (DATA.HOVER_Z - DATA.TAP_Z) * e;
       ripple = Math.min(1, 0.55 + k * 0.6);
     }
-    // Update mug screen landing dot + error vector
-    const lu = DATA.MUG_GRAB_LOCAL[0] + samp.du;
-    const lv = DATA.MUG_GRAB_LOCAL[1] + samp.dv;
-    if (appTouch) { appTouch.setAttribute("cx", lu.toFixed(1)); appTouch.setAttribute("cy", lv.toFixed(1)); }
-    if (appErrVec) { appErrVec.setAttribute("x2", lu.toFixed(1)); appErrVec.setAttribute("y2", lv.toFixed(1)); }
-    if (appRipple) {
-      appRipple.setAttribute("cx", lu.toFixed(1));
-      appRipple.setAttribute("cy", lv.toFixed(1));
-      appRipple.setAttribute("r", (2.0 + ripple * 4.4).toFixed(2));
-      appRipple.style.opacity = (ripple > 0.01 && ripple < 0.98 ? (1 - ripple) * 0.95 : 0).toFixed(2);
-    }
-    const mmStr = samp.mm.toFixed(2);
-    if (appErrHud) appErrHud.textContent = "Δ = " + mmStr + " MM";
-    if (appVecLbl) {
-      appVecLbl.textContent = "Δ " + mmStr + " mm";
-      appVecLbl.setAttribute("x", (lu + 4.2).toFixed(1));
-      appVecLbl.setAttribute("y", (lv + 4.4).toFixed(1));
-    }
-    return [tx, ty, tz];
+    applyAppSample(sampleIdx, ripple);
+    return { tip: [tx, ty, tz], probe: null };
   }
 
   if (mode === 1) {
@@ -1762,7 +1778,8 @@ function computeModeTargets(t) {
     const wx = DATA.GLASS.x + pt.u;
     const wy = DATA.GLASS.y + pt.v;
     let wz = DATA.PROBE_START_Z;
-    let flash = 0;
+    let contactPhase = false;
+    let retractPhase = false;
     let stepText = "STEP 0.5 MM COARSE → 0.1 MM FINE · GLASS = CONTACT SENSOR";
     if (p < 0.18) {
       wz = DATA.PROBE_START_Z;
@@ -1781,10 +1798,7 @@ function computeModeTargets(t) {
       wz = DATA.TAP_Z + Math.max(0, 3.0 - fStep * 1.0);
       if (fStep >= 3) {
         wz = DATA.TAP_Z;
-        probeVisited[idx] = true;
-        flash = Math.min(1, (p - 0.78) / 0.12);
-        rfPulse = Math.max(rfPulse, 0.95);
-        stepText = "CAPACITIVE CONTACT · Z = " + pt.zMm.toFixed(2) + " MM · PLANE FIT OK";
+        contactPhase = true;
       } else {
         stepText = "FINE PASS · 0.1 MM STEP · PT " + (idx + 1) + "/5";
       }
@@ -1792,26 +1806,23 @@ function computeModeTargets(t) {
       // Retract to clearance height before moving to next probe point
       const k = (p - 0.84) / 0.16;
       wz = DATA.TAP_Z + (DATA.PROBE_START_Z - DATA.TAP_Z) * (1 - Math.pow(1 - k, 3));
-      flash = Math.min(1, 0.5 + k * 0.5);
+      retractPhase = true;
     }
-    updateProbeMarkers(idx, flash);
-    if (probeStepLbl) probeStepLbl.textContent = stepText;
-    if (probeZBar) {
-      const norm = 1 - Math.max(0, Math.min(1, (wz - DATA.TAP_Z) / (DATA.PROBE_START_Z - DATA.TAP_Z)));
-      probeZBar.setAttribute("y", (15 + norm * 45.6).toFixed(1));
-    }
-    return [wx, wy, wz];
+    return {
+      tip: [wx, wy, wz],
+      probe: { idx, pt, p, contactPhase, retractPhase, stepText },
+    };
   }
 
   if (mode === 3) {
-    // Optical Latency Clock ticking live at 100 ms per ArUco frame ID
-    const liveId = (24 + Math.floor(t * 10)) % 50;
+    // Optical Latency Clock ticking at true 100 ms per slot from unclamped elapsed playback time
+    const liveId = (24 + Math.floor(clkT * 10)) % 50;
     updateClockVisual(liveId);
     rfPulse = 0.65 + 0.35 * Math.sin(t * 6.2);
   }
 
   // Modes 3 (ChArUco) & 4 (Optical Clock): stylus parked cleanly off-screen to the left
-  return [...DATA.PARK_TIP];
+  return { tip: [...DATA.PARK_TIP], probe: null };
 }
 
 function renderFrame() {
@@ -1876,23 +1887,54 @@ function renderFrame() {
 }
 
 function tick(now) {
-  const dt = lastTs ? Math.min((now - lastTs) / 1000, 1 / 30) : 1 / 60;
+  const rawDt = lastTs ? Math.max(0, (now - lastTs) / 1000) : 1 / 60;
+  const dt = Math.min(rawDt, 1 / 30);
   lastTs = now;
-  const calm = still.matches;
+  const calm = still.matches || motionPaused;
 
   modeClock += dt;
-  if (touring && !paused && !calm) {
+  clockElapsed += rawDt;
+  if (touring && !calm) {
     tourClock += dt;
-    if (tourClock >= TOUR_PERIOD_S) {
+    if (tourClock >= TOUR_PERIODS_S[mode]) {
       setMode((mode + 1) % 4, { user: false });
     }
   }
 
-  const goalTip = computeModeTargets(modeClock);
-  const armRate = 1 - Math.exp(-dt / (mode === 1 ? 0.09 : 0.15));
+  const targetState = computeModeTargets(modeClock, clockElapsed);
+  const goalTip = targetState.tip;
+  const armRate = 1 - Math.exp(-dt / (mode === 1 ? 0.06 : 0.15));
   tipNow[0] += (goalTip[0] - tipNow[0]) * armRate;
   tipNow[1] += (goalTip[1] - tipNow[1]) * armRate;
   tipNow[2] += (goalTip[2] - tipNow[2]) * armRate;
+
+  // Synchronize probe contact UI and Z cursor with the rendered stylus reaching the glass.
+  if (targetState.probe) {
+    const pr = targetState.probe;
+    if (pr.contactPhase) {
+      tipNow[0] = goalTip[0];
+      tipNow[1] = goalTip[1];
+      tipNow[2] = DATA.TAP_Z;
+    }
+    const atGlass = tipNow[2] <= DATA.TAP_Z + 0.15;
+    let flash = 0;
+    let stepText = pr.stepText;
+    if (pr.contactPhase && atGlass) {
+      probeVisited[pr.idx] = true;
+      flash = Math.min(1, Math.max(0, (pr.p - 0.78) / 0.12));
+      rfPulse = Math.max(rfPulse, 0.95);
+      stepText = "CAPACITIVE CONTACT · Z = " + pr.pt.zMm.toFixed(2) + " MM · PLANE FIT OK";
+    } else if (pr.retractPhase) {
+      const k = (pr.p - 0.84) / 0.16;
+      flash = Math.min(1, 0.5 + k * 0.5);
+    }
+    updateProbeMarkers(pr.idx, flash);
+    if (probeStepLbl) probeStepLbl.textContent = stepText;
+    if (probeZBar) {
+      const norm = 1 - Math.max(0, Math.min(1, (tipNow[2] - DATA.TAP_Z) / (DATA.PROBE_START_Z - DATA.TAP_Z)));
+      probeZBar.setAttribute("y", (15 + norm * 45.6).toFixed(1));
+    }
+  }
 
   const fadeRate = 1 - Math.exp(-dt / 0.14);
   for (let i = 0; i < 4; i++) {
@@ -1912,25 +1954,35 @@ function tick(now) {
 }
 
 function run() {
-  if (!frame && visible && !still.matches) { lastTs = 0; frame = requestAnimationFrame(tick); }
+  if (!frame && visible && !still.matches && !motionPaused) {
+    lastTs = 0;
+    frame = requestAnimationFrame(tick);
+  }
 }
 
 function updatePauseUi() {
+  if (isoRoot) isoRoot.dataset.motionPaused = String(motionPaused || still.matches);
   if (!btnPause) return;
-  const isPaused = paused || still.matches;
-  btnPause.setAttribute("aria-pressed", String(isPaused));
-  btnPause.textContent = still.matches ? "Tour off" : isPaused ? "Resume · P" : "Pause · P";
+  const isStopped = motionPaused || still.matches;
+  btnPause.setAttribute("aria-pressed", String(isStopped));
+  btnPause.textContent = still.matches ? "Motion off" : isStopped ? "Resume · P" : "Pause · P";
   btnPause.disabled = still.matches;
 }
 
 function togglePause() {
   if (still.matches) return;
-  paused = !paused;
-  touring = !paused;
+  motionPaused = !motionPaused;
+  touring = !motionPaused && !tourManuallyStopped;
   tourClock = 0;
+  if (motionPaused) {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+  } else {
+    tourManuallyStopped = false;
+    touring = true;
+    run();
+  }
   updatePauseUi();
-  if (statusEl) statusEl.textContent = paused ? "Auto-tour paused." : "Auto-tour resumed.";
-  if (!paused) run();
+  if (statusEl) statusEl.textContent = motionPaused ? "Animation paused." : "Animation resumed.";
 }
 
 function updateThemeUi() {
@@ -1960,8 +2012,8 @@ if (still.addEventListener) {
       touring = false;
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       setMode(mode, { instant: true });
-    } else if (!paused) {
-      touring = true;
+    } else if (!motionPaused) {
+      touring = !tourManuallyStopped;
       run();
     }
     updatePauseUi();
@@ -2007,7 +2059,8 @@ if (btnTheme) btnTheme.addEventListener("click", (e) => { e.stopPropagation(); t
 window.addEventListener("keydown", (ev) => {
   if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.repeat) return;
   const target = ev.target instanceof Element ? ev.target : null;
-  if (target && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable]"))) return;
+  if (!demoRoot || !target || !demoRoot.contains(target)) return;
+  if (target.isContentEditable || target.closest("input, textarea, select, [contenteditable]")) return;
   if (ev.key >= "1" && ev.key <= "4") {
     ev.preventDefault();
     setMode(Number(ev.key) - 1, { user: true });
@@ -2158,7 +2211,8 @@ const css = `<style>
 .fi-clk-pulse-wire{fill:none;stroke:var(--anatomy-blue);stroke-width:1.25px;stroke-dasharray:3 5;vector-effect:non-scaling-stroke;animation:iso-flow 900ms linear infinite}
 .fi-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:10px}
 .fi-card{appearance:none;text-align:left;background:var(--anatomy-card);color:var(--anatomy-text);border:1px solid var(--anatomy-lo);padding:8px 10px;cursor:pointer;display:grid;gap:3px;font-family:var(--anatomy-mono);transition:border-color 180ms var(--anatomy-ease),background-color 180ms var(--anatomy-ease)}
-.fi-card:hover,.fi-card:focus-visible{border-color:var(--anatomy-hi);outline:none}
+.fi-card:hover{border-color:var(--anatomy-hi)}
+.fi-card:focus-visible{border-color:var(--anatomy-hi);outline:2px solid var(--anatomy-hi);outline-offset:2px}
 .fi-card[data-active="true"]{border-color:var(--anatomy-lit);color:var(--anatomy-strong)}
 .fi-card[data-active="true"][data-mode-card="0"]{border-color:var(--anatomy-green)}
 .fi-card[data-active="true"][data-mode-card="2"]{border-color:var(--anatomy-blue)}
@@ -2174,7 +2228,8 @@ const css = `<style>
 .fi-utils{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}
 .fi-util-group{display:flex;flex-wrap:wrap;gap:6px}
 .fi-btn{appearance:none;background:var(--anatomy-card);color:var(--anatomy-text);border:1px solid var(--anatomy-lo);padding:4px 10px;font-family:var(--anatomy-mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;transition:border-color 180ms var(--anatomy-ease),color 180ms var(--anatomy-ease)}
-.fi-btn:hover,.fi-btn:focus-visible{border-color:var(--anatomy-hi);color:var(--anatomy-strong);outline:none}
+.fi-btn:hover{border-color:var(--anatomy-hi);color:var(--anatomy-strong)}
+.fi-btn:focus-visible{border-color:var(--anatomy-hi);color:var(--anatomy-strong);outline:2px solid var(--anatomy-hi);outline-offset:2px}
 .fi-btn[aria-pressed="true"]{border-color:var(--anatomy-blue);color:var(--anatomy-blue)}
 .fi-btn:disabled{opacity:.45;cursor:default}
 .fi-price-tag{font-family:var(--anatomy-mono);font-size:10px;letter-spacing:.05em;color:var(--anatomy-muted);text-transform:uppercase}
@@ -2188,6 +2243,7 @@ const css = `<style>
 @media (max-width:440px){
   .fi-strip{grid-template-columns:1fr}
 }
+.iso[data-motion-paused="true"] .fi-clk-beam,.iso[data-motion-paused="true"] .fi-clk-pulse-wire{animation-play-state:paused}
 @media (prefers-reduced-motion:reduce){
   .fi-clk-beam,.fi-clk-pulse-wire{animation:none}
 }

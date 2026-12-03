@@ -29,6 +29,14 @@ def _fmt_opt(value: float | int | None, digits: int = 1) -> str:
     return f"{value:.{digits}f}"
 
 
+def _fmt_err_delta(gain_pct: float) -> str:
+    """Format an error-reduction percentage with a single sign (negative = lower error)."""
+    delta = -float(gain_pct)
+    if abs(delta) < 0.05:
+        return "0.0%"
+    return f"{delta:+.1f}%"
+
+
 def format_report(report: dict[str, Any]) -> str:
     """Format a concise, ASCII-safe terminal summary of every benchmark suite."""
     lines: list[str] = []
@@ -45,13 +53,14 @@ def format_report(report: dict[str, Any]) -> str:
 
     # 1. Corrector evolution
     evo = report["corrector_evolution"]
+    rec_win = evo.get("recovery_window", 5)
     lines.append(
         f"\n1. Corrector Evolution ({evo['trials']} taps, bump {evo['bump_shift_mm']} mm / "
-        f"{evo['bump_rot_deg']} deg @ tap {evo['bump_at']})"
+        f"{evo['bump_rot_deg']} deg @ tap {evo['bump_at']}; elapsed taps to {rec_win}-tap <1 mm)"
     )
     lines.append(
         f"  {'method':<18} {'start':>7} {'pre':>7} {'peak':>7} {'final':>7} "
-        f"{'taps<1mm (p25-p75)':>20} {'rec%':>6}"
+        f"{'elapsed<1mm (p25-p75)':>22} {'rec%':>6}"
     )
     for name in evo["method_order"]:
         m = evo["methods"][name]
@@ -65,7 +74,7 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(
             f"  {name:<18} {m['start_mean']:>7.3f} {m['pre_bump_mean']:>7.3f} "
             f"{m['post_bump_peak']:>7.3f} {m['final_mean']:>7.3f} "
-            f"{rec_str:>20} {m['recovery_rate_pct']:>5.1f}%"
+            f"{rec_str:>22} {m['recovery_rate_pct']:>5.1f}%"
         )
 
     # 2. Long horizon
@@ -75,12 +84,12 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(
         f"  Final 100 taps: affine={lh['affine_final_100']:.3f} mm, "
         f"map={lh['map_final_100']:.3f} mm, map_wiped={lh['map_wiped_final_100']:.3f} mm "
-        f"(map vs affine: -{lh['map_vs_affine_gain_pct']:.1f}%)"
+        f"(map vs affine: {_fmt_err_delta(lh['map_vs_affine_gain_pct'])})"
     )
     lines.append(
         f"  Post-bump 50 taps: affine={pb['affine_mean']:.3f} mm, "
         f"map_wiped={pb['map_wiped_mean']:.3f} mm, map={pb['map_mean']:.3f} mm "
-        f"(keeping map vs wiping: -{pb['map_vs_wiped_gain_pct']:.1f}%)"
+        f"(keeping map vs wiping: {_fmt_err_delta(pb['map_vs_wiped_gain_pct'])})"
     )
 
     # 3. Bump severity sweep
@@ -128,17 +137,24 @@ def format_report(report: dict[str, Any]) -> str:
 
     # 6. Noise autotuning + bench_fit
     na = report["noise_autotuning"]
-    lines.append(f"\n6. Noise Autotuning ({na['trials']} taps, bump @ tap {na['bump_at']})")
     lines.append(
-        f"  {'sigma':>6} {'rec_j':>6} {'fix_rst':>8} {'auto_rst':>9} "
-        f"{'fix_err':>8} {'auto_err':>9} {'gain':>7}"
+        f"\n6. Noise Autotuning ({na['trials']} taps, paired no-bump + bump @ tap {na['bump_at']})"
+    )
+    lines.append(
+        f"  {'sigma':>5} {'rec_j':>5} {'fix_nb':>6} {'auto_nb':>7} "
+        f"{'fix_err':>7} {'auto_err':>8} {'auto_det':>9} {'auto_lat':>8} {'auto_pb20':>9}"
     )
     for row in na["sigmas"]:
+        det_pct = row.get("tuned_bump_detection_rate_pct")
+        det_str = f"{det_pct:.0f}%" if det_pct is not None else "n/a"
+        lat_str = _fmt_opt(row.get("tuned_bump_detection_latency_median"))
+        pb20_str = _fmt_opt(row.get("tuned_post_bump_20_mean"), 3)
         lines.append(
-            f"  {row['sigma_mm']:>6.1f} {row['recommended_jump_mm']:>6.1f} "
-            f"{row['fixed_jump_false_resets']:>8.2f} {row['tuned_jump_false_resets']:>9.2f} "
-            f"{row['fixed_jump_mean']:>8.3f} {row['tuned_jump_mean']:>9.3f} "
-            f"{row['error_reduction_pct']:>6.1f}%"
+            f"  {row['sigma_mm']:>5.1f} {row['recommended_jump_mm']:>5.1f} "
+            f"{row.get('fixed_no_bump_false_resets', row['fixed_jump_false_resets']):>6.2f} "
+            f"{row.get('tuned_no_bump_false_resets', row['tuned_jump_false_resets']):>7.2f} "
+            f"{row['fixed_jump_mean']:>7.3f} {row['tuned_jump_mean']:>8.3f} "
+            f"{det_str:>9} {lat_str:>8} {pb20_str:>9}"
         )
     bf = na["bench_fit_recovery"]
     lines.append(
@@ -170,7 +186,8 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(
             f"  Real CSV ({rc['n_trials']} trials): first10={rc['first_10_mean']:.3f} mm, "
             f"last20={rc['last_20_mean']:.3f} mm vs "
-            f"uncorrected={rc['uncorrected_last_20_mean']:.3f} mm (-{rc['improvement_pct']:.1f}%), "
+            f"uncorrected={rc['uncorrected_last_20_mean']:.3f} mm "
+            f"({_fmt_err_delta(rc['improvement_pct'])}), "
             f"noise={_fmt_opt(rc['fitted_noise_mm'], 3)} mm, bumps={rc['bumps']}"
         )
 
@@ -204,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = run_all_benchmarks(seeds=seeds, real_csv=args.real_csv)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     print(format_report(report))
     print(f"\nWrote {args.out}")

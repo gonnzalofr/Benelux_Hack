@@ -21,6 +21,8 @@ from benelux_hack.bench import (
 from benelux_hack.bench_sim import CENTRE_MM, SimTablet, nominal_frame
 from benelux_hack.judging_bench import (
     HARDWARE_EVIDENCE,
+    RECOVERY_WINDOW,
+    _taps_to_recover,
     capture_residual_map_proof,
     run_all_benchmarks,
     run_bump_severity_sweep,
@@ -269,3 +271,151 @@ def test_validation_errors():
         run_outlier_hardening(seeds=1, outlier_rate=1.5)
     with pytest.raises(ValueError, match="window"):
         run_long_horizon(seeds=1, window=0)
+
+
+def test_map_wiped_ablation_matches_map_strictly_before_bump():
+    """Kept and wiped maps must share identical pre-bump training history."""
+    # Direct unit test: a non-bump covariance reset must NOT wipe the ablation map.
+    from benelux_hack.judging_bench import _MapWipedOnBumpCorrector
+
+    frame = nominal_frame()
+    inner = MapCorrector(AffineCorrector(centre=CENTRE_MM), ResidualMap(*frame.bounds_mm()))
+    ablation = _MapWipedOnBumpCorrector(inner)
+    # Seed a non-zero learned cell and trigger a covariance reset without arming a bump wipe.
+    inner.map.values[0] = [0.75, -0.5]
+    inner.base.taps_since_reset = 15
+    ablation.update((220.0, 0.0), (225.0, 0.0))  # > jump_mm -> covariance reset
+    assert inner.map.values[0] != [0.0, 0.0], "Non-bump covariance reset wiped ResidualMap"
+
+    lh = run_long_horizon(seeds=10, trials=200, bump_at=100, window=50)
+    for win in lh["windows"]:
+        if win["end"] < 100:
+            assert win["map_mean"] == win["map_wiped_mean"], (
+                f"Pre-bump window {win['label']} diverged: "
+                f"map={win['map_mean']} vs wiped={win['map_wiped_mean']}"
+            )
+
+    evo = run_corrector_evolution(seeds=10, trials=140, bump_at=70)
+    m_kept = evo["methods"]["map"]
+    m_wiped = evo["methods"]["map_wiped_on_bump"]
+    assert m_kept["start_mean"] == m_wiped["start_mean"]
+    assert m_kept["pre_bump_mean"] == m_wiped["pre_bump_mean"]
+    assert m_kept["curve_median"][:70] == m_wiped["curve_median"][:70]
+
+
+def test_taps_to_recover_reports_elapsed_window_end_not_start():
+    """Qualifying 5-tap window starting at offset 1 completes at elapsed tap 5."""
+    errs = [0.2, 0.2, 5.0, 0.2, 0.2, 0.2, 0.2, 0.2]
+    assert _taps_to_recover(errs, bump_at=2, threshold_mm=1.0, window=5) == 5
+
+    evo = run_corrector_evolution(seeds=2, trials=140, bump_at=70)
+    m_map = evo["methods"]["map"]
+    assert m_map["taps_to_1mm_median"] is not None
+    assert "recovery_window_start_median" in m_map
+    assert m_map["recovery_window_start_median"] is not None
+    assert m_map["taps_to_1mm_median"] == pytest.approx(
+        m_map["recovery_window_start_median"] + (RECOVERY_WINDOW - 1), abs=0.1
+    )
+
+
+def test_noise_autotuning_reports_no_bump_false_resets_and_bump_detection():
+    """Noise sweep must separate paired no-bump false resets from bump detection & recovery."""
+    res = run_noise_autotuning(seeds=2, trials=120, bump_at=60)
+    for row in res["sigmas"]:
+        for key in (
+            "fixed_no_bump_false_resets",
+            "tuned_no_bump_false_resets",
+            "fixed_bump_detection_rate_pct",
+            "tuned_bump_detection_rate_pct",
+            "fixed_bump_detection_latency_median",
+            "tuned_bump_detection_latency_median",
+            "fixed_post_bump_20_mean",
+            "tuned_post_bump_20_mean",
+            "fixed_reset_offsets",
+            "tuned_reset_offsets",
+        ):
+            assert key in row, f"Missing noise autotuning key: {key}"
+        assert len(row["fixed_reset_offsets"]) == 2
+        assert len(row["tuned_reset_offsets"]) == 2
+
+
+def test_summarize_real_csv_rejects_non_finite_coords_and_aligns_bumps(tmp_path):
+    """Non-finite coordinates must be skipped (strict JSON) and bumps must align with errors."""
+    # Part A: finite error_mm with NaN command coordinate must not emit NaN into summary/JSON.
+    nan_csv = tmp_path / "nan_coords.csv"
+    nan_csv.write_text(
+        "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,"
+        "touch_x_mm,touch_y_mm,error_mm,time\n"
+        "0,220,0,216,0,220.4,0,0.4,1.0\n"
+        "1,220,0,NaN,0,220.5,0,0.5,2.0\n"
+        "2,220,0,216,0,220.3,0,0.3,3.0\n",
+        encoding="utf-8",
+    )
+    nan_summary = summarize_real_csv(nan_csv)
+    assert nan_summary is not None
+    assert nan_summary["n_trials"] == 2
+    json.dumps(nan_summary, allow_nan=False)
+
+    # Part B: valid-coordinate rows with NaN error_mm before a bump must not shift bump indices.
+    aligned_csv = tmp_path / "aligned_bumps.csv"
+    frame = nominal_frame()
+    w, h = frame.size_px
+    tablet = SimTablet(seed=2, nonlinearity_mm=0.0, noise_mm=0.25)
+    corrector = MapCorrector(AffineCorrector(centre=CENTRE_MM), ResidualMap(*frame.bounds_mm()))
+    rng = random.Random(42)
+
+    raw_rows: list[str] = [
+        "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,"
+        "touch_x_mm,touch_y_mm,error_mm,time"
+    ]
+    tmp_log = tmp_path / "raw_sim.csv"
+    with TrialLog(tmp_log) as log:
+        for t in range(60):
+            if t == 30:
+                tablet.bump(5.0, 1.0)
+            target = frame.to_mm((rng.uniform(100, w - 100), rng.uniform(100, h - 100)))
+            run_trial(t, target, corrector, lambda c: frame.to_mm(tablet.tap(c)), log)
+
+    sim_lines = tmp_log.read_text(encoding="utf-8").splitlines()[1:]
+    # Insert 3 valid-coordinate rows with NaN error_mm BEFORE the bump (around row 10).
+    bad_rows = [
+        "900,220.0,0.0,218.0,1.0,220.0,0.0,NaN,10.1",
+        "901,225.0,5.0,223.0,6.0,225.0,5.0,NaN,10.2",
+        "902,215.0,-5.0,213.0,-4.0,215.0,-5.0,NaN,10.3",
+    ]
+    raw_rows.extend(sim_lines[:10])
+    raw_rows.extend(bad_rows)
+    raw_rows.extend(sim_lines[10:])
+    aligned_csv.write_text("\n".join(raw_rows) + "\n", encoding="utf-8")
+
+    summary = summarize_real_csv(aligned_csv)
+    assert summary is not None
+    assert summary["n_trials"] == 60
+    assert summary["bumps"], "Expected bump to be detected"
+    bump_idx = summary["bumps"][0]
+    assert bump_idx == 30, f"Expected bump aligned at error index 30, got {bump_idx}"
+    assert summary["errors"][bump_idx] > 2.5
+
+
+def test_benchmark_cli_formats_negative_improvement_with_single_sign():
+    """Negative error improvements must not render as double-minus ('--100.0%')."""
+    cli = _load_cli_module()
+    report = run_all_benchmarks(seeds=1)
+    report["long_horizon"]["map_vs_affine_gain_pct"] = -12.5
+    report["long_horizon"]["post_bump_50"]["map_vs_wiped_gain_pct"] = -4.2
+    report["real_csv_summary"] = {
+        "n_trials": 20,
+        "first_10_mean": 1.5,
+        "last_20_mean": 2.0,
+        "uncorrected_last_20_mean": 1.0,
+        "improvement_pct": -100.0,
+        "fitted_noise_mm": 0.3,
+        "recommended_jump_mm": 2.0,
+        "bumps": [],
+        "errors": [2.0] * 20,
+    }
+    text = cli.format_report(report)
+    assert "--" not in text
+    assert "+100.0%" in text
+    assert "+12.5%" in text
+    assert "+4.2%" in text

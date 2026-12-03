@@ -59,27 +59,36 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
 def summarize_trials_csv(path: Path, bump_threshold_mm: float = 2.0) -> dict[str, Any]:
     """Parse a tap-bench `results/trials.csv` file into `real_csv_summary` format."""
     errors: list[float] = []
-    uncorrected: list[float] = []
+    # Keep per-row command-to-touch distance paired 1-to-1 with `errors` so tail
+    # comparisons always aggregate the exact same trial rows.
+    uncorrected_per_row: list[float | None] = []
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
+            raw_err = row.get("error_mm")
+            if raw_err is None or not raw_err.strip():
+                continue
             try:
-                err = float(row["error_mm"])
-            except (KeyError, TypeError, ValueError):
+                err = float(raw_err)
+            except (TypeError, ValueError):
                 continue
             if not math.isfinite(err):
                 continue
             errors.append(round(err, 4))
-            try:
-                cx = float(row["command_x_mm"])
-                cy = float(row["command_y_mm"])
-                tx = float(row["touch_x_mm"])
-                ty = float(row["touch_y_mm"])
-                unc = math.hypot(tx - cx, ty - cy)
-                if math.isfinite(unc):
-                    uncorrected.append(unc)
-            except (KeyError, TypeError, ValueError):
-                pass
+
+            raw_coords = [
+                row.get(k) for k in ("command_x_mm", "command_y_mm", "touch_x_mm", "touch_y_mm")
+            ]
+            unc_val: float | None = None
+            if all(v is not None and v.strip() for v in raw_coords):
+                try:
+                    cx, cy, tx, ty = (float(v) for v in raw_coords)  # type: ignore[arg-type]
+                    cand = math.hypot(tx - cx, ty - cy)
+                    if math.isfinite(cand):
+                        unc_val = cand
+                except (TypeError, ValueError):
+                    pass
+            uncorrected_per_row.append(unc_val)
 
     n = len(errors)
     if n == 0:
@@ -89,10 +98,11 @@ def summarize_trials_csv(path: Path, bump_threshold_mm: float = 2.0) -> dict[str
     tail_n = min(20, n)
     last_20 = sum(errors[-tail_n:]) / tail_n
 
+    tail_unc = uncorrected_per_row[-tail_n:]
     unc_last_20: float | None = None
     improvement_pct: float | None = None
-    if len(uncorrected) >= tail_n:
-        unc_last_20 = sum(uncorrected[-tail_n:]) / tail_n
+    if all(v is not None for v in tail_unc):
+        unc_last_20 = sum(v for v in tail_unc if v is not None) / tail_n
         if unc_last_20 > 1e-6:
             improvement_pct = (1.0 - last_20 / unc_last_20) * 100.0
 
@@ -121,6 +131,7 @@ def summarize_trials_csv(path: Path, bump_threshold_mm: float = 2.0) -> dict[str
         "improvement_pct": round(improvement_pct, 1) if improvement_pct is not None else None,
         "fitted_noise_mm": round(fitted_noise, 3),
         "recommended_jump_mm": rec_jump,
+        "bump_detector": "error_jump",
         "bumps": bumps,
         "errors": errors,
     }
@@ -216,11 +227,13 @@ def demo_benchmark_data() -> dict[str, Any]:
 
     return {
         "meta": {
+            "data_source": "demo_fixture",
+            "is_demo": True,
             "seeds": 30,
             "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "noise_floor_mm": 0.376,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 419,
+            "pytest_count": 435,
         },
         "corrector_evolution": {
             "trials": n,
@@ -590,11 +603,11 @@ def demo_benchmark_data() -> dict[str, Any]:
                 "pr": "PR #48",
                 "title": "Jetson Dual-C920 Stream Latency & CPU",
                 "before": ">5,000 ms (growing), 7.7 fps, 233% CPU",
-                "after": "245 ms @ 1080p / 207 ms @ 720p, 72% CPU",
+                "after": "246 ms @ 1080p / 207 ms @ 720p, 72% CPU",
                 "before_val": 5000.0,
-                "after_val": 245.0,
+                "after_val": 246.0,
                 "unit": "ms",
-                "improvement": ">20x lower latency, 3.2x lower CPU",
+                "improvement": "20.3x lower latency, 3.2x lower CPU",
                 "detail": (
                     "Root-caused ffmpeg 5 MB probe backlog + 8 fps Windows bgr24 pipe bottleneck; "
                     "replaced with H.264 AUD frame splitter and in-process PyAV decode."
@@ -648,7 +661,8 @@ def demo_benchmark_data() -> dict[str, Any]:
                 "improvement": "Zero glass crashes across setup checks",
                 "detail": (
                     "Bypasses pydobot startup race, enforces convex box + z_floor + 3 mm approach "
-                    "confirmation, and lifts to hover cleanly on Ctrl+C or fault."
+                    "confirmation, halts on Ctrl+C or fault, and lifts to hover once settled "
+                    "(skipping lift with a warning if rest/pose/lift checks fail)."
                 ),
             },
             {
@@ -1333,21 +1347,78 @@ JS_BLOCK = r"""
     stressTab: "bump",
     sweepMetric: "final",
     csvSummary: DATA.real_csv_summary || null,
+    csvPoseBumps: (
+      DATA.real_csv_summary &&
+      DATA.real_csv_summary.bump_detector === "pose_fit" &&
+      Array.isArray(DATA.real_csv_summary.bumps)
+    ) ? DATA.real_csv_summary.bumps.slice() : null,
     csvRawRows: null,
     csvBumpThresh: 2.0,
+    csvReadSeq: 0,
   };
+
+  const IS_DEMO = Boolean(META.is_demo || META.data_source === "demo_fixture");
 
   function esc(str) {
     return String(str == null ? "" : str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function num(v, fallback) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return fallback;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function intVal(v, fallback) {
+    const n = num(v, fallback);
+    return Number.isFinite(n) ? Math.round(n) : fallback;
   }
 
   function fmt(v, digits) {
-    if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
-    return Number(v).toFixed(digits === undefined ? 2 : digits);
+    const n = num(v, NaN);
+    if (!Number.isFinite(n)) return "—";
+    return n.toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function fmtSignedDelta(gainPct) {
+    const g = num(gainPct, NaN);
+    if (!Number.isFinite(g)) return "—";
+    const delta = -g;
+    if (Math.abs(delta) < 0.05) return "0.0%";
+    return (delta > 0 ? "+" : "−") + Math.abs(delta).toFixed(1) + "%";
+  }
+
+  function parseCsvNum(raw) {
+    if (raw === null || raw === undefined) return NaN;
+    const s = String(raw).trim();
+    if (s === "") return NaN;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : NaN;
+  }
+
+  function detectErrorJumpBumps(errs, bumpThresh) {
+    const bumps = [];
+    let segStart = 0;
+    for (let i = 0; i < errs.length; i++) {
+      if (i - segStart >= 3) {
+        const win = errs.slice(Math.max(segStart, i - 5), i);
+        const roll = win.reduce(function (a, b) { return a + b; }, 0) / win.length;
+        if (errs[i] > roll + bumpThresh) {
+          bumps.push(i);
+          segStart = i;
+        }
+      }
+    }
+    return bumps;
+  }
+
+  function simBadgeText(seedsCount) {
+    return IS_DEMO ? "Illustrative Example" : seedsCount + "-Seed Sim";
   }
 
   function fmtTaps(m) {
@@ -1408,11 +1479,24 @@ JS_BLOCK = r"""
     const mapM = methods.map || {};
     const affM = methods.affine || {};
     const anrM = methods.affine_no_reset || {};
-    const seeds = META.seeds || 30;
+    const seeds = intVal(META.seeds, 30);
+    const rmapSeed = intVal(RMAP.seed, 0);
+    const recWin = intVal(EVO.recovery_window, 5);
     const hwTests = HW.find(function (h) { return h.unit === "tests" && h.after_val; });
-    const tests = META.pytest_count || (hwTests ? Math.round(hwTests.after_val) : 419);
-    const hwLat = HW.find(function (h) { return h.unit === "ms" && h.after_val; });
-    const latVal = hwLat ? Math.round(hwLat.after_val) : 246;
+    const tests = intVal(META.pytest_count, 0) ||
+      (hwTests ? intVal(hwTests.after_val, 435) : 435);
+    const hwLat = HW.find(function (h) {
+      return h.unit === "ms" && h.after_val &&
+        String(h.id || "").toLowerCase().indexOf("latency") >= 0;
+    }) || HW.find(function (h) { return h.unit === "ms" && h.after_val; });
+    const latVal = hwLat ? intVal(hwLat.after_val, 246) : 246;
+    const mapRec = num(mapM.taps_to_1mm_median, NaN);
+    const anrRec = num(anrM.taps_to_1mm_median, NaN);
+    const simPill = '<span class="pill pill-sim"><i class="dot"></i>' +
+      esc(simBadgeText(seeds)) + "</span>";
+    const rmapPill = '<span class="pill pill-sim"><i class="dot"></i>' +
+      esc(IS_DEMO ? "Illustrative Example" : "Seed " + rmapSeed + " / " + seeds + "-Seed Sim") +
+      "</span>";
 
     const kpiHtml = [
       {
@@ -1423,22 +1507,24 @@ JS_BLOCK = r"""
         badge: '<span class="pill pill-hw"><i class="dot"></i>Measured Hardware</span>',
       },
       {
-        label: "Post-Bump Recovery (<1 mm)",
-        val: (mapM.taps_to_1mm_median != null ? fmt(mapM.taps_to_1mm_median, 0) : "1") +
-          (Number(mapM.taps_to_1mm_median) === 1 ? " tap" : " taps"),
+        label: "Elapsed Recovery (" + recWin + "-Tap <1 mm)",
+        val: (Number.isFinite(mapRec) ? fmt(mapRec, 0) : "5") +
+          (Math.round(mapRec) === 1 ? " tap" : " taps"),
         cls: "blue",
-        note: "vs " + (anrM.taps_to_1mm_median != null ? fmt(anrM.taps_to_1mm_median, 0) : "27") +
-          " taps without 7σ reset (" + seeds + "-seed median after " +
+        note: "vs " + (Number.isFinite(anrRec) ? fmt(anrRec, 0) : "31") +
+          " elapsed taps without 7σ reset (" +
+          (IS_DEMO ? "illustrative example" : seeds + "-seed sim median") + " after " +
           fmt(EVO.bump_shift_mm, 0) + " mm / " + fmt(EVO.bump_rot_deg, 1) + "° bump)",
-        badge: '<span class="pill pill-sim"><i class="dot"></i>' + seeds + '-Seed Sim</span>',
+        badge: simPill,
       },
       {
         label: "Dual-Frame Map Retention",
         val: "r = " + fmt(RMAP.preserved_correlation, 3),
         cls: "green",
-        note: "Arm-frame 5×8 ResidualMap survives bump; " +
-          fmt(LONG.map_vs_affine_gain_pct, 1) + "% lower 600-tap error vs Affine",
-        badge: '<span class="pill pill-sim"><i class="dot"></i>' + seeds + '-Seed Sim</span>',
+        note: (IS_DEMO ? "Illustrative" : "Single-seed (seed " + rmapSeed + ")") +
+          " 5×8 map retention; " + fmt(LONG.map_vs_affine_gain_pct, 1) +
+          "% lower 600-tap error vs Affine",
+        badge: rmapPill,
       },
       {
         label: "Metrology & Verified Core",
@@ -1507,8 +1593,21 @@ JS_BLOCK = r"""
     const container = document.getElementById("residualProofHost");
     const readout = document.getElementById("residualReadout");
     const corrPill = document.getElementById("corrBadge");
+    const scopePill = document.getElementById("rmapScopeBadge");
+    const rmapSeed = intVal(RMAP.seed, 0);
+    const seeds = intVal(META.seeds, 30);
     if (corrPill) {
-      corrPill.textContent = "Preserved Correlation r = " + fmt(RMAP.preserved_correlation, 3);
+      corrPill.textContent = "Preserved r = " + fmt(RMAP.preserved_correlation, 4) +
+        (IS_DEMO ? " (Illustrative)" : " (Single-Seed Sim, seed " + rmapSeed + ")");
+    }
+    if (scopePill) {
+      if (IS_DEMO) {
+        scopePill.textContent = "Illustrative Example";
+      } else if (state.heatmapMode === "long") {
+        scopePill.textContent = seeds + "-Seed Sim";
+      } else {
+        scopePill.textContent = "Single-Seed Sim (seed " + rmapSeed + ")";
+      }
     }
     if (!container) return;
 
@@ -1517,8 +1616,8 @@ JS_BLOCK = r"""
       return;
     }
 
-    const nx = RMAP.nx || 5;
-    const ny = RMAP.ny || 8;
+    const nx = Math.max(1, intVal(RMAP.nx, 5));
+    const ny = Math.max(1, intVal(RMAP.ny, 8));
     const gTrue = toGrid(RMAP.true_field_mag_mm, nx, ny);
     const gPre = toGrid(RMAP.learned_pre_bump_mag_mm, nx, ny);
     const gPost = toGrid(RMAP.learned_post_bump_mag_mm, nx, ny);
@@ -1665,14 +1764,16 @@ JS_BLOCK = r"""
       '" text-anchor="end" fill="var(--cyan)" font-family="var(--mono)" font-size="10">' +
       "Noise floor " + fmt(nf, 2) + " mm</text>";
 
-    const bumpIdx = Math.floor((LONG.bump_at || 300) / (LONG.window || 50));
+    const longBumpAt = intVal(LONG.bump_at, 300);
+    const longWin = Math.max(1, intVal(LONG.window, 50));
+    const bumpIdx = Math.floor(longBumpAt / longWin);
     if (bumpIdx > 0 && bumpIdx < wins.length) {
       const bx = ml + bumpIdx * (pw / wins.length);
       svg += '<line x1="' + bx + '" y1="' + mt + '" x2="' + bx + '" y2="' + (mt + ph) +
         '" stroke="var(--red)" stroke-dasharray="3 3" stroke-width="1.4"/>';
       svg += '<text x="' + (bx + 5) + '" y="' + (mt + 12) +
         '" fill="var(--red)" font-family="var(--mono)" font-size="10">BUMP @ tap ' +
-        (LONG.bump_at || 300) + "</text>";
+        longBumpAt + "</text>";
     }
 
     const series = [
@@ -1716,16 +1817,16 @@ JS_BLOCK = r"""
         '<strong style="color:var(--green)">' + fmt(LONG.map_final_100, 3) + " mm</strong></span>" +
         '<span><i class="dot" style="color:#6b9bff"></i> Affine final-100: ' +
         "<strong>" + fmt(LONG.affine_final_100, 3) + " mm</strong></span>" +
-        '<span>Gain vs Affine: <strong style="color:var(--green)">−' +
-        fmt(LONG.map_vs_affine_gain_pct, 1) + "% error</strong></span>" +
+        '<span>Gain vs Affine: <strong style="color:var(--green)">' +
+        esc(fmtSignedDelta(LONG.map_vs_affine_gain_pct)) + " error</strong></span>" +
         (pb50 ? '<span>Immediate post-bump 50 taps: <strong style="color:var(--green)">' +
           fmt(pb50.map_mean, 3) + " vs " + fmt(pb50.map_wiped_mean, 3) +
-          " mm (−" + fmt(pb50.map_vs_wiped_gain_pct, 1) + "% vs wiped)</strong></span>" :
+          " mm (" + esc(fmtSignedDelta(pb50.map_vs_wiped_gain_pct)) + " vs wiped)</strong></span>" :
           '<span><i class="dot" style="color:#b892ff"></i> Wiping loses ~100 taps</span>');
     }
   }
 
-  /* ---- 3. Technical Execution: 30-Seed Learning & Recovery Curve ---- */
+  /* ---- 3. Technical Execution: Multi-Seed Learning & Recovery Curve ---- */
   function renderEvolutionChips() {
     const host = document.getElementById("evoChips");
     if (!host) return;
@@ -1761,8 +1862,9 @@ JS_BLOCK = r"""
     if (!host) return;
 
     const methods = EVO.methods || {};
-    const trials = EVO.trials || 200;
-    const bumpAt = EVO.bump_at || 100;
+    const trials = Math.max(2, intVal(EVO.trials, 200));
+    const bumpAt = Math.max(0, Math.min(trials - 1, intVal(EVO.bump_at, 100)));
+    const seeds = intVal(META.seeds, 30);
     const active = METHOD_ORDER.filter(function (k) {
       return state.activeMethods.has(k) && methods[k];
     });
@@ -1779,8 +1881,11 @@ JS_BLOCK = r"""
     function sx(i) { return ml + (i / Math.max(1, trials - 1)) * pw; }
     function sy(v) { return mt + ph - (Math.min(ymax, Math.max(0, v)) / ymax) * ph; }
 
+    const evoAria = IS_DEMO
+      ? "Illustrative example learning and bump recovery curves"
+      : seeds + "-seed learning and bump recovery curves";
     let svg = '<svg class="chart-svg" id="evoSvg" viewBox="0 0 ' + W + " " + H +
-      '" role="img" aria-label="30-seed learning and bump recovery curves">';
+      '" role="img" aria-label="' + esc(evoAria) + '">';
 
     for (let g = 0; g <= 5; g++) {
       const yv = (ymax * g) / 5;
@@ -1864,7 +1969,9 @@ JS_BLOCK = r"""
       'font-size="10">Touch Error (mm)</text>';
     svg += '<text x="' + (ml + pw / 2) + '" y="' + (H - 5) +
       '" text-anchor="middle" fill="var(--muted)" font-family="var(--mono)" font-size="10">' +
-      "Tap Number (shaded band = 30-seed IQR p25–p75)</text>";
+      (IS_DEMO
+        ? "Tap Number (shaded band = illustrative IQR spread)"
+        : "Tap Number (shaded band = " + seeds + "-seed IQR p25–p75)") + "</text>";
     svg += "</svg>";
     host.innerHTML = svg;
 
@@ -2060,7 +2167,7 @@ JS_BLOCK = r"""
         esc(METHOD_META[k].name) + "</span>";
     }).join("") +
       '<span><i class="dot" style="color:var(--green)"></i> Dashed = 1.0 mm target</span></div>';
-    const trials = DRIFT.trials || 200;
+    const trials = Math.max(2, intVal(DRIFT.trials, 200));
     let ymax = 2.0;
     keys.forEach(function (k) {
       ((ms[k] || {}).curve_median || []).forEach(function (v) { if (v > ymax) ymax = v; });
@@ -2208,6 +2315,7 @@ JS_BLOCK = r"""
 
   function renderNoisePanel() {
     const host = document.getElementById("noiseChartHost");
+    const tableWrap = document.getElementById("noiseTableWrap");
     const fitCard = document.getElementById("benchFitCard");
     if (!host) return;
     const rawRows = Array.isArray(NOISE.noise_sweep)
@@ -2216,20 +2324,39 @@ JS_BLOCK = r"""
         ? NOISE.sigmas
         : []);
     const rows = rawRows.map(function (r) {
-      const sig = Number(r.sigma_mm || 0.3);
+      const sig = num(r.sigma_mm, 0.3);
       return {
         sigma_mm: sig,
-        noise_floor_mm: r.noise_floor_mm != null
-          ? Number(r.noise_floor_mm) : sig * Math.sqrt(Math.PI / 2),
-        recommended_jump_mm: Number(r.recommended_jump_mm || 2.0),
-        fixed_jump_mean: Number(r.fixed_steady_mean_mm != null
-          ? r.fixed_steady_mean_mm : (r.fixed_jump_mean || 0)),
-        tuned_jump_mean: Number(r.auto_steady_mean_mm != null
-          ? r.auto_steady_mean_mm : (r.tuned_jump_mean || 0)),
-        fixed_jump_false_resets: Number(r.fixed_false_resets_mean != null
-          ? r.fixed_false_resets_mean : (r.fixed_jump_false_resets || 0)),
-        tuned_jump_false_resets: Number(r.auto_false_resets_mean != null
-          ? r.auto_false_resets_mean : (r.tuned_jump_false_resets || 0)),
+        noise_floor_mm: num(r.noise_floor_mm, sig * Math.sqrt(Math.PI / 2)),
+        recommended_jump_mm: num(r.recommended_jump_mm, 2.0),
+        fixed_jump_mean: num(
+          r.fixed_steady_mean_mm != null ? r.fixed_steady_mean_mm : r.fixed_jump_mean, 0
+        ),
+        tuned_jump_mean: num(
+          r.auto_steady_mean_mm != null ? r.auto_steady_mean_mm : r.tuned_jump_mean, 0
+        ),
+        fixed_jump_false_resets: num(
+          r.fixed_no_bump_false_resets != null
+            ? r.fixed_no_bump_false_resets
+            : (r.fixed_false_resets_mean != null
+              ? r.fixed_false_resets_mean : r.fixed_jump_false_resets),
+          0
+        ),
+        tuned_jump_false_resets: num(
+          r.tuned_no_bump_false_resets != null
+            ? r.tuned_no_bump_false_resets
+            : (r.auto_false_resets_mean != null
+              ? r.auto_false_resets_mean : r.tuned_jump_false_resets),
+          0
+        ),
+        tuned_det_pct: r.tuned_bump_detection_rate_pct != null
+          ? num(r.tuned_bump_detection_rate_pct, NaN) : NaN,
+        tuned_det_lat: r.tuned_bump_detection_latency_median != null
+          ? num(r.tuned_bump_detection_latency_median, NaN) : NaN,
+        fixed_pb20: r.fixed_post_bump_20_mean != null
+          ? num(r.fixed_post_bump_20_mean, NaN) : NaN,
+        tuned_pb20: r.tuned_post_bump_20_mean != null
+          ? num(r.tuned_post_bump_20_mean, NaN) : NaN,
       };
     });
 
@@ -2254,7 +2381,7 @@ JS_BLOCK = r"""
     // Left panel: Mean Error vs sigma
     svg += "<g>";
     svg += '<text x="' + ml + '" y="16" fill="var(--strong)" font-family="var(--mono)" ' +
-      'font-size="11" font-weight="700">Mean Error (mm) vs Hardware Noise σ</text>';
+      'font-size="11" font-weight="700">Steady Mean Error (mm) vs Hardware Noise σ</text>';
     for (let g = 0; g <= 4; g++) {
       const yv = (maxErr * g) / 4;
       const y = mt + ch - (yv / maxErr) * ch;
@@ -2288,11 +2415,11 @@ JS_BLOCK = r"""
     });
     svg += "</g>";
 
-    // Right panel: False Resets vs sigma
+    // Right panel: Paired No-Bump False Resets vs sigma
     const ox = pW + gap;
     svg += '<g transform="translate(' + ox + ',0)">';
     svg += '<text x="' + ml + '" y="16" fill="var(--strong)" font-family="var(--mono)" ' +
-      'font-size="11" font-weight="700">False Bump Resets (Fixed 2 mm vs Auto 6.5σ)</text>';
+      'font-size="11" font-weight="700">No-Bump False Resets (Fixed 2 mm vs Auto 6.5σ)</text>';
     for (let g = 0; g <= 4; g++) {
       const yv = (maxRes * g) / 4;
       const y = mt + ch - (yv / maxRes) * ch;
@@ -2322,12 +2449,38 @@ JS_BLOCK = r"""
       '<span><i class="dot" style="color:#57d6c9"></i> Dashed = Rayleigh Noise Floor</span></div>';
     host.innerHTML = nLeg + svg;
 
+    if (tableWrap && rows.some(function (r) { return Number.isFinite(r.tuned_det_pct); })) {
+      tableWrap.innerHTML =
+        "<table><thead><tr>" +
+        "<th>Noise σ</th><th>Auto jump_mm</th><th>No-Bump False Resets (Fix → Auto)</th>" +
+        "<th>Auto 4 mm Bump Det % (Med Lag)</th><th>Post-Bump 20-Tap Err (Fix vs Auto)</th>" +
+        "</tr></thead><tbody>" +
+        rows.map(function (r) {
+          const detTxt = Number.isFinite(r.tuned_det_pct)
+            ? fmt(r.tuned_det_pct, 0) + "%" +
+              (Number.isFinite(r.tuned_det_lat) ? " (+" + fmt(r.tuned_det_lat, 1) + "t)" : "")
+            : "—";
+          return (
+            "<tr>" +
+            "<td>" + fmt(r.sigma_mm, 1) + " mm</td>" +
+            "<td>" + fmt(r.recommended_jump_mm, 1) + " mm</td>" +
+            "<td>" + fmt(r.fixed_jump_false_resets, 1) + " → " +
+              fmt(r.tuned_jump_false_resets, 2) + "</td>" +
+            "<td>" + esc(detTxt) + "</td>" +
+            "<td>" + fmt(r.fixed_pb20, 2) + " vs " + fmt(r.tuned_pb20, 2) + " mm</td>" +
+            "</tr>"
+          );
+        }).join("") +
+        "</tbody></table>";
+    }
+
     const bf = NOISE.bench_fit_recovery || {};
+    const bfSeeds = intVal(bf.seeds, intVal(META.seeds, 30));
     if (fitCard) {
       fitCard.innerHTML =
         '<div class="kpi"><div class="kpi-label">bench_fit Offset MAE</div>' +
         '<div class="kpi-val green">' + fmt(bf.offset_mae_mm, 3) + " mm</div>" +
-        '<div class="kpi-note">Across ' + (bf.seeds || 30) + " seeded runs</div></div>" +
+        '<div class="kpi-note">Across ' + esc(String(bfSeeds)) + " seeded runs</div></div>" +
         '<div class="kpi"><div class="kpi-label">Rotation Recovery MAE</div>' +
         '<div class="kpi-val blue">' + fmt(bf.rotation_mae_deg, 3) + "°</div>" +
         '<div class="kpi-note">Recovered from post-bump stretch</div></div>' +
@@ -2353,17 +2506,26 @@ JS_BLOCK = r"""
     const idxTy = headers.indexOf("touch_y_mm");
 
     const errors = [];
-    const unc = [];
+    // Keep per-row uncorrected distance aligned 1-to-1 with `errors`.
+    const uncPerRow = [];
     for (let i = 1; i < lines.length; i++) {
       const cols = lines[i].split(",");
-      const err = Number(cols[idxErr]);
+      const err = parseCsvNum(cols[idxErr]);
       if (!Number.isFinite(err)) continue;
       errors.push(err);
+      let uncVal = null;
       if (idxCx >= 0 && idxCy >= 0 && idxTx >= 0 && idxTy >= 0) {
-        const dx = Number(cols[idxTx]) - Number(cols[idxCx]);
-        const dy = Number(cols[idxTy]) - Number(cols[idxCy]);
-        if (Number.isFinite(dx) && Number.isFinite(dy)) unc.push(Math.hypot(dx, dy));
+        const cx = parseCsvNum(cols[idxCx]);
+        const cy = parseCsvNum(cols[idxCy]);
+        const tx = parseCsvNum(cols[idxTx]);
+        const ty = parseCsvNum(cols[idxTy]);
+        if (Number.isFinite(cx) && Number.isFinite(cy) &&
+            Number.isFinite(tx) && Number.isFinite(ty)) {
+          const dist = Math.hypot(tx - cx, ty - cy);
+          if (Number.isFinite(dist)) uncVal = dist;
+        }
       }
+      uncPerRow.push(uncVal);
     }
     const n = errors.length;
     if (n === 0) return null;
@@ -2371,24 +2533,14 @@ JS_BLOCK = r"""
       Math.min(10, n);
     const tN = Math.min(20, n);
     const l20 = errors.slice(-tN).reduce(function (a, b) { return a + b; }, 0) / tN;
+    const tailUnc = uncPerRow.slice(-tN);
     let uncL20 = null;
     let imp = null;
-    if (unc.length >= tN) {
-      uncL20 = unc.slice(-tN).reduce(function (a, b) { return a + b; }, 0) / tN;
+    if (tailUnc.every(function (v) { return v !== null; })) {
+      uncL20 = tailUnc.reduce(function (a, b) { return a + b; }, 0) / tN;
       if (uncL20 > 1e-6) imp = (1 - l20 / uncL20) * 100;
     }
-    const bumps = [];
-    let segStart = 0;
-    for (let i = 0; i < n; i++) {
-      if (i - segStart >= 3) {
-        const win = errors.slice(Math.max(segStart, i - 5), i);
-        const roll = win.reduce(function (a, b) { return a + b; }, 0) / win.length;
-        if (errors[i] > roll + bumpThresh) {
-          bumps.push(i);
-          segStart = i;
-        }
-      }
-    }
+    const bumps = detectErrorJumpBumps(errors, bumpThresh);
     const tail = errors.slice(-Math.min(30, n)).slice().sort(function (a, b) { return a - b; });
     const medTail = tail[Math.floor(tail.length / 2)] || 0.35;
     const sigma = medTail / 1.1774;
@@ -2402,6 +2554,7 @@ JS_BLOCK = r"""
       improvement_pct: imp,
       fitted_noise_mm: sigma,
       recommended_jump_mm: recJump,
+      bump_detector: "error_jump",
       bumps: bumps,
       errors: errors,
     };
@@ -2419,25 +2572,40 @@ JS_BLOCK = r"""
       return;
     }
 
-    const errs = s.errors;
-    const bumps = new Set(s.bumps || []);
+    const errs = s.errors.map(function (v) { return num(v, 0); });
+    // Always run the threshold-controlled error-jump detector consistently on initial
+    // render and slider updates; preserve baked pose-fit bumps separately if present.
+    const errBumps = detectErrorJumpBumps(errs, state.csvBumpThresh);
+    const poseBumps = Array.isArray(state.csvPoseBumps)
+      ? state.csvPoseBumps.map(function (b) { return intVal(b, -1); })
+        .filter(function (b) { return b >= 0 && b < errs.length; })
+      : null;
+    const activeBumps = poseBumps !== null ? poseBumps : errBumps;
+    const bumpSet = new Set(activeBumps);
     const rolling = [];
     let segStart = 0;
     for (let i = 0; i < errs.length; i++) {
-      if (bumps.has(i)) segStart = i;
+      if (bumpSet.has(i)) segStart = i;
       const win = errs.slice(Math.max(segStart, i - 4), i + 1);
       rolling.push(win.reduce(function (a, b) { return a + b; }, 0) / win.length);
     }
 
-    // Recovery taps after first bump
+    // Recovery taps after first bump, stopping before the next bump if one occurs.
     let recText = "—";
-    if (s.bumps && s.bumps.length > 0) {
-      const b0 = s.bumps[0];
+    if (activeBumps.length > 0) {
+      const b0 = activeBumps[0];
+      const limit = activeBumps.length > 1 ? activeBumps[1] : errs.length;
       let found = null;
-      for (let j = b0 + 1; j < errs.length; j++) {
+      for (let j = b0 + 1; j < limit; j++) {
         if (rolling[j] < 1.0) { found = j - b0; break; }
       }
-      recText = found != null ? found + " taps" : "recovering";
+      if (found != null) {
+        recText = found + " taps";
+      } else if (activeBumps.length > 1) {
+        recText = "not recovered before next bump";
+      } else {
+        recText = "recovering";
+      }
     }
 
     const W = 860, H = 220, ml = 48, mr = 18, mt = 20, mb = 32;
@@ -2458,11 +2626,21 @@ JS_BLOCK = r"""
     }
     svg += '<line x1="' + ml + '" y1="' + sy(1.0).toFixed(1) + '" x2="' + (W - mr) + '" y2="' +
       sy(1.0).toFixed(1) + '" stroke="var(--green)" stroke-dasharray="4 4" stroke-width="1.3"/>';
-    (s.bumps || []).forEach(function (bi) {
+    activeBumps.forEach(function (bi) {
       const bx = sx(bi);
       svg += '<line x1="' + bx.toFixed(1) + '" y1="' + mt + '" x2="' + bx.toFixed(1) + '" y2="' +
         (mt + ph) + '" stroke="var(--red)" stroke-dasharray="3 3" stroke-width="1.4"/>';
     });
+    if (poseBumps !== null) {
+      errBumps.forEach(function (bi) {
+        if (!bumpSet.has(bi)) {
+          const bx = sx(bi);
+          svg += '<line x1="' + bx.toFixed(1) + '" y1="' + mt + '" x2="' + bx.toFixed(1) +
+            '" y2="' + (mt + ph) + '" stroke="var(--amber)" stroke-dasharray="2 4" ' +
+            'stroke-width="1.2"/>';
+        }
+      });
+    }
     errs.forEach(function (v, i) {
       svg += '<circle cx="' + sx(i).toFixed(1) + '" cy="' + sy(v).toFixed(1) +
         '" r="2.2" fill="var(--muted)" opacity="0.75"/>';
@@ -2470,7 +2648,7 @@ JS_BLOCK = r"""
     // Segmented rolling mean (restarts on bumps)
     let cur = [];
     for (let i = 0; i < rolling.length; i++) {
-      if (bumps.has(i) && cur.length > 1) {
+      if (bumpSet.has(i) && cur.length > 1) {
         svg += '<polyline fill="none" stroke="var(--blue)" stroke-width="2.2" points="' +
           cur.join(" ") + '"/>';
         cur = [];
@@ -2483,23 +2661,34 @@ JS_BLOCK = r"""
     }
     svg += "</svg>";
 
+    const nTrials = intVal(s.n_trials, errs.length);
+    const uncNote = s.uncorrected_last_20_mean != null
+      ? "Uncorrected: " + fmt(s.uncorrected_last_20_mean, 2) + " mm"
+      : "Uncorrected: unavailable (tail coords missing)";
+    const bumpLabel = poseBumps !== null
+      ? "Pose-Fit Bumps (bench_fit)"
+      : "Error-Jump Bumps (> " + fmt(state.csvBumpThresh, 1) + " mm)";
+    const bumpNote = poseBumps !== null
+      ? "Error-jump (>" + fmt(state.csvBumpThresh, 1) + " mm): " + errBumps.length +
+        " · Recovery: " + recText
+      : "Recovery to <1 mm: " + recText;
+
     out.innerHTML =
       '<div class="grid-4" style="margin:14px 0">' +
       '<div class="kpi"><div class="kpi-label">Real Taps Logged</div>' +
-      '<div class="kpi-val">' + esc(s.n_trials) + "</div>" +
+      '<div class="kpi-val">' + esc(String(nTrials)) + "</div>" +
       '<div class="kpi-note">First-10 mean: ' + fmt(s.first_10_mean, 2) + " mm</div></div>" +
       '<div class="kpi"><div class="kpi-label">Last-20 Corrected</div>' +
       '<div class="kpi-val green">' + fmt(s.last_20_mean, 2) + " mm</div>" +
-      '<div class="kpi-note">Uncorrected: ' + fmt(s.uncorrected_last_20_mean, 2) +
-      " mm</div></div>" +
+      '<div class="kpi-note">' + esc(uncNote) + "</div></div>" +
       '<div class="kpi"><div class="kpi-label">Same-Window Improvement</div>' +
       '<div class="kpi-val blue">' +
       (s.improvement_pct != null ? fmt(s.improvement_pct, 1) + "%" : "—") +
       "</div><div class=\"kpi-note\">Est σ ≈ " + fmt(s.fitted_noise_mm, 2) +
       " mm → jump_mm " + fmt(s.recommended_jump_mm, 1) + "</div></div>" +
-      '<div class="kpi"><div class="kpi-label">Detected Bumps (> ' + fmt(state.csvBumpThresh, 1) +
-      ' mm)</div><div class="kpi-val amber">' + (s.bumps ? s.bumps.length : 0) + "</div>" +
-      '<div class="kpi-note">Recovery to <1 mm: ' + esc(recText) + "</div></div></div>" +
+      '<div class="kpi"><div class="kpi-label">' + esc(bumpLabel) +
+      '</div><div class="kpi-val amber">' + activeBumps.length + "</div>" +
+      '<div class="kpi-note">' + esc(bumpNote) + "</div></div></div>" +
       '<div class="svg-wrap">' + svg + "</div>";
   }
 
@@ -2577,21 +2766,46 @@ JS_BLOCK = r"""
   // CSV drop zone
   const dz = document.getElementById("csvDropzone");
   const fileIn = document.getElementById("csvFileInput");
+  const pickBtn = document.getElementById("csvPickBtn");
+  const errBox = document.getElementById("csvErrorMsg");
   const threshIn = document.getElementById("csvBumpSlider");
   const threshVal = document.getElementById("csvBumpVal");
 
+  function showCsvError(msg) {
+    if (errBox) errBox.textContent = msg || "";
+  }
+
   function handleCsvFile(file) {
     if (!file) return;
+    const reqId = ++state.csvReadSeq;
     const reader = new FileReader();
     reader.onload = function () {
-      state.csvRawRows = String(reader.result || "");
-      const parsed = parseTrialsCsvText(state.csvRawRows, state.csvBumpThresh);
-      if (parsed) {
-        state.csvSummary = parsed;
-        renderRealCsvSummary();
+      if (reqId !== state.csvReadSeq) return;
+      const text = String(reader.result || "");
+      const parsed = parseTrialsCsvText(text, state.csvBumpThresh);
+      if (!parsed) {
+        const suffix = state.csvSummary ? " The previously loaded file remains displayed." : "";
+        showCsvError("Could not parse CSV (expected an error_mm column with valid rows)." + suffix);
+        return;
       }
+      showCsvError("");
+      state.csvPoseBumps = null;
+      state.csvRawRows = text;
+      state.csvSummary = parsed;
+      renderRealCsvSummary();
+    };
+    reader.onerror = function () {
+      if (reqId !== state.csvReadSeq) return;
+      const suffix = state.csvSummary ? " The previously loaded file remains displayed." : "";
+      showCsvError("Failed to read the selected CSV file." + suffix);
     };
     reader.readAsText(file);
+  }
+  if (pickBtn && fileIn) {
+    pickBtn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      fileIn.click();
+    });
   }
   if (dz && fileIn) {
     dz.addEventListener("click", function () { fileIn.click(); });
@@ -2608,7 +2822,7 @@ JS_BLOCK = r"""
   }
   if (threshIn && threshVal) {
     threshIn.addEventListener("input", function () {
-      state.csvBumpThresh = Number(threshIn.value) || 2.0;
+      state.csvBumpThresh = num(threshIn.value, 2.0);
       threshVal.textContent = state.csvBumpThresh.toFixed(1) + " mm";
       if (state.csvRawRows) {
         const parsed = parseTrialsCsvText(state.csvRawRows, state.csvBumpThresh);
@@ -2617,20 +2831,6 @@ JS_BLOCK = r"""
           renderRealCsvSummary();
         }
       } else if (state.csvSummary && Array.isArray(state.csvSummary.errors)) {
-        const errs = state.csvSummary.errors;
-        const bumps = [];
-        let segStart = 0;
-        for (let i = 0; i < errs.length; i++) {
-          if (i - segStart >= 3) {
-            const win = errs.slice(Math.max(segStart, i - 5), i);
-            const roll = win.reduce(function (a, b) { return a + b; }, 0) / win.length;
-            if (errs[i] > roll + state.csvBumpThresh) {
-              bumps.push(i);
-              segStart = i;
-            }
-          }
-        }
-        state.csvSummary = Object.assign({}, state.csvSummary, { bumps: bumps });
         renderRealCsvSummary();
       }
     });
@@ -2656,6 +2856,26 @@ JS_BLOCK = r"""
 """
 
 
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return round(num) if math.isfinite(num) else default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def build_html(data: dict[str, Any]) -> str:
     """Render the complete offline interactive Judging Evidence Deck HTML."""
     meta = data.get("meta") or {}
@@ -2664,17 +2884,66 @@ def build_html(data: dict[str, Any]) -> str:
     sim_tab = meta.get("sim_tablet") or {}
     hw_list = data.get("hardware_evidence") or []
     hw_tests = next(
-        (int(h["after_val"]) for h in hw_list if h.get("unit") == "tests" and h.get("after_val")),
-        None,
+        (
+            _safe_int(h.get("after_val"), 0)
+            for h in hw_list
+            if h.get("unit") == "tests" and h.get("after_val")
+        ),
+        0,
     )
-    seeds = int(meta.get("seeds", 30))
+    hw_lat = next(
+        (
+            _safe_int(h.get("after_val"), 0)
+            for h in hw_list
+            if h.get("unit") == "ms"
+            and h.get("after_val")
+            and "latency" in str(h.get("id", "")).lower()
+        ),
+        0,
+    ) or next(
+        (
+            _safe_int(h.get("after_val"), 0)
+            for h in hw_list
+            if h.get("unit") == "ms" and h.get("after_val")
+        ),
+        0,
+    )
+    lat_1080p = hw_lat or 246
+    is_demo = bool(meta.get("is_demo") or meta.get("data_source") == "demo_fixture")
+    seeds = _safe_int(meta.get("seeds"), 30)
+    rmap_seed = _safe_int(rmap.get("seed"), 0)
     generated_at = html.escape(str(meta.get("generated_at", "")))
-    pytest_count = int(meta.get("pytest_count") or hw_tests or 419)
-    noise_floor = float(
-        meta.get("noise_floor_mm") or sim_tab.get("rayleigh_noise_floor_mm") or 0.376
+    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 435
+    noise_floor = _safe_float(
+        meta.get("noise_floor_mm") or sim_tab.get("rayleigh_noise_floor_mm"), 0.376
     )
-    bump_shift = float(rmap.get("bump_shift_mm") or evo.get("bump_shift_mm") or 6.0)
-    bump_rot = float(rmap.get("bump_rot_deg") or evo.get("bump_rot_deg") or 1.5)
+    bump_shift = _safe_float(rmap.get("bump_shift_mm") or evo.get("bump_shift_mm"), 6.0)
+    bump_rot = _safe_float(rmap.get("bump_rot_deg") or evo.get("bump_rot_deg"), 1.5)
+    rec_win = _safe_int(evo.get("recovery_window"), 5)
+    evo_methods = evo.get("methods") or {}
+    map_rec = _safe_float((evo_methods.get("map") or {}).get("taps_to_1mm_median"), 5.0)
+    anr_rec = _safe_float(
+        (evo_methods.get("affine_no_reset") or {}).get("taps_to_1mm_median"), 31.0
+    )
+    sim_badge_label = "Illustrative Example" if is_demo else f"{seeds}-Seed Sim"
+    sim_scope_title = "Illustrative Example" if is_demo else f"{seeds}-Seed"
+    sim_scope_lower = "illustrative example" if is_demo else f"{seeds}-seed"
+    rmap_badge_label = "Illustrative Example" if is_demo else f"Single-Seed Sim (seed {rmap_seed})"
+    footer_scope = "Illustrative demo fixtures" if is_demo else f"{seeds} seeds"
+    honesty_sim_clause = (
+        "<strong>Demo Fixture Mode (<code>--demo</code>):</strong> curves and simulation summary "
+        "numbers below are authored <em>illustrative examples</em>, not executed benchmark "
+        "evidence. Run <code>scripts/benchmark_judging.py</code> and pass <code>--in</code> to "
+        "embed reproducible seeded benchmark results."
+        if is_demo
+        else (
+            f"covers controlled multi-seed ablations on <code>SimTablet</code> ({seeds} seeds; "
+            f"the 5×8 residual-map view uses single-seed <code>seed={rmap_seed}</code>); "
+            "end-to-end physical-arm timing is unverified until a real hardware run is loaded. "
+            "<code>bench_fit.py</code> and the offline CSV loader in Tab 3 ingest Friday's real "
+            "<code>results/trials.csv</code> live at the table."
+        )
+    )
     safe_json = _safe_json_for_script(data)
 
     return f"""<!doctype html>
@@ -2706,8 +2975,8 @@ def build_html(data: dict[str, Any]) -> str:
       <span class="pill pill-hw" title="Directly measured on physical hardware or CI">
         <i class="dot"></i>Measured Hardware
       </span>
-      <span class="pill pill-sim" title="Reproducible seeded simulation across {seeds} seeds">
-        <i class="dot"></i>{seeds}-Seed Sim
+      <span class="pill pill-sim" title="{html.escape(sim_badge_label)}">
+        <i class="dot"></i>{html.escape(sim_badge_label)}
       </span>
       <button type="button" class="btn" id="themeBtn" title="Toggle Dark/Light theme (T)">
         Light [T]
@@ -2725,10 +2994,10 @@ def build_html(data: dict[str, Any]) -> str:
       <span class="pill pill-hw" style="margin:0 4px"><i class="dot"></i>Measured Hardware</span>
       covers physical Jetson dual-C920 latency &amp; CPU measurements, Dobot safety &amp; Z-probe
       engineering, 264 ppi iPad metrology, and {pytest_count}+ automated pytest tests.
-      <span class="pill pill-sim" style="margin:0 4px"><i class="dot"></i>{seeds}-Seed Sim</span>
-      covers controlled multi-seed ablations on <code>SimTablet</code>; <code>bench_fit.py</code>
-      and the offline CSV loader in Tab 3 ingest Friday's real <code>results/trials.csv</code>
-      live at the table.
+      <span class="pill pill-sim" style="margin:0 4px">
+        <i class="dot"></i>{html.escape(sim_badge_label)}
+      </span>
+      {honesty_sim_clause}
     </div>
 
     <div class="grid-4" id="overviewKpis" style="margin-bottom:22px"></div>
@@ -2768,10 +3037,12 @@ def build_html(data: dict[str, Any]) -> str:
         </p>
         <ul>
           <li><strong>Real edge-vision breakthrough (PR #48):</strong> Jetson dual-C920 latency cut
-            from <strong>&gt;5,000 ms backlog → 245 ms</strong> (207 ms @ 720p) and CPU
+            from <strong>&gt;5,000 ms backlog → {lat_1080p} ms</strong> (207 ms @ 720p) and CPU
             <strong>233% → 72%</strong>.</li>
-          <li><strong>30-seed learning evolution:</strong> 7σ covariance reset cuts recovery from
-            ~27 taps to <strong>2–3 taps</strong>; PR #44 outlier guards block 35 mm glitches.</li>
+          <li><strong>{html.escape(sim_scope_title)} learning evolution:</strong> 7σ covariance
+            reset cuts elapsed {rec_win}-tap &lt;1 mm recovery from ~{anr_rec:.0f} taps to
+            <strong>{map_rec:.0f} taps</strong> in sim; PR #44 outlier guards block 35 mm
+            glitches.</li>
           <li><strong>5 stress-tested changes:</strong> 2–12 mm bumps, continuous drift, stray
             touches, noise escalation, and zero-shot novel judge objects via L4 Qwen2.5-VL.</li>
         </ul>
@@ -2836,7 +3107,8 @@ def build_html(data: dict[str, Any]) -> str:
           <span class="plate-kicker" style="color:var(--green)">Self-Testing Tap-Bench</span>
           <strong>€200 iPad + Self-Grading Closed Loop</strong>
           <span style="font-size:12.5px">0.096 mm/px automatic ground truth; recovers from a
-            physical bump in 2–3 taps live.</span>
+            simulated bump in {map_rec:.0f} elapsed taps ({rec_win}-tap &lt;1 mm window) in
+            {html.escape(sim_scope_lower)} tests.</span>
         </div>
       </div>
     </section>
@@ -2935,8 +3207,12 @@ def build_html(data: dict[str, Any]) -> str:
           </p>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-hw" id="corrBadge">Preserved Correlation —</span>
-          <span class="pill pill-sim"><i class="dot"></i>{seeds}-Seed Sim</span>
+          <span class="pill pill-sim" id="corrBadge">
+            <i class="dot"></i>Preserved Correlation —
+          </span>
+          <span class="pill pill-sim" id="rmapScopeBadge">
+            <i class="dot"></i>{html.escape(rmap_badge_label)}
+          </span>
         </div>
       </div>
 
@@ -2983,20 +3259,26 @@ def build_html(data: dict[str, Any]) -> str:
   <!-- ==================== VIEW 2: CRITERION 3 — TECHNICAL EXECUTION ==================== -->
   <section class="view" data-view="execution" id="view-execution">
 
-    <!-- 3.1 Interactive 30-Seed Learning & Recovery Curve Explorer -->
+    <!-- 3.1 Interactive Learning & Recovery Curve Explorer -->
     <section class="plate">
       <div class="plate-head">
         <div>
           <div class="plate-kicker">Fig 3.1 · Corrector Ablation &amp; Evolution</div>
-          <h2 class="plate-title">30-Seed Learning &amp; Bump-Recovery Explorer</h2>
+          <h2 class="plate-title">
+            {html.escape(sim_scope_title)} Learning &amp; Bump-Recovery Explorer
+          </h2>
           <p class="plate-sub">
             Click methods below to toggle live in front of judges: watch why mean-offset fails on
-            rotation, why un-reset RLS drags for ~27 taps, and how 7σ covariance reset + dual-frame
-            memory recover in 2–3 taps down to the {noise_floor:.2f} mm noise floor.
+            rotation, why un-reset RLS drags for ~{anr_rec:.0f} elapsed taps, and how 7σ covariance
+            reset + dual-frame memory complete a {rec_win}-tap &lt;1 mm recovery window in
+            {map_rec:.0f} elapsed taps (down to the {noise_floor:.2f} mm noise floor in
+            {html.escape(sim_scope_lower)} runs).
           </p>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-sim"><i class="dot"></i>{seeds}-Seed Median + IQR</span>
+          <span class="pill pill-sim">
+            <i class="dot"></i>{html.escape(sim_scope_title)} Median + IQR
+          </span>
         </div>
       </div>
 
@@ -3022,7 +3304,7 @@ def build_html(data: dict[str, Any]) -> str:
               <th>Start (0–9)</th>
               <th>Pre-Bump</th>
               <th>Bump Peak</th>
-              <th>Taps to &lt;1 mm (Med [IQR])</th>
+              <th>Elapsed Taps to {rec_win}-Tap &lt;1 mm (Med [IQR])</th>
               <th>Recovery %</th>
               <th>Final 20 (mm)</th>
             </tr>
@@ -3076,7 +3358,7 @@ def build_html(data: dict[str, Any]) -> str:
           <div class="bar-track">
             <div class="bar-fill" style="width:9.8%;background:var(--blue)"></div>
           </div>
-          <div class="bar-val" style="color:var(--blue)">245 ms</div>
+          <div class="bar-val" style="color:var(--blue)">{lat_1080p} ms</div>
         </div>
 
         <div class="bar-item">
@@ -3114,7 +3396,9 @@ def build_html(data: dict[str, Any]) -> str:
           </p>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-sim"><i class="dot"></i>{seeds}-Seed Stress Suite</span>
+          <span class="pill pill-sim">
+            <i class="dot"></i>{html.escape(sim_scope_title)} Stress Suite
+          </span>
         </div>
       </div>
 
@@ -3147,7 +3431,7 @@ def build_html(data: dict[str, Any]) -> str:
               Final Mean Error (mm)
             </button>
             <button type="button" class="btn" data-sweep-metric="taps">
-              Taps to &lt;1 mm Recovery
+              Elapsed Taps to &lt;1 mm Recovery
             </button>
           </div>
         </div>
@@ -3198,6 +3482,7 @@ def build_html(data: dict[str, Any]) -> str:
       <!-- Stress 4: Noise Auto-Tuning & bench_fit -->
       <div class="stress-panel" data-stress="noise">
         <div class="svg-wrap" id="noiseChartHost"></div>
+        <div class="table-wrap" id="noiseTableWrap"></div>
         <div class="grid-4" id="benchFitCard" style="margin-top:14px"></div>
       </div>
 
@@ -3274,13 +3559,16 @@ def build_html(data: dict[str, Any]) -> str:
 
       <div class="controls-row">
         <div class="dropzone" id="csvDropzone" style="flex:1;min-width:260px">
-          <strong>Drop <code>results/trials.csv</code> here or click to pick file</strong>
+          <strong>Drop <code>results/trials.csv</code> here or choose a file</strong>
           <small>Expects LOG_COLUMNS: trial_id, target_x_mm, target_y_mm, command_x_mm,
             command_y_mm, touch_x_mm, touch_y_mm, error_mm, time</small>
+          <div style="margin-top:10px">
+            <button type="button" class="btn" id="csvPickBtn">Choose CSV File…</button>
+          </div>
           <input type="file" id="csvFileInput" accept=".csv,text/csv" hidden>
         </div>
         <div class="subcard" style="min-width:210px">
-          <div class="kpi-label">Bump Marker Threshold</div>
+          <div class="kpi-label">Error-Jump Bump Marker Threshold</div>
           <input type="range" id="csvBumpSlider" min="1.0" max="6.0" step="0.5" value="2.0">
           <div class="mono" style="font-size:12px;color:var(--strong)">
             Jump &gt; <span id="csvBumpVal">2.0 mm</span> above rolling-5
@@ -3288,6 +3576,8 @@ def build_html(data: dict[str, Any]) -> str:
         </div>
       </div>
 
+      <div id="csvErrorMsg" class="mono" role="alert"
+        style="color:var(--red);font-size:12px;margin-top:8px"></div>
       <div id="realCsvResult"></div>
     </section>
 
@@ -3296,7 +3586,9 @@ def build_html(data: dict[str, Any]) -> str:
 
 <footer class="footer">
   <span>Self-Testing Tap-Bench · Benelux Robotics Hackathon (Embodied AI)</span>
-  <span>Generated {generated_at} · {seeds} seeds · {pytest_count}+ tests · 100% offline</span>
+  <span>
+    Generated {generated_at} · {html.escape(footer_scope)} · {pytest_count}+ tests · 100% offline
+  </span>
   <span>Shortcuts: [0] Overview · [1] Creativity · [2] Execution · [T] Theme</span>
 </footer>
 
@@ -3310,7 +3602,7 @@ window.__BENCH_DATA__ = {safe_json};
 
 
 def _load_benchmark_data(args: argparse.Namespace) -> dict[str, Any]:
-    """Resolve benchmark data from --demo, --run-bench, --in JSON, or module fallback."""
+    """Resolve benchmark data from --demo, --run-bench, --in JSON, or default fallback."""
     if args.demo:
         return demo_benchmark_data()
 
@@ -3320,11 +3612,18 @@ def _load_benchmark_data(args: argparse.Namespace) -> dict[str, Any]:
 
         return dict(run_all_benchmarks())
 
-    in_path = Path(args.input)
-    if in_path.is_file():
+    # If the caller explicitly passed --in, fail fast on missing/unreadable files rather than
+    # silently overwriting --out with default benchmark runs.
+    if args.input is not None:
+        in_path = Path(args.input)
+        if not in_path.is_file():
+            raise FileNotFoundError(f"Requested benchmark JSON not found: {in_path}")
         return dict(json.loads(in_path.read_text(encoding="utf-8")))
 
-    # Graceful fallback: try running judging_bench if sibling module exists on disk.
+    # When --in was omitted, prefer the default report on disk or run judging_bench directly.
+    if DEFAULT_INPUT.is_file():
+        return dict(json.loads(DEFAULT_INPUT.read_text(encoding="utf-8")))
+
     try:
         sys.path.insert(0, str(REPO_ROOT / "src"))
         from benelux_hack.judging_bench import run_all_benchmarks  # type: ignore[import-not-found]
@@ -3332,8 +3631,8 @@ def _load_benchmark_data(args: argparse.Namespace) -> dict[str, Any]:
         return dict(run_all_benchmarks())
     except ImportError as exc:
         raise FileNotFoundError(
-            f"Benchmark JSON not found at {in_path} and benelux_hack.judging_bench is not "
-            "available. Pass --demo to build with built-in sample data."
+            f"Benchmark JSON not found at {DEFAULT_INPUT} and benelux_hack.judging_bench is not "
+            "available. Pass --demo to build with built-in illustrative fixtures."
         ) from exc
 
 
@@ -3345,8 +3644,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--in",
         dest="input",
         type=Path,
-        default=DEFAULT_INPUT,
-        help=f"Input benchmark JSON path (default: {DEFAULT_INPUT})",
+        default=None,
+        help=f"Input benchmark JSON path (default when omitted: {DEFAULT_INPUT})",
     )
     parser.add_argument(
         "--out",

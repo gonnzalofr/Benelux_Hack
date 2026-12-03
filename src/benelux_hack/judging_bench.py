@@ -39,7 +39,7 @@ from benelux_hack.bench import (
     distance,
     run_trial,
 )
-from benelux_hack.bench_fit import fit_sim_config, load_trial_pairs, recommend_jump_mm
+from benelux_hack.bench_fit import fit_sim_config, recommend_jump_mm
 from benelux_hack.bench_sim import CENTRE_MM, MM_PER_PX, SIZE_PX, SimTablet, nominal_frame
 
 TARGET_MARGIN_PX = 100.0  # ~11.35 mm inset inside the 1920x1200 simulated screen
@@ -190,7 +190,7 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
 
 
 class _MapWipedOnBumpCorrector:
-    """Ablation wrapper: wipes `ResidualMap` whenever `AffineCorrector` detects a bump."""
+    """Ablation wrapper: wipes `ResidualMap` only at the designated injected bump."""
 
     def __init__(self, inner: MapCorrector) -> None:
         self.inner = inner
@@ -207,11 +207,15 @@ class _MapWipedOnBumpCorrector:
         return self.inner.command(target)
 
     def update(self, command: Point, touch: Point) -> None:
-        prev_taps = self.inner.base.taps_since_reset
+        # Keep training history identical to `map` before the bump: do not wipe on
+        # unrelated covariance resets. `_run_bump_episode` calls `wipe_map()` once
+        # when the designated bump is injected.
         self.inner.update(command, touch)
-        if prev_taps > 0 and self.inner.base.taps_since_reset == 1:
-            old = self.inner.map
-            self.inner.map = ResidualMap(old.lo, old.hi, cells=old.cells, memory=old.memory)
+
+    def wipe_map(self) -> None:
+        """Reset the arm-frame `ResidualMap` to zeros for the bump-wipe ablation."""
+        old = self.inner.map
+        self.inner.map = ResidualMap(old.lo, old.hi, cells=old.cells, memory=old.memory)
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -262,13 +266,13 @@ def _vector_rms(vectors: Sequence[Point]) -> float:
     return math.sqrt(sum(vx * vx + vy * vy for vx, vy in vectors) / len(vectors))
 
 
-def _taps_to_recover(
+def _recovery_window_start(
     errors: Sequence[float],
     bump_at: int,
     threshold_mm: float = RECOVERED_MM,
     window: int = RECOVERY_WINDOW,
 ) -> int | None:
-    """First k >= 0 after `bump_at` where rolling `window`-tap mean falls below `threshold_mm`."""
+    """First offset k >= 0 after `bump_at` where a `window`-tap mean is `< threshold_mm`."""
     after = errors[bump_at:]
     if len(after) < window:
         return None
@@ -278,23 +282,55 @@ def _taps_to_recover(
     return None
 
 
-def _recovery_stats(recoveries: Sequence[int | None]) -> dict[str, float | None]:
+def _taps_to_recover(
+    errors: Sequence[float],
+    bump_at: int,
+    threshold_mm: float = RECOVERED_MM,
+    window: int = RECOVERY_WINDOW,
+) -> int | None:
+    """Elapsed taps after `bump_at` until the first qualifying `window`-tap window completes.
+
+    If the qualifying window starts at offset `k`, its mean is only known once tap
+    `k + window - 1` completes (e.g., for `[5, 0.2, 0.2, 0.2, 0.2, 0.2]` with `window=5`,
+    the window starts at 1 and elapsed recovery completes at 5).
+    """
+    start = _recovery_window_start(errors, bump_at, threshold_mm=threshold_mm, window=window)
+    return None if start is None else start + window - 1
+
+
+def _recovery_stats(
+    recoveries: Sequence[int | None],
+    *,
+    window: int = RECOVERY_WINDOW,
+    include_window_start: bool = False,
+) -> dict[str, float | None]:
     total = len(recoveries)
     valid = [float(r) for r in recoveries if r is not None]
     rate_pct = _round(100.0 * len(valid) / total, 1) if total else 0.0
     if not valid:
-        return {
+        out: dict[str, float | None] = {
             "taps_to_1mm_median": None,
             "taps_to_1mm_p25": None,
             "taps_to_1mm_p75": None,
             "recovery_rate_pct": rate_pct,
         }
-    return {
+        if include_window_start:
+            out["recovery_window_start_median"] = None
+            out["recovery_window_start_p25"] = None
+            out["recovery_window_start_p75"] = None
+        return out
+    out = {
         "taps_to_1mm_median": _round(_percentile(valid, 50.0), 1),
         "taps_to_1mm_p25": _round(_percentile(valid, 25.0), 1),
         "taps_to_1mm_p75": _round(_percentile(valid, 75.0), 1),
         "recovery_rate_pct": rate_pct,
     }
+    if include_window_start:
+        starts = [r - (window - 1) for r in valid]
+        out["recovery_window_start_median"] = _round(_percentile(starts, 50.0), 1)
+        out["recovery_window_start_p25"] = _round(_percentile(starts, 25.0), 1)
+        out["recovery_window_start_p75"] = _round(_percentile(starts, 75.0), 1)
+    return out
 
 
 def _curve_percentiles(
@@ -374,6 +410,8 @@ def _run_bump_episode(
         if trial == bump_at:
             tablet.bump(bump_shift_mm, bump_rot_deg)
         errors.append(run_trial(trial, target, corrector, tap))
+        if trial == bump_at and isinstance(corrector, _MapWipedOnBumpCorrector):
+            corrector.wipe_map()
     return errors
 
 
@@ -417,7 +455,7 @@ def run_corrector_evolution(
         post_peaks = [max(c[bump_at : bump_at + RECOVERY_WINDOW]) for c in curves]
         final_means = [_mean(c[-final_window:]) for c in curves]
         recoveries = [_taps_to_recover(c, bump_at) for c in curves]
-        rec_stats = _recovery_stats(recoveries)
+        rec_stats = _recovery_stats(recoveries, include_window_start=True)
         curve_med, curve_p25, curve_p75 = _curve_percentiles(curves)
 
         methods_out[name] = {
@@ -438,6 +476,7 @@ def run_corrector_evolution(
         "bump_at": bump_at,
         "bump_shift_mm": bump_shift_mm,
         "bump_rot_deg": bump_rot_deg,
+        "recovery_window": RECOVERY_WINDOW,
         "method_order": method_order,
         "methods": methods_out,
     }
@@ -732,17 +771,46 @@ def run_noise_autotuning(
     post_start = min(bump_at + 20, trials - 1)
 
     sweep_rows: list[dict[str, Any]] = []
+    post_horizon = min(20, trials - bump_at)
     for sigma in NOISE_SWEEP_SIGMAS:
         rec_jump = recommend_jump_mm(sigma)
-        per_mode: dict[str, dict[str, float]] = {}
+        per_mode: dict[str, dict[str, Any]] = {}
 
         for mode, jump_mm in (("fixed", 2.0), ("auto", rec_jump)):
-            false_resets: list[float] = []
+            no_bump_false_resets: list[float] = []
+            no_bump_steady_means: list[float] = []
             steady_means: list[float] = []
+            post_bump_means: list[float] = []
+            reset_offsets_by_seed: list[list[int]] = []
+            detection_latencies: list[float] = []
+            bump_detected_count = 0
 
             for s in range(seeds):
-                tablet = SimTablet(seed=s, noise_mm=sigma)
                 targets = _sample_targets_mm(frame, trials, s)
+
+                # 1. Paired no-bump episode: measure pure false resets without any bump event.
+                nb_tablet = SimTablet(seed=s, noise_mm=sigma)
+                nb_corrector = MapCorrector(
+                    AffineCorrector(centre=centre, jump_mm=jump_mm),
+                    ResidualMap(*frame.bounds_mm()),
+                )
+
+                def nb_tap(command: Point, tab: SimTablet = nb_tablet) -> Point:
+                    return frame.to_mm(tab.tap(command))
+
+                nb_errs: list[float] = []
+                nb_resets = 0
+                for trial, target in enumerate(targets):
+                    prev_taps = nb_corrector.base.taps_since_reset
+                    nb_errs.append(run_trial(trial, target, nb_corrector, nb_tap))
+                    if prev_taps > 0 and nb_corrector.base.taps_since_reset == 1:
+                        nb_resets += 1
+                no_bump_false_resets.append(float(nb_resets))
+                no_bump_steady_means.append(_mean(nb_errs[pre_start:trials]))
+
+                # 2. Bump episode: record every reset offset relative to `bump_at`,
+                # detection latency, and post-bump 20-tap error.
+                tablet = SimTablet(seed=s, noise_mm=sigma)
                 corrector = MapCorrector(
                     AffineCorrector(centre=centre, jump_mm=jump_mm),
                     ResidualMap(*frame.bounds_mm()),
@@ -752,26 +820,35 @@ def run_noise_autotuning(
                     return frame.to_mm(tab.tap(command))
 
                 errs: list[float] = []
-                resets = 0
+                seed_offsets: list[int] = []
                 for trial, target in enumerate(targets):
                     if trial == bump_at:
                         tablet.bump(4.0, 1.0)
                     prev_taps = corrector.base.taps_since_reset
                     errs.append(run_trial(trial, target, corrector, tap))
-                    if (
-                        prev_taps > 0
-                        and corrector.base.taps_since_reset == 1
-                        and not (bump_at <= trial <= bump_at + 3)
-                    ):
-                        resets += 1
+                    if prev_taps > 0 and corrector.base.taps_since_reset == 1:
+                        seed_offsets.append(trial - bump_at)
+
+                reset_offsets_by_seed.append(seed_offsets)
+                post_hits = [off for off in seed_offsets if 0 <= off < post_horizon]
+                if post_hits:
+                    bump_detected_count += 1
+                    detection_latencies.append(float(post_hits[0]))
 
                 steady = errs[pre_start:bump_at] + errs[post_start:trials]
-                false_resets.append(float(resets))
                 steady_means.append(_mean(steady))
+                post_bump_means.append(_mean(errs[bump_at : bump_at + post_horizon]))
 
             per_mode[mode] = {
-                "false_resets_mean": _mean(false_resets),
+                "no_bump_false_resets_mean": _mean(no_bump_false_resets),
+                "no_bump_steady_mean_mm": _mean(no_bump_steady_means),
                 "steady_mean_mm": _mean(steady_means),
+                "post_bump_20_mean_mm": _mean(post_bump_means),
+                "bump_detection_rate_pct": 100.0 * bump_detected_count / seeds,
+                "bump_detection_latency_median": (
+                    _percentile(detection_latencies, 50.0) if detection_latencies else None
+                ),
+                "reset_offsets": reset_offsets_by_seed,
             }
 
         fixed_err = per_mode["fixed"]["steady_mean_mm"]
@@ -785,9 +862,35 @@ def run_noise_autotuning(
                 "fixed_jump_mm": 2.0,
                 "recommended_jump_mm": rec_jump,
                 "fixed_jump_mean": _round(fixed_err, 3),
-                "fixed_jump_false_resets": _round(per_mode["fixed"]["false_resets_mean"], 2),
+                "fixed_jump_false_resets": _round(
+                    per_mode["fixed"]["no_bump_false_resets_mean"], 2
+                ),
                 "tuned_jump_mean": _round(auto_err, 3),
-                "tuned_jump_false_resets": _round(per_mode["auto"]["false_resets_mean"], 2),
+                "tuned_jump_false_resets": _round(per_mode["auto"]["no_bump_false_resets_mean"], 2),
+                "fixed_no_bump_false_resets": _round(
+                    per_mode["fixed"]["no_bump_false_resets_mean"], 2
+                ),
+                "tuned_no_bump_false_resets": _round(
+                    per_mode["auto"]["no_bump_false_resets_mean"], 2
+                ),
+                "fixed_no_bump_mean": _round(per_mode["fixed"]["no_bump_steady_mean_mm"], 3),
+                "tuned_no_bump_mean": _round(per_mode["auto"]["no_bump_steady_mean_mm"], 3),
+                "fixed_post_bump_20_mean": _round(per_mode["fixed"]["post_bump_20_mean_mm"], 3),
+                "tuned_post_bump_20_mean": _round(per_mode["auto"]["post_bump_20_mean_mm"], 3),
+                "fixed_bump_detection_rate_pct": _round(
+                    per_mode["fixed"]["bump_detection_rate_pct"], 1
+                ),
+                "tuned_bump_detection_rate_pct": _round(
+                    per_mode["auto"]["bump_detection_rate_pct"], 1
+                ),
+                "fixed_bump_detection_latency_median": _round_opt(
+                    per_mode["fixed"]["bump_detection_latency_median"], 1
+                ),
+                "tuned_bump_detection_latency_median": _round_opt(
+                    per_mode["auto"]["bump_detection_latency_median"], 1
+                ),
+                "fixed_reset_offsets": per_mode["fixed"]["reset_offsets"],
+                "tuned_reset_offsets": per_mode["auto"]["reset_offsets"],
                 "error_reduction_pct": _round(reduction_pct, 1),
             }
         )
@@ -931,6 +1034,7 @@ def summarize_real_csv(csv_path: Path | str | None) -> dict[str, Any] | None:
     path = Path(csv_path)
     errors: list[float] = []
     uncorrected_errors: list[float] = []
+    accepted_pairs: list[tuple[Point, Point]] = []
 
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
@@ -939,20 +1043,36 @@ def summarize_real_csv(csv_path: Path | str | None) -> dict[str, Any] | None:
             tch_x, tch_y = row.get("touch_x_mm"), row.get("touch_y_mm")
             if not all(v is not None and v.strip() for v in (cmd_x, cmd_y, tch_x, tch_y)):
                 continue
-            cmd = (float(cmd_x), float(cmd_y))  # type: ignore[arg-type]
-            touch = (float(tch_x), float(tch_y))  # type: ignore[arg-type]
+            try:
+                cmd = (float(cmd_x), float(cmd_y))  # type: ignore[arg-type]
+                touch = (float(tch_x), float(tch_y))  # type: ignore[arg-type]
+            except ValueError:
+                continue
+            if not all(math.isfinite(v) for v in (*cmd, *touch)):
+                continue
             raw_err = row.get("error_mm")
             if raw_err is not None and raw_err.strip():
-                err = float(raw_err)
+                try:
+                    err = float(raw_err)
+                except ValueError:
+                    continue
             else:
                 tgt_x, tgt_y = row.get("target_x_mm"), row.get("target_y_mm")
                 if tgt_x is None or tgt_y is None or not (tgt_x.strip() and tgt_y.strip()):
                     continue
-                err = distance(touch, (float(tgt_x), float(tgt_y)))
-            if not math.isfinite(err):
+                try:
+                    tgt = (float(tgt_x), float(tgt_y))
+                except ValueError:
+                    continue
+                if not all(math.isfinite(v) for v in tgt):
+                    continue
+                err = distance(touch, tgt)
+            unc = distance(touch, cmd)
+            if not (math.isfinite(err) and math.isfinite(unc)):
                 continue
             errors.append(err)
-            uncorrected_errors.append(distance(touch, cmd))
+            uncorrected_errors.append(unc)
+            accepted_pairs.append((cmd, touch))
 
     if not errors:
         raise ValueError(f"{path} contains no valid trial rows")
@@ -968,8 +1088,8 @@ def summarize_real_csv(csv_path: Path | str | None) -> dict[str, Any] | None:
     rec_jump: float | None = None
     bumps: list[int] = []
     try:
-        pairs = load_trial_pairs(path)
-        cfg = fit_sim_config(pairs)
+        # Fit the exact accepted rows that populate `errors` so `cfg.bumps` stays aligned.
+        cfg = fit_sim_config(accepted_pairs)
         fitted_noise = _round(cfg.noise_mm, 3)
         rec_jump = _round(recommend_jump_mm(cfg.noise_mm), 1)
         bumps = list(cfg.bumps)
@@ -985,6 +1105,7 @@ def summarize_real_csv(csv_path: Path | str | None) -> dict[str, Any] | None:
         "improvement_pct": _round(improvement_pct, 1),
         "fitted_noise_mm": fitted_noise,
         "recommended_jump_mm": rec_jump,
+        "bump_detector": "pose_fit",
         "bumps": bumps,
         "errors": [_round(e, 3) for e in errors],
     }
@@ -1012,12 +1133,13 @@ def run_all_benchmarks(
 
     return {
         "meta": {
+            "data_source": "benchmark",
             "seeds": seeds,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "elapsed_sec": _round(elapsed, 2),
             "noise_floor_mm": _round(rayleigh_floor, 3),
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 429,
+            "pytest_count": 435,
             "sim_tablet": {
                 "size_px": list(SIZE_PX),
                 "mm_per_px": MM_PER_PX,
