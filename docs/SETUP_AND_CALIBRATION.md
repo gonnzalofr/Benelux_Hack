@@ -13,7 +13,9 @@ it before going on. Steps marked **(PR #32)** or **(proposed)** need code that i
 ## Hardware for the demo
 
 - **Tablet:** iPad (A16) 11-inch, 248.6 x 179.5 x 7 mm, 2360 x 1640 px at 264 ppi, so the screen is
-  about 227 x 158 mm. Set `TABLET_PPI=264` in `.env` (used by the camera board, PR #32).
+  about 227 x 158 mm. `run_tap_bench.py --tapper dobot` defaults to this iPad (`bench.IPAD_11`,
+  264 ppi); set `TABLET_PPI` in `.env` if you use another density (also used by the camera board,
+  PR #32).
 - **Arm:** Dobot Magician with a grounded capacitive stylus in the pen holder ([DOBOT.md](DOBOT.md)).
 - **Cameras:** two Logitech C920s in layout C (`docs/CAMERAS.md`, PR #32).
 
@@ -91,10 +93,10 @@ verify with one short run. `--out` keeps the demo's `results/trials.csv` (opened
 python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --out results/verify.csv
 ```
 
-It taps near the 4 corners of where the tablet is believed to be (`bench_sim.nominal_frame`), one
-ordinary app trial each, fits the frame by least squares, then runs 5 trials. The guess is still
-the 10.1" simulated tablet (1920 x 1200 px, 218 x 136 mm); its corners land on the iPad when it is
-centred as in step 1.
+It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`: iPad (A16)
+11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 19 mm from each edge),
+one ordinary app trial each, fits the frame by least squares, then runs 5 trials. (`--tapper sim`
+keeps the 10.1" simulated tablet.)
 
 Good: each of the 5 taps is under about 1-2 mm. If not, re-check steps 3-4 (stylus grounding,
 tablet height, full screen, finger mode off).
