@@ -1,27 +1,35 @@
 """Shared read-only preflight checks for the Friday demo stack (Dobot / iPad / Jetson / VLM).
 
-Standard library only. Nothing moves, no serial port is opened, and nothing is written to disk.
-Used by `scripts/doctor.py` and `scripts/demo_preflight.py`.
+Standard library only (NumPy just to dry-load the optional neural weights). Nothing moves, no
+serial port is opened, and nothing is written to disk. Used by `scripts/doctor.py`,
+`scripts/demo_preflight.py` and `scripts/morning_setup.py`.
 """
 
 from __future__ import annotations
 
 import http.client
 import importlib.metadata
+import importlib.util
 import io
 import ipaddress
 import json
 import math
+import shutil
+import socket
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from benelux_hack import config
 from benelux_hack.dobot import (
+    DEFAULT_Z_MIN,
     HARD_Z_MIN_RANGE,
     TABLET_Z_RANGE,
     DobotArm,
@@ -35,6 +43,31 @@ MAX_ERROR_BYTES = 4096
 READ_CHUNK_BYTES = 8192
 # Captured at import time so open_http() honors test monkeypatches on urllib.request.urlopen.
 _DEFAULT_URLOPEN = urllib.request.urlopen
+
+DEFAULT_APP_PORT = 5000
+SCREEN_STALE_AFTER_S = 10.0  # page polls /api/screen 4x/s; >10 s means tablet slept or disconnected
+# Full-screen viewports: Safari fullscreen or the Home Screen web app (as in board.py).
+FULLSCREEN_DISPLAYS = ("fullscreen", "standalone")
+WENDY_AGENT_PORT = 50051
+JETSON_CONNECT_TIMEOUT_S = 3.0
+VLM_TUNNEL_PORT = 8090  # GPU VLM SSH tunnel default (docs/GPU_VLM.md)
+CAMERA_VIEW_PORT = 8080  # camera_view.py port that avoids the VLM tunnel (docs/DEMO_SCRIPT.md)
+
+# Tonight's trained NeuralCorrector: NEURAL_WEIGHTS, else results/neural_best.npz.
+DEFAULT_NEURAL_WEIGHTS_NAME = "neural_best.npz"
+SIM_VM = "sim-l4"
+SIM_VM_ZONE = "us-central1-a"
+SIM_VM_RESULTS = "bench/Benelux_Hack/results"
+SIM_VM_BEST_DIR = f"{SIM_VM_RESULTS}/overnight"
+
+# Substrings of USB-serial bridge descriptions the Dobot Magician shows up as (CH340, CH9102,
+# CP210x). A Bluetooth COM port is never the arm; a "USB Serial Device" may be the Jetson console.
+USB_SERIAL_HINTS = ("ch34", "ch910", "cp210", "silicon labs", "wch")
+SERIAL_KIND_LABELS = {
+    "usb-serial": "likely Dobot (USB-serial bridge)",
+    "bluetooth": "Bluetooth, not the arm",
+    "other": "other serial device",
+}
 
 
 @dataclass(frozen=True)
@@ -496,6 +529,7 @@ def check_dobot_connection(
                 "FAIL",
                 f"DOBOT_PORT={dobot_port} is not connected (unplugged, or the port changed)",
             )
+            report_serial_port_hints(rep, present_ports)
         if check_pydobot and package_version("pydobot") is None:
             healthy = False
             rep.report("FAIL", "pydobot not installed: pip install --no-deps pydobot")
@@ -507,6 +541,7 @@ def check_dobot_connection(
         "neither DOBOT_PORT nor DOBOT_URL is set: configure one in .env before hardware runs "
         "(docs/DOBOT.md)",
     )
+    report_serial_port_hints(rep, present_ports)
     return DobotStatus("none", healthy=False)
 
 
@@ -556,6 +591,7 @@ def check_dobot_tablet_z(
         )
         return status.remote_surface_z
 
+    z_floor = DEFAULT_Z_MIN
     if config.get("DOBOT_Z_MIN") is not None:
         try:
             z_floor = dobot_z_min()
@@ -564,12 +600,14 @@ def check_dobot_tablet_z(
             return None
         rep.report("INFO", f"DOBOT_Z_MIN={z_floor:g} mm")
 
-    if config.get("DOBOT_TABLET_Z") is None:
-        rep.report(
-            "FAIL" if require_present else "WARN",
-            "DOBOT_TABLET_Z not set: probe or measure tablet glass height before tapping "
-            "(docs/DOBOT.md)",
-        )
+    missing_msg = (
+        "DOBOT_TABLET_Z not set: probe or measure tablet glass height before tapping "
+        "(docs/DOBOT.md)"
+    )
+    raw_tablet_z = config.get("DOBOT_TABLET_Z")
+    if raw_tablet_z is None:
+        rep.report("FAIL" if require_present else "WARN", missing_msg)
+        report_tablet_z_fix(rep)
         return None
 
     # Reuse the driver's read-only config validation so preflight matches DobotArm.from_config().
@@ -577,15 +615,20 @@ def check_dobot_tablet_z(
         arm = DobotArm.from_config(port="preflight-check")
     except ValueError as error:
         rep.report("FAIL", str(error))
+        tablet_z = finite_number(raw_tablet_z)
+        if tablet_z is not None and tablet_z < z_floor:
+            rep.report(
+                "INFO",
+                f"Cause: DOBOT_TABLET_Z={tablet_z:g} mm is below the z floor {z_floor:g} mm "
+                "(a tall stylus holder puts the glass lower than the default floor)",
+            )
+            report_tablet_z_fix(rep)
         return None
 
     tablet = arm.tablet
     if tablet is None:
-        rep.report(
-            "FAIL" if require_present else "WARN",
-            "DOBOT_TABLET_Z not set: probe or measure tablet glass height before tapping "
-            "(docs/DOBOT.md)",
-        )
+        rep.report("FAIL" if require_present else "WARN", missing_msg)
+        report_tablet_z_fix(rep)
         return None
 
     rep.report(
@@ -624,3 +667,693 @@ def check_vlm_health(rep: Reporter, *, timeout: float = HTTP_TIMEOUT_S) -> None:
         f"(backend={health.get('backend')}, model={health.get('model')}, "
         f"device={health.get('device')})",
     )
+
+
+# -- Serial port and tablet height troubleshooting ---------------------------------------------
+
+
+def classify_serial_port(description: str) -> str:
+    """Return "usb-serial" (CH340 / CH9102 / CP210x: likely the Dobot), "bluetooth" or "other"."""
+    desc = description.lower()
+    if "bluetooth" in desc:
+        return "bluetooth"
+    if any(hint in desc for hint in USB_SERIAL_HINTS):
+        return "usb-serial"
+    return "other"
+
+
+def format_serial_ports(present_ports: dict[str, str]) -> str:
+    """One line listing every port with its kind, e.g. `COM7 (USB-SERIAL CH340) [likely Dobot]`."""
+    if not present_ports:
+        return "none"
+    return ", ".join(
+        f"{device} ({desc}) [{SERIAL_KIND_LABELS[classify_serial_port(desc)]}]"
+        for device, desc in sorted(present_ports.items())
+    )
+
+
+def report_serial_port_hints(rep: Reporter, present_ports: dict[str, str] | None) -> None:
+    """Report the detected serial ports and the exact `.env` line for the likely Dobot port."""
+    if present_ports is None:
+        rep.report("INFO", 'Fix: pip install "pyserial>=3.5" so the serial ports can be listed')
+        return
+    if not present_ports:
+        rep.report(
+            "INFO",
+            "no serial ports detected. Cause: USB cable unplugged, Dobot powered off, or the "
+            "CH340/CP210x driver missing. Fix: plug in the USB cable, switch the Dobot on, re-run",
+        )
+        return
+    rep.report("INFO", f"detected serial ports: {format_serial_ports(present_ports)}")
+    likely = [
+        device
+        for device, desc in sorted(present_ports.items())
+        if classify_serial_port(desc) == "usb-serial"
+    ]
+    if len(likely) == 1:
+        rep.report("INFO", f"Fix: set this line in .env: DOBOT_PORT={likely[0]}")
+    elif likely:
+        rep.report(
+            "INFO",
+            f"Fix: set DOBOT_PORT to one of {', '.join(likely)} in .env (unplug the Dobot and "
+            "re-run: the port that disappears is the arm)",
+        )
+    else:
+        rep.report(
+            "INFO",
+            "Fix: no CH340/CH9102/CP210x port found. Plug in the Dobot's USB cable (a Bluetooth "
+            "COM port is never the arm), re-run, then set DOBOT_PORT=<that port> in .env",
+        )
+
+
+def tablet_z_fix_steps() -> list[str]:
+    """The exact red-dot anchor + probe sequence that measures DOBOT_TABLET_Z (docs/DOBOT.md)."""
+    return [
+        "python scripts/ipad_screen.py centre   (red centre dot on the iPad)",
+        "hold the unlock button, put the stylus ~5 mm above the red dot, release, then: "
+        "python scripts/tablet_probe.py --save-anchor   (read-only, saves the pose)",
+        "python scripts/ipad_screen.py app   (centre mode ignores touches with HTTP 423, so "
+        "switch back before probing)",
+        f"if the saved z is below {DEFAULT_Z_MIN:g} mm (tall pen holder): add DOBOT_Z_MIN=-115 "
+        "to .env",
+        "python scripts/tablet_probe.py --anchor-file   (prints the probe plan; nothing moves)",
+        "python scripts/tablet_probe.py --anchor-file --max-travel 8 --yes   (5-point probe; "
+        "the start is 5 mm above the saved pose)",
+        "copy the printed DOBOT_TABLET_Z=... line into .env",
+    ]
+
+
+def report_tablet_z_fix(rep: Reporter) -> None:
+    for number, step in enumerate(tablet_z_fix_steps(), start=1):
+        rep.report("INFO", f"Fix {number}: {step}")
+
+
+# -- LAN address, iPad URL and the tablet screen ------------------------------------------------
+
+
+def _usable_lan_ip(raw: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    return ip.version == 4 and not (ip.is_loopback or ip.is_link_local or ip.is_unspecified)
+
+
+def detect_lan_ipv4() -> str | None:
+    """Best-effort LAN IPv4 of this laptop (the iPad's route to it), else None.
+
+    Connecting a UDP socket only picks the outgoing interface for the default route; no packet
+    is sent. Link-local addresses (169.254.x, e.g. the Jetson's USB network) are skipped.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))  # TEST-NET-1: follows the default route, never sent
+            candidate = sock.getsockname()[0]
+        if _usable_lan_ip(candidate):
+            return candidate
+    except OSError:
+        pass
+    try:
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        return None
+    return next((addr for addr in addresses if _usable_lan_ip(addr)), None)
+
+
+def app_port() -> int:
+    """APP_PORT (default 5000), the port `app/server.py` listens on for the iPad."""
+    raw = config.get("APP_PORT")
+    if raw is None:
+        return DEFAULT_APP_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        raise ValueError(f"APP_PORT={raw!r} must be an integer") from None
+    if not (1 <= port <= 65535):
+        raise ValueError(f"APP_PORT={port} must be between 1 and 65535")
+    return port
+
+
+def ipad_url(lan_ip: str | None = None, port: int | None = None) -> str:
+    """The URL the iPad opens: `http://<LAN-IP>:<APP_PORT>/` (placeholder if no LAN IP)."""
+    try:
+        resolved_port = app_port() if port is None else port
+    except ValueError:
+        resolved_port = DEFAULT_APP_PORT
+    return f"http://{lan_ip or '<LAN-IP>'}:{resolved_port}/"
+
+
+def port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
+    """True if something accepts TCP connections on `host:port` (connect only, no data sent)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def screen_freshness(
+    shown: dict[str, Any],
+    *,
+    max_age_s: float = SCREEN_STALE_AFTER_S,
+    now: datetime | None = None,
+    url_hint: str = "the tablet page",
+) -> tuple[bool, str | None]:
+    """Return `(is_fresh, failure_reason)` for the iPad's last `/api/screen` report."""
+    raw_at = shown.get("at")
+    if not isinstance(raw_at, str) or not raw_at.strip():
+        return (
+            False,
+            "tablet /api/screen report has no timestamp ('at' missing). "
+            f"Fix: reopen {url_hint} on the iPad and tap once for fullscreen",
+        )
+    try:
+        reported_at = datetime.fromisoformat(raw_at.strip())
+    except ValueError:
+        return (
+            False,
+            f"tablet /api/screen report has invalid timestamp {raw_at!r}. "
+            f"Fix: reopen {url_hint} on the iPad",
+        )
+    if now is None:
+        current = (
+            datetime.now(reported_at.tzinfo) if reported_at.tzinfo is not None else datetime.now()
+        )
+    elif reported_at.tzinfo is not None and now.tzinfo is None:
+        current = now.astimezone(reported_at.tzinfo)
+    elif reported_at.tzinfo is None and now.tzinfo is not None:
+        current = now.replace(tzinfo=None)
+    else:
+        current = now
+    age_s = (current - reported_at).total_seconds()
+    if age_s > max_age_s:
+        return (
+            False,
+            f"tablet screen report is stale ({age_s:.1f} s old, limit {max_age_s:g} s). "
+            "Cause: iPad asleep or locked, Safari tab in the background, or the iPad on another "
+            "Wi-Fi. Fix: wake the iPad (Settings > Display > Auto-Lock: Never), reopen "
+            f"{url_hint} and tap once for fullscreen",
+        )
+    return True, None
+
+
+def check_app_and_screen(
+    rep: Reporter,
+    *,
+    app_url: str | None = None,
+    timeout: float = HTTP_TIMEOUT_S,
+    max_screen_age_s: float = SCREEN_STALE_AFTER_S,
+    now: datetime | None = None,
+    level: str = "FAIL",
+    lan_ip: str | None = None,
+) -> str | None:
+    """Verify `app/server.py` (`/api/current`) and a fresh fullscreen `app` report on `/api/screen`.
+
+    `level` is used for every problem ("FAIL" for the demo gate, "WARN" for the doctor). Each
+    problem names its cause and a one-line fix. Returns the resolved app URL if valid, else None.
+    """
+    try:
+        base_url = resolve_app_url(app_url)
+    except ValueError as error:
+        rep.report("FAIL", str(error))
+        return None
+    url_for_ipad = ipad_url(lan_ip or detect_lan_ipv4())
+
+    try:
+        current = probe_http_json(f"{base_url}/api/current", timeout=timeout)
+    except ProbeError as error:
+        rep.report(
+            level,
+            f"tablet app not reachable at {base_url} ({error}). Fix: python app/server.py, then "
+            f"open {url_for_ipad} on the iPad",
+        )
+        return base_url
+    if "trial_id" not in current:
+        rep.report(level, f"{base_url}/api/current returned unexpected JSON (missing trial_id)")
+        return base_url
+    rep.report(
+        "OK",
+        f"tablet app /api/current OK at {base_url} "
+        f"(trial_id={current.get('trial_id')}, run_id={current.get('run_id')})",
+    )
+
+    try:
+        screen = probe_http_json(f"{base_url}/api/screen", timeout=timeout)
+    except ProbeError as error:
+        rep.report(level, f"tablet app /api/screen failed ({error})")
+        return base_url
+
+    server_mode = screen.get("mode")
+    if server_mode != "app":
+        rep.report(
+            level,
+            f"app server screen mode is {server_mode!r}, expected 'app'. "
+            "Fix: python scripts/ipad_screen.py app",
+        )
+
+    shown = screen.get("shown")
+    if not isinstance(shown, dict):
+        rep.report(
+            level,
+            "no tablet page reported /api/screen yet (shown is null). Cause: the iPad has not "
+            f"opened the app. Fix: open {url_for_ipad} in Safari on the iPad and tap once for "
+            "fullscreen",
+        )
+        return base_url
+
+    shown_mode = shown.get("mode")
+    display = shown.get("display")
+    screen_ok = True
+    if shown_mode != "app":
+        screen_ok = False
+        rep.report(
+            level,
+            f"tablet reports shown.mode={shown_mode!r}, expected 'app'. "
+            "Fix: python scripts/ipad_screen.py app",
+        )
+    if display not in FULLSCREEN_DISPLAYS:
+        screen_ok = False
+        rep.report(
+            level,
+            f"tablet reports shown.display={display!r}, expected 'fullscreen' or 'standalone'. "
+            "Cause: Safari's address bar shifts the viewport ~14 mm. Fix: tap the iPad page once "
+            "for fullscreen (or open it from the Home Screen)",
+        )
+    is_fresh, stale_reason = screen_freshness(
+        shown, max_age_s=max_screen_age_s, now=now, url_hint=url_for_ipad
+    )
+    if not is_fresh and stale_reason is not None:
+        screen_ok = False
+        rep.report(level, stale_reason)
+
+    if screen_ok and server_mode == "app":
+        rep.report(
+            "OK",
+            f"tablet screen OK: mode=app, display={display}, "
+            f"css_px={shown.get('css_px')}, at={shown.get('at')}",
+        )
+
+    srv_ver = screen.get("version")
+    shown_ver = shown.get("version")
+    if (
+        isinstance(srv_ver, int)
+        and not isinstance(srv_ver, bool)
+        and isinstance(shown_ver, int)
+        and not isinstance(shown_ver, bool)
+        and shown_ver < srv_ver
+    ):
+        rep.report("WARN", f"tablet shown.version={shown_ver} lags server version={srv_ver}")
+    return base_url
+
+
+# -- Non-overwriting result paths ----------------------------------------------------------------
+
+
+def display_path(path: Path) -> str:
+    """`path` relative to the repo root with forward slashes (works in PowerShell and bash)."""
+    try:
+        return path.resolve().relative_to(config.REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def run_stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now()).strftime("%Y%m%d_%H%M")
+
+
+def non_overwriting_path(path: Path) -> Path:
+    """`path` if it does not exist yet, else the first free `<stem>_2<suffix>`, `_3`, ..."""
+    if not path.exists():
+        return path
+    for n in range(2, 1000):
+        candidate = path.with_name(f"{path.stem}_{n}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise FileExistsError(f"no free file name next to {path}")
+
+
+def trials_csv_path(mode: str, results_dir: Path, now: datetime | None = None) -> Path:
+    """A fresh `trials_<mode>_<YYYYMMDD_HHMM>.csv` in `results_dir`; never an existing file."""
+    return non_overwriting_path(results_dir / f"trials_{mode}_{run_stamp(now)}.csv")
+
+
+# -- Tonight's trained neural model ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NeuralWeights:
+    path: Path
+    context_len: int
+    step: int | None = None
+    composite_mm: float | None = None
+
+
+def resolve_neural_weights_path(results_dir: Path | None = None) -> tuple[Path, bool]:
+    """Return `(path, from_env)`: NEURAL_WEIGHTS (relative to the repo), else the default file."""
+    raw = config.get("NEURAL_WEIGHTS")
+    if raw is not None:
+        path = Path(raw).expanduser()
+        return (path if path.is_absolute() else config.REPO_ROOT / path), True
+    return (results_dir or config.REPO_ROOT / "results") / DEFAULT_NEURAL_WEIGHTS_NAME, False
+
+
+def neural_fetch_commands(local_path: Path) -> list[str]:
+    """gcloud commands that copy tonight's `best.npz` (+ summary) from sim-l4 to `local_path`."""
+    project = config.get("CLOUDSDK_CORE_PROJECT") or "<PROJECT_ID>"
+    flags = f"--zone={SIM_VM_ZONE} --project={project}"
+    summary_path = local_path.with_name(f"{local_path.stem}_summary.json")
+    return [
+        f"gcloud compute ssh {SIM_VM} {flags} -- ls -t {SIM_VM_RESULTS}/*/best.npz"
+        "   # newest first: use that folder instead of overnight/ if it differs",
+        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best.npz "
+        f"{display_path(local_path)} {flags}",
+        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best_summary.json "
+        f"{display_path(summary_path)} {flags}",
+    ]
+
+
+def _read_weights_summary(weights: Path) -> tuple[dict[str, Any] | None, Path | None, str | None]:
+    """Find `<stem>_summary.json` or `best_summary.json` next to the weights and parse it.
+
+    Returns `(summary, path, error)`; all None when there is no summary file.
+    """
+    for candidate in (
+        weights.with_name(f"{weights.stem}_summary.json"),
+        weights.with_name("best_summary.json"),
+    ):
+        if not candidate.is_file():
+            continue
+        try:
+            return _load_json_object(candidate), candidate, None
+        except (OSError, ValueError) as error:
+            return None, candidate, str(error)
+    return None, None, None
+
+
+def check_neural_weights(
+    rep: Reporter,
+    *,
+    results_dir: Path | None = None,
+    path: Path | None = None,
+) -> NeuralWeights | None:
+    """Dry-load tonight's `.npz` weights (shapes, finite values, one forward pass).
+
+    Problems are WARN with the exact fetch command: the classical `--corrector affine` baseline
+    never needs these weights. Returns the validated weights, else None.
+    """
+    from_env = False
+    if path is None:
+        path, from_env = resolve_neural_weights_path(results_dir)
+    shown = display_path(path)
+    source = f"NEURAL_WEIGHTS={shown}" if from_env else shown
+
+    def report_fetch(problem: str) -> None:
+        rep.report(
+            "WARN",
+            f"{problem}; the classical baseline (--corrector affine) is unaffected. "
+            f"Fix: fetch best.npz from {SIM_VM} (powers off at 09:00):",
+        )
+        for command in neural_fetch_commands(path):
+            rep.report("INFO", f"  {command}")
+
+    if not path.is_file():
+        report_fetch(f"tonight's neural weights not found at {source}")
+        return None
+    if path.suffix.lower() != ".npz":
+        rep.report(
+            "WARN",
+            f"{source} is not a .npz file: only the portable NumPy export is dry-loaded here "
+            "(best.pt needs torch). Fix: point NEURAL_WEIGHTS at best.npz",
+        )
+        return None
+    try:
+        from benelux_hack.neural_corrector import NeuralCorrector
+
+        corrector = NeuralCorrector.from_npz(path)
+        corrector.command(corrector.centre)  # one forward pass on an empty context
+    except ImportError as error:
+        rep.report("WARN", f"cannot dry-load {source} ({error}). Fix: pip install numpy")
+        return None
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as error:
+        report_fetch(
+            f"{source} failed to load ({type(error).__name__}: {error}). Cause: corrupt or "
+            "partial copy, or an incompatible export"
+        )
+        return None
+
+    summary, summary_path, summary_error = _read_weights_summary(path)
+    step: int | None = None
+    composite: float | None = None
+    if summary_error is not None and summary_path is not None:
+        rep.report("WARN", f"{display_path(summary_path)} is unreadable ({summary_error})")
+    elif summary is not None:
+        raw_step = summary.get("step")
+        step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+        composite = finite_number(summary.get("composite_mean_mm"))
+    details = [f"context_len={corrector.context_len}", f"{path.stat().st_size / 1024:.0f} KB"]
+    if step is not None:
+        details.append(f"step={step}")
+    if composite is not None:
+        details.append(f"sim composite mean={composite:.3f} mm")
+    rep.report("OK", f"neural weights load: {source} ({', '.join(details)})")
+    if summary is None and summary_error is None:
+        rep.report(
+            "INFO",
+            f"no {path.stem}_summary.json or best_summary.json next to {shown} "
+            "(training step and sim score unknown)",
+        )
+    return NeuralWeights(
+        path=path, context_len=corrector.context_len, step=step, composite_mm=composite
+    )
+
+
+# -- Cameras and the Jetson ----------------------------------------------------------------------
+
+
+def module_available(name: str) -> bool:
+    """True if `name` can be imported (checked without importing it)."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _load_json_object(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _check_camera_specs(rep: Reporter) -> list[str]:
+    """Validate CAMERAS; return the valid specs (webcam indices or `wendy:` specs)."""
+    from benelux_hack.wendy_camera import is_wendy_spec, parse_spec
+
+    raw = config.get("CAMERAS")
+    if raw is None:
+        rep.report(
+            "INFO",
+            "CAMERAS not set (optional for the tap bench). For the C920s on the Jetson set "
+            "CAMERAS=wendy:0,wendy:1 in .env (list them: python scripts/camera_calibrate.py list)",
+        )
+        return []
+    valid: list[str] = []
+    bad: list[str] = []
+    for part in (p.strip() for p in raw.split(",")):
+        if not part:
+            continue
+        if is_wendy_spec(part):
+            try:
+                parse_spec(part)
+            except ValueError:
+                bad.append(part)
+                continue
+        elif not (part.isascii() and part.isdigit()):
+            bad.append(part)
+            continue
+        valid.append(part)
+    if bad:
+        rep.report(
+            "WARN",
+            f"CAMERAS={raw} has invalid entries {bad}. Fix: webcam indices (1,2) or Jetson "
+            "cameras (wendy:0,wendy:1); list them with python scripts/camera_calibrate.py list",
+        )
+    if valid:
+        on_jetson = sum(1 for spec in valid if is_wendy_spec(spec))
+        rep.report(
+            "OK",
+            f"CAMERAS={','.join(valid)} ({on_jetson} on the Jetson, "
+            f"{len(valid) - on_jetson} on this laptop)",
+        )
+    return valid
+
+
+def _check_port_collisions(rep: Reporter, *, timeout: float) -> None:
+    """Spot a non-VLM program on the VLM tunnel's port (camera_view.py used to default to it)."""
+    if port_listening(VLM_TUNNEL_PORT):
+        try:
+            health = probe_http_json(f"http://127.0.0.1:{VLM_TUNNEL_PORT}/health", timeout=timeout)
+        except ProbeError:
+            health = None
+        if health is not None and ("model" in health or "backend" in health):
+            rep.report(
+                "INFO",
+                f"port {VLM_TUNNEL_PORT} is the VLM tunnel: run camera_view.py with "
+                f"--port {CAMERA_VIEW_PORT} so they do not collide",
+            )
+        else:
+            rep.report(
+                "WARN",
+                f"port {VLM_TUNNEL_PORT} is taken by something that is not the VLM server. "
+                "Cause: camera_view.py on 8090 blocks the VLM tunnel. Fix: stop it "
+                f"(netstat -ano | findstr {VLM_TUNNEL_PORT}) and restart it with "
+                f"--port {CAMERA_VIEW_PORT}",
+            )
+    if port_listening(CAMERA_VIEW_PORT):
+        rep.report(
+            "INFO",
+            f"port {CAMERA_VIEW_PORT} is in use (camera_view.py?): only one program may stream "
+            "the Jetson cameras at a time; stop it before camera_calibrate.py or camera_latency.py",
+        )
+
+
+def _check_board_json(rep: Reporter, results_dir: Path, missing_level: str) -> None:
+    from benelux_hack.board import spec_from_record, viewport_problem
+
+    board_path = results_dir / "board.json"
+    if not board_path.is_file():
+        rep.report(
+            missing_level,
+            f"board.json not found in {display_path(results_dir)} (camera calibration board). "
+            "Fix: with the iPad page open, python scripts/ipad_screen.py board, then "
+            "python scripts/ipad_screen.py app",
+        )
+        return
+    try:
+        data = _load_json_object(board_path)
+        spec = spec_from_record(data)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        rep.report(
+            "WARN",
+            f"board.json is unreadable or invalid ({error}). Fix: python scripts/ipad_screen.py "
+            "board to save it again",
+        )
+        return
+    problem = viewport_problem(data)
+    if problem is not None:
+        rep.report("WARN", f"board.json: {problem}")
+        return
+    rep.report(
+        "OK",
+        f"board.json: {spec.screen_px[0]}x{spec.screen_px[1]} px, square {spec.square_mm:.2f} mm, "
+        "full screen",
+    )
+
+
+def check_camera_frame(rep: Reporter, results_dir: Path) -> None:
+    """Optional `results/camera_frame.json` (camera to tablet frame): a readable JSON object."""
+    frame_path = results_dir / "camera_frame.json"
+    if not frame_path.is_file():
+        rep.report("INFO", "camera_frame.json not found (optional camera to tablet frame)")
+        return
+    try:
+        data = _load_json_object(frame_path)
+    except (OSError, ValueError) as error:
+        rep.report(
+            "WARN",
+            f"camera_frame.json is unreadable or invalid JSON ({error}). Fix: redo the camera "
+            "calibration (docs/CAMERAS.md) or move the file aside",
+        )
+        return
+    stamp = data.get("saved_at") or data.get("timestamp")
+    suffix = f", at {stamp}" if stamp else ""
+    rep.report("OK", f"camera_frame.json: keys={sorted(data)[:6]}{suffix}")
+
+
+def check_cameras_and_jetson(
+    rep: Reporter,
+    *,
+    results_dir: Path | None = None,
+    timeout: float = HTTP_TIMEOUT_S,
+    include_camera_frame: bool = True,
+) -> None:
+    """Cameras and Jetson: CAMERAS, cv2, PyAV, wendy CLI, WENDY_DEVICE, ports, board.json.
+
+    Never FAILs (cameras are optional for the tap bench); every problem names a cause and a fix.
+    """
+    from benelux_hack.wendy_camera import is_wendy_spec, spec_slug
+
+    results = results_dir or config.REPO_ROOT / "results"
+    cams = _check_camera_specs(rep)
+    jetson_cams = [spec for spec in cams if is_wendy_spec(spec)]
+    cam_level = "WARN" if cams else "INFO"
+    jetson_level = "WARN" if jetson_cams else "INFO"
+
+    if module_available("cv2"):
+        rep.report("OK", "OpenCV (cv2) importable")
+    else:
+        rep.report(cam_level, "OpenCV (cv2) missing. Fix: pip install opencv-python")
+    av_ver = package_version("av")
+    if av_ver is not None:
+        rep.report("OK", f"PyAV {av_ver} (Jetson cameras, low latency)")
+    else:
+        rep.report(
+            "WARN" if jetson_cams or config.get("WENDY_DEVICE") else "INFO",
+            "PyAV missing. Fix: pip install av (Jetson cameras lag ~0.2 s more without it)",
+        )
+
+    if shutil.which("wendy"):
+        rep.report("OK", "wendy CLI on PATH")
+    else:
+        rep.report(
+            jetson_level,
+            "wendy CLI not on PATH (needed for wendy:N cameras and Jetson deploys). "
+            "Fix: install it (docs/JETSON.md) and open a new terminal",
+        )
+
+    host = config.get("WENDY_DEVICE")
+    if host is None:
+        if jetson_cams:
+            rep.report(
+                "WARN",
+                "CAMERAS uses wendy:N but WENDY_DEVICE is not set. Fix: run `wendy device list` "
+                "and set WENDY_DEVICE=<hostname> in .env",
+            )
+        else:
+            rep.report("INFO", "WENDY_DEVICE not set (only needed for Jetson / WendyOS)")
+    elif port_listening(WENDY_AGENT_PORT, host=host, timeout=JETSON_CONNECT_TIMEOUT_S):
+        rep.report("OK", f"Jetson agent reachable at {host}")
+    else:
+        rep.report(
+            "WARN",
+            f"Jetson {host} not reachable on port {WENDY_AGENT_PORT}. Cause: USB-C cable "
+            "unplugged, the Jetson still booting (~1 min), or laptop and Jetson on different "
+            "networks. Fix: reseat the USB cable, wait, then `wendy device list` (or "
+            "`wendy discover`) and update WENDY_DEVICE",
+        )
+
+    if jetson_cams:
+        rep.report(
+            "INFO",
+            "one camera consumer at a time: stop camera_view.py before camera_calibrate.py or "
+            "camera_latency.py (a second reader of a Jetson camera gets no frames)",
+        )
+    _check_port_collisions(rep, timeout=timeout)
+
+    _check_board_json(rep, results, cam_level)
+    if cams:
+        missing = [
+            spec
+            for spec in cams
+            if not (results / "cameras" / f"cam{spec_slug(spec)}_pose.json").is_file()
+        ]
+        if missing:
+            rep.report(
+                "INFO",
+                f"no saved camera pose for {', '.join(missing)}. "
+                f"Fix: python scripts/camera_calibrate.py pose --cam {missing[0]}",
+            )
+        else:
+            rep.report("OK", f"camera poses saved for {', '.join(cams)}")
+    if include_camera_frame:
+        check_camera_frame(rep, results)

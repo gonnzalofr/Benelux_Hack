@@ -29,6 +29,15 @@ def load_preflight():
     return module
 
 
+def _write_tiny_npz(path: Path) -> Path:
+    from benelux_hack.neural_corrector import NumpyTransformerWeights
+
+    NumpyTransformerWeights.random_init(
+        d_model=8, nhead=2, num_layers=1, d_ff=16, context_len=4, seed=3
+    ).save_npz(path)
+    return path
+
+
 def _fresh_timestamp(offset_s: float = 0.0) -> str:
     return (datetime.now().astimezone() - timedelta(seconds=offset_s)).isoformat(
         timespec="milliseconds"
@@ -107,6 +116,8 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
     results_dir.mkdir()
     _write_level_json(results_dir / "tablet_level.json", z=-52.3, tilt=0.22)
     _write_anchor_json(results_dir / "tablet_anchor.json", z=-52.2, tilt=0.18)
+    weights = _write_tiny_npz(results_dir / "neural_best.npz")
+    weights_before = weights.read_bytes()
 
     app_srv, app_url, app_methods = _start_json_server(
         {
@@ -172,6 +183,17 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
         assert expected_sim in out
         assert "--calibrate --yes" not in out
         assert "http://127.0.0.1:8055/?bump=2.5" in out
+        # Tonight's weights dry-load, so both the affine baseline and the neural run are printed,
+        # each into its own timestamped CSV.
+        assert "OK    neural weights load" in out
+        assert "--corrector neural --weights" in out and "neural_best.npz" in out
+        assert "trials_affine_" in out and "trials_neural_" in out
+        assert weights.read_bytes() == weights_before
+        assert sorted(p.name for p in results_dir.iterdir()) == [
+            "neural_best.npz",
+            "tablet_anchor.json",
+            "tablet_level.json",
+        ]
         # Strictly read-only: only GET requests were ever sent.
         assert all(m == "GET" for m, _ in app_methods + dobot_methods + vlm_methods)
     finally:
@@ -514,3 +536,129 @@ def test_format_demo_commands_distinguishes_live_sim_backup_and_quotes_ipv6_for_
     )
     assert '--server "http://[::1]:5000"' in ipv6_text
     assert "'http://[::1]:5000'" not in ipv6_text
+
+
+def test_format_demo_commands_prints_affine_and_neural_with_non_overwriting_csvs(tmp_path):
+    preflight_mod = load_preflight()
+    weights = _write_tiny_npz(tmp_path / "neural_best.npz")
+    neural = preflight_mod.NeuralWeights(path=weights, context_len=4)
+    now = datetime(2026, 12, 4, 9, 10)
+    (tmp_path / "trials_affine_20261204_0910.csv").write_text("earlier run", encoding="utf-8")
+
+    text = preflight_mod.format_demo_commands(
+        trials=100, chart_port=8050, neural=neural, results_dir=tmp_path, now=now
+    )
+    assert "--corrector affine --jump-mm 2 --trials 100 --calibrate --out " in text
+    assert "trials_affine_20261204_0910_2.csv" in text  # the earlier run is never overwritten
+    assert "--csv " in text and text.count("trials_affine_20261204_0910_2.csv") == 2
+    assert "--corrector neural --weights " in text and "neural_best.npz" in text
+    assert "trials_neural_20261204_0910.csv" in text
+    assert "trials_sim_20261204_0910.csv" in text
+    commands = [line for line in text.splitlines() if line.strip().startswith("python ")]
+    assert len(commands) == 5
+    assert not any("--yes" in line for line in commands)
+    assert (tmp_path / "trials_affine_20261204_0910.csv").read_text(encoding="utf-8") == (
+        "earlier run"
+    )
+
+    without = preflight_mod.format_demo_commands(results_dir=tmp_path, now=now)
+    assert "--corrector neural" not in without
+    assert "Neural corrector skipped" in without
+    assert "--corrector affine" in without
+
+
+def test_preflight_accepts_standalone_home_screen_display():
+    preflight = load_preflight()
+    app_srv, app_url, _ = _start_json_server(
+        {
+            "/api/current": (200, {"trial_id": 0, "run_id": "r1"}),
+            "/api/screen": (
+                200,
+                {
+                    "mode": "app",
+                    "version": 1,
+                    "shown": {
+                        "version": 1,
+                        "mode": "app",
+                        "display": "standalone",
+                        "at": _fresh_timestamp(),
+                    },
+                },
+            ),
+        }
+    )
+    try:
+        rep = preflight.Reporter(quiet=True)
+        preflight.check_app_and_screen(rep, app_url=app_url, timeout=2.0)
+        assert rep.failures == 0, rep.results
+        assert any("display=standalone" in r.message for r in rep.results if r.level == "OK")
+    finally:
+        app_srv.shutdown()
+        app_srv.server_close()
+
+
+def test_preflight_screen_failures_name_ipad_url_and_fix(monkeypatch):
+    preflight = load_preflight()
+    monkeypatch.setattr(preflight.preflight, "detect_lan_ipv4", lambda: "10.9.8.7")
+    app_srv, app_url, _ = _start_json_server(
+        {
+            "/api/current": (200, {"trial_id": 0, "run_id": "r1"}),
+            "/api/screen": (
+                200,
+                {
+                    "mode": "app",
+                    "version": 1,
+                    "shown": {
+                        "version": 1,
+                        "mode": "app",
+                        "display": "browser",
+                        "at": _fresh_timestamp(offset_s=30.0),
+                    },
+                },
+            ),
+        }
+    )
+    try:
+        rep = preflight.Reporter(quiet=True)
+        preflight.check_app_and_screen(rep, app_url=app_url, timeout=2.0)
+        fails = " | ".join(r.message for r in rep.results if r.level == "FAIL")
+        assert "shown.display='browser'" in fails and "tap the iPad page once" in fails
+        assert "stale" in fails and "http://10.9.8.7:5000/" in fails
+    finally:
+        app_srv.shutdown()
+        app_srv.server_close()
+
+
+def test_anchor_far_off_axis_warns_about_calibrate_reach(tmp_path):
+    preflight = load_preflight()
+    (tmp_path / "tablet_anchor.json").write_text(
+        json.dumps({"centre": {"x": 220.0, "y": -38.9, "z": -100.0}}), encoding="utf-8"
+    )
+    rep = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep, tmp_path)
+    warns = [r.message for r in rep.results if r.level == "WARN"]
+    assert any("y=-38.9 mm" in m and "310 mm reach" in m for m in warns)
+
+    (tmp_path / "tablet_anchor.json").write_text(
+        json.dumps({"centre": {"x": 220.0, "y": 4.0, "z": -100.0}}), encoding="utf-8"
+    )
+    rep_ok = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep_ok, tmp_path)
+    assert not any("reach" in r.message for r in rep_ok.results)
+
+
+def test_unset_dobot_port_lists_detected_ports_and_env_line(tmp_path, monkeypatch):
+    preflight = load_preflight()
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: None)
+    monkeypatch.setattr(
+        preflight.preflight,
+        "list_serial_ports",
+        lambda: {"FAKE_USB": "USB-Enhanced-SERIAL CH9102", "FAKE_BT": "Bluetooth link"},
+    )
+    rep = preflight.Reporter(quiet=True)
+    assert preflight.check_env_and_dobot(rep) is None
+    messages = [r.message for r in rep.results]
+    assert any("neither DOBOT_PORT nor DOBOT_URL" in m for m in messages)
+    assert "Fix: set this line in .env: DOBOT_PORT=FAKE_USB" in messages
+    assert any("Fix 2:" in m and "--save-anchor" in m for m in messages)

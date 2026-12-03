@@ -345,3 +345,17 @@ def test_one_noisy_tap_does_not_split_the_log():
     command, touch = pairs[15]
     pairs[15] = (command, (touch[0] + 5.0, touch[1]))  # a single outlier
     assert fit_sim_config(pairs).bumps == ()
+
+
+def test_bench_fit_cli_prints_fit_and_fails_cleanly(tmp_path, capsys):
+    from benelux_hack import bench_fit
+
+    csv_path = tmp_path / "trials_affine_20261204_0915.csv"
+    _write_sim_csv(csv_path, SimTablet(seed=4, noise_mm=0.1), n_trials=30)
+
+    assert bench_fit.main([str(csv_path)]) == 0
+    fit = json.loads(capsys.readouterr().out)
+    assert fit["n_trials"] == 30 and fit["recommended_jump_mm"] >= 2.0
+
+    assert bench_fit.main([str(tmp_path / "missing.csv")]) == 1
+    assert "error:" in capsys.readouterr().err

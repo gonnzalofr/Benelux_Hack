@@ -5,8 +5,11 @@
 
 Default mode NEVER moves the arm, NEVER opens a serial port, and NEVER modifies results/. It
 checks `.env` / Dobot config, `results/tablet_level.json` & `results/tablet_anchor.json`, the
-tablet app (`/api/current` and `/api/screen` fresh fullscreen/app state), optional `DOBOT_URL` and
-`VLM_URL` health endpoints, and prints ready-to-paste Friday Demo v1 commands.
+tablet app (`/api/current` and `/api/screen` fresh fullscreen/app state), cameras and the Jetson,
+tonight's neural weights (NEURAL_WEIGHTS or `results/neural_best.npz`, dry-loaded), optional
+`DOBOT_URL` and `VLM_URL` health endpoints, and prints ready-to-paste Friday Demo v1 commands: the
+safe `--corrector affine` baseline and, when the weights load, the `--corrector neural` run, each
+writing its own timestamped `results/trials_<mode>_<YYYYMMDD_HHMM>.csv`.
 
 `--rehearse` starts `app/server.py` on an ephemeral localhost port in a temp dir, runs
 `scripts/run_tap_bench.py --tapper sim --corrector affine --trials 25 --bump-at 15`, verifies
@@ -39,20 +42,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config, preflight  # noqa: E402
 from benelux_hack.preflight import (  # noqa: E402
     HTTP_TIMEOUT_S,
+    NeuralWeights,
     ProbeError,
     Reporter,
+    check_app_and_screen,
+    check_cameras_and_jetson,
     check_dobot_connection,
     check_dobot_tablet_z,
+    check_neural_weights,
     check_vlm_health,
+    display_path,
     finite_number,
-    resolve_app_url,
+    trials_csv_path,
 )
 from benelux_hack.tablet_probe import RESIDUAL_WARN_MM, TILT_WARN_DEG  # noqa: E402
 
 DEFAULT_CHART_PORT = 8050
 DEFAULT_JUMP_MM = 2.0
 DEFAULT_DEMO_TRIALS = 40
-SCREEN_STALE_AFTER_S = 10.0  # page polls /api/screen 4x/s; >10 s means tablet slept or disconnected
 TRIAL_ERROR_TOL_MM = 0.005  # TrialLog rounds coordinates and error_mm to 0.001 mm
 REHEARSE_TRIALS = 25
 REHEARSE_BUMP_AT = 15
@@ -61,6 +68,8 @@ REHEARSE_PRE_BUMP_MAX_MM = 1.0
 REHEARSE_BUMP_PEAK_MIN_MM = 1.5
 REHEARSE_POST_BUMP_MAX_MM = 1.2
 Z_MISMATCH_WARN_MM = 0.5
+# Thursday's anchor at y=-38.9 mm put a --calibrate corner at 314.8 mm, past the 310 mm reach.
+ANCHOR_Y_WARN_MM = 15.0
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_SERVER_PATH = REPO_ROOT / "app" / "server.py"
@@ -104,11 +113,8 @@ def check_env_and_dobot(
     else:
         rep.report("WARN", f".env not found at {config.ENV_FILE} (reading env vars only)")
 
-    present_ports = (
-        preflight.list_serial_ports()
-        if config.get("DOBOT_PORT") and not config.get("DOBOT_URL")
-        else None
-    )
+    # List ports for the local arm, also when DOBOT_PORT is unset, so the fix names the port.
+    present_ports = None if config.get("DOBOT_URL") else preflight.list_serial_ports()
     status = check_dobot_connection(
         rep,
         present_ports,
@@ -273,6 +279,14 @@ def check_calibration_files(
                 parts.append(f"tilt={tilt:.2f} deg")
             if xy is not None:
                 parts.append(f"xy=({xy[0]:.1f}, {xy[1]:.1f}) mm")
+                if abs(xy[1]) > ANCHOR_Y_WARN_MM:
+                    rep.report(
+                        "WARN",
+                        f"tablet centre y={xy[1]:.1f} mm is more than {ANCHOR_Y_WARN_MM:g} mm off "
+                        "the arm's x axis: the --calibrate corners can pass the 310 mm reach "
+                        "(WorkspaceError). Fix: slide the iPad to centre near (220, 0) and "
+                        "re-save the anchor",
+                    )
             if stamp:
                 parts.append(f"at {stamp}")
             summary = ", ".join(parts) or f"keys={sorted(record)}"
@@ -290,145 +304,6 @@ def check_calibration_files(
                     f"active tablet z ({active_tablet_z:.2f} mm) differs from tablet_anchor.json "
                     f"({anchor_z:.2f} mm) by {abs(active_tablet_z - anchor_z):.2f} mm",
                 )
-
-
-def _check_screen_freshness(
-    shown: dict[str, Any],
-    *,
-    max_age_s: float = SCREEN_STALE_AFTER_S,
-    now: datetime | None = None,
-) -> tuple[bool, str | None]:
-    """Return `(is_fresh, failure_reason)` for `shown['at']`."""
-    raw_at = shown.get("at")
-    if not isinstance(raw_at, str) or not raw_at.strip():
-        return (
-            False,
-            "tablet /api/screen report has no timestamp ('at' missing); "
-            "reopen the tablet page on the iPad and tap for fullscreen",
-        )
-    try:
-        reported_at = datetime.fromisoformat(raw_at.strip())
-    except ValueError:
-        return (
-            False,
-            f"tablet /api/screen report has invalid timestamp {raw_at!r}; "
-            "reopen the tablet page on the iPad",
-        )
-    if now is None:
-        current = (
-            datetime.now(reported_at.tzinfo) if reported_at.tzinfo is not None else datetime.now()
-        )
-    elif reported_at.tzinfo is not None and now.tzinfo is None:
-        current = now.astimezone(reported_at.tzinfo)
-    elif reported_at.tzinfo is None and now.tzinfo is not None:
-        current = now.replace(tzinfo=None)
-    else:
-        current = now
-    age_s = (current - reported_at).total_seconds()
-    if age_s > max_age_s:
-        return (
-            False,
-            f"tablet screen report is stale ({age_s:.1f} s old, limit {max_age_s:g} s) — "
-            "the iPad may have slept or disconnected; reopen the tablet page and tap for "
-            "fullscreen",
-        )
-    return True, None
-
-
-def check_app_and_screen(
-    rep: Reporter,
-    *,
-    app_url: str | None = None,
-    timeout: float = HTTP_TIMEOUT_S,
-    max_screen_age_s: float = SCREEN_STALE_AFTER_S,
-    now: datetime | None = None,
-) -> str | None:
-    """Verify app server `/api/current` and a recent fullscreen `app` report on `/api/screen`.
-
-    Returns the resolved app URL if valid, else None.
-    """
-    try:
-        base_url = resolve_app_url(app_url)
-    except ValueError as error:
-        rep.report("FAIL", str(error))
-        return None
-
-    try:
-        current = preflight.probe_http_json(f"{base_url}/api/current", timeout=timeout)
-    except ProbeError as error:
-        rep.report(
-            "FAIL",
-            f"tablet app unreachable at {base_url} ({error}) — start with `python app/server.py`",
-        )
-        return base_url
-    if "trial_id" not in current:
-        rep.report("FAIL", f"{base_url}/api/current returned unexpected JSON (missing trial_id)")
-        return base_url
-    rep.report(
-        "OK",
-        f"tablet app /api/current OK at {base_url} "
-        f"(trial_id={current.get('trial_id')}, run_id={current.get('run_id')})",
-    )
-
-    try:
-        screen = preflight.probe_http_json(f"{base_url}/api/screen", timeout=timeout)
-    except ProbeError as error:
-        rep.report("FAIL", f"tablet app /api/screen failed ({error})")
-        return base_url
-
-    server_mode = screen.get("mode")
-    if server_mode != "app":
-        rep.report(
-            "FAIL",
-            f"app server screen mode is {server_mode!r}, expected 'app' "
-            "(run: python scripts/ipad_screen.py app)",
-        )
-
-    shown = screen.get("shown")
-    if not isinstance(shown, dict):
-        rep.report(
-            "FAIL",
-            "no tablet page reported /api/screen yet (shown is null): open the app URL on the "
-            "iPad and tap once to enter fullscreen",
-        )
-        return base_url
-
-    shown_mode = shown.get("mode")
-    display = shown.get("display")
-    screen_ok = True
-    if shown_mode != "app":
-        screen_ok = False
-        rep.report("FAIL", f"tablet reports shown.mode={shown_mode!r}, expected 'app'")
-    if display != "fullscreen":
-        screen_ok = False
-        rep.report(
-            "FAIL",
-            f"tablet reports shown.display={display!r}, expected 'fullscreen' "
-            "(tap the iPad page once for fullscreen)",
-        )
-    is_fresh, stale_reason = _check_screen_freshness(shown, max_age_s=max_screen_age_s, now=now)
-    if not is_fresh and stale_reason is not None:
-        screen_ok = False
-        rep.report("FAIL", stale_reason)
-
-    if screen_ok and server_mode == "app":
-        rep.report(
-            "OK",
-            f"tablet screen OK: mode=app, display=fullscreen, "
-            f"css_px={shown.get('css_px')}, at={shown.get('at')}",
-        )
-
-    srv_ver = screen.get("version")
-    shown_ver = shown.get("version")
-    if (
-        isinstance(srv_ver, int)
-        and not isinstance(srv_ver, bool)
-        and isinstance(shown_ver, int)
-        and not isinstance(shown_ver, bool)
-        and shown_ver < srv_ver
-    ):
-        rep.report("WARN", f"tablet shown.version={shown_ver} lags server version={srv_ver}")
-    return base_url
 
 
 def _quote_shell_arg(value: str, *, windows: bool | None = None) -> str:
@@ -451,31 +326,57 @@ def format_demo_commands(
     trials: int = DEFAULT_DEMO_TRIALS,
     chart_port: int | None = None,
     server_url: str | None = None,
+    neural: NeuralWeights | None = None,
+    results_dir: Path | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Return ready-to-paste Friday Demo v1 commands (matching --jump-mm, ?bump=, and --server).
 
-    Omits `--yes` on the real-arm command so `run_tap_bench.py` still prints its safety checklist
-    until the operator explicitly confirms motion.
+    Each run writes its own `trials_<mode>_<YYYYMMDD_HHMM>.csv` so no earlier run is overwritten.
+    The neural command is printed only when `neural` (dry-loaded weights) is given. Omits `--yes`
+    on real-arm commands so `run_tap_bench.py` still prints its safety checklist until the
+    operator explicitly confirms motion.
     """
     port = _chart_port() if chart_port is None else chart_port
+    results = results_dir or (config.REPO_ROOT / "results")
     jump = f"{jump_mm:g}"
     server_flag = f" --server {_quote_shell_arg(server_url)}" if server_url else ""
+
+    def trials_csv(mode: str) -> str:
+        return _quote_shell_arg(display_path(trials_csv_path(mode, results, now)))
+
+    affine_csv = trials_csv("affine")
     lines = [
         f"Friday Demo v1 commands (--corrector affine, matching --jump-mm {jump} & ?bump={jump}):",
         "  1. Tablet app (if not running):",
         "     python app/server.py",
-        "  2. Live chart (open in browser / projector):",
-        f"     python scripts/live_chart.py --port {port}",
+        "  2. Live chart on the run's CSV (open in browser / projector):",
+        f"     python scripts/live_chart.py --port {port} --csv {affine_csv}",
         f"     URL: http://127.0.0.1:{port}/?bump={jump}",
-        "  3. Live Dobot demo run (dry-run checklist first; add --yes only after confirming",
-        "     approach check, clear workspace, and iPad fullscreen with finger mode off):",
+        "  3. Live Dobot demo run, safe baseline (dry-run checklist first; add --yes only",
+        "     after confirming approach check, clear workspace, and iPad fullscreen with finger",
+        "     mode off):",
         f"     python scripts/run_tap_bench.py --tapper dobot --corrector affine "
-        f"--jump-mm {jump} --trials {trials} --calibrate{server_flag}",
-        "  4. Sim backup on the tablet app (zero hardware; advances app trials, appends to",
-        "     results/taps.csv, and overwrites results/trials.csv — use",
-        "     `python scripts/demo_preflight.py --rehearse` to preserve live results):",
+        f"--jump-mm {jump} --trials {trials} --calibrate{server_flag} --out {affine_csv}",
+    ]
+    if neural is not None:
+        weights = _quote_shell_arg(display_path(neural.path))
+        lines += [
+            "  3b. Tonight's neural corrector (same checklist; restart the chart on its CSV):",
+            f"     python scripts/run_tap_bench.py --tapper dobot --corrector neural "
+            f"--weights {weights} --trials {trials} --calibrate{server_flag} "
+            f"--out {trials_csv('neural')}",
+        ]
+    else:
+        lines.append(
+            "  3b. Neural corrector skipped: no valid weights (see the WARN above to fetch them)."
+        )
+    lines += [
+        "  4. Sim backup on the tablet app (zero hardware; advances app trials and appends to",
+        "     results/taps.csv; its own trials CSV leaves results/trials.csv untouched; use",
+        "     `python scripts/demo_preflight.py --rehearse` for a fully offline check):",
         f"     python scripts/run_tap_bench.py --tapper sim --corrector affine "
-        f"--jump-mm {jump} --trials 60 --bump-at 30{server_flag}",
+        f"--jump-mm {jump} --trials 60 --bump-at 30{server_flag} --out {trials_csv('sim')}",
     ]
     return "\n".join(lines)
 
@@ -486,17 +387,17 @@ def run_preflight(
     results_dir: Path | None = None,
     timeout: float = HTTP_TIMEOUT_S,
     quiet: bool = False,
-) -> tuple[Reporter, str | None]:
+) -> tuple[Reporter, str | None, NeuralWeights | None]:
+    """Run every read-only check; return the reporter, the app URL and the loaded weights."""
     rep = Reporter(quiet=quiet)
+    results = results_dir or (config.REPO_ROOT / "results")
     active_z = check_env_and_dobot(rep, timeout=timeout)
-    check_calibration_files(
-        rep,
-        results_dir or (config.REPO_ROOT / "results"),
-        active_tablet_z=active_z,
-    )
+    check_calibration_files(rep, results, active_tablet_z=active_z)
     resolved_app = check_app_and_screen(rep, app_url=app_url, timeout=timeout)
+    check_cameras_and_jetson(rep, results_dir=results, timeout=timeout)
+    neural = check_neural_weights(rep, results_dir=results)
     check_vlm_health(rep, timeout=timeout)
-    return rep, resolved_app
+    return rep, resolved_app, neural
 
 
 # -- Offline rehearsal mode (--rehearse) -------------------------------------------------------
@@ -898,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.rehearse:
         return run_rehearsal(jump_mm=args.jump_mm)
 
-    rep, resolved_app = run_preflight(
+    rep, resolved_app, neural = run_preflight(
         app_url=args.app_url,
         results_dir=args.results_dir,
         timeout=args.timeout,
@@ -909,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
             jump_mm=args.jump_mm,
             trials=args.trials,
             server_url=resolved_app,
+            neural=neural,
+            results_dir=args.results_dir,
         )
     )
     if not rep.failures:
