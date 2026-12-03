@@ -269,7 +269,7 @@ let csvText = null; // the tap log as last read, to redraw only when it changed
 let ids = [];    // trial_id per tap, to look each one up in the tablet app's log
 let times = [];  // when each tap was logged (Unix seconds), to check that lookup
 let tapsText = null; // the tablet app's log as last read
-let tablet = new Map(); // trial_id -> {object, angle, target, touch, aspect} from the tablet app
+let tablet = new Map(); // trial_id -> [{object, angle, target, touch, aspect, at}] from tablet app
 let pictures = {}; // object name -> picture file name, from the app's objects.json
 
 function parseCsv(text) {
@@ -300,7 +300,7 @@ function parseCsv(text) {
 }
 
 // The tablet app's log: one row per saved touch. The app appends across runs and a restarted app
-// counts trial_id from 1 again, so a later row for the same trial_id wins (it is the newest run).
+// counts trial_id from 1 again, so we keep every row per trial_id and match by timestamp.
 function parseTaps(text) {
   const byTrial = new Map();
   const lines = (text || "").trim().split(/\r?\n/);
@@ -312,7 +312,8 @@ function parseTaps(text) {
     const c = line.split(",");
     const id = num(at(c, "trial_id"));
     if (c.length < head.length || !(id > 0) || !at(c, "object")) continue;
-    byTrial.set(id, {
+    const rows = byTrial.get(id) ?? [];
+    rows.push({
       object: at(c, "object"),
       angle: num(at(c, "angle_deg")) || 0,
       target: [num(at(c, "target_x")), num(at(c, "target_y"))],
@@ -320,17 +321,30 @@ function parseTaps(text) {
       aspect: num(at(c, "screen_w")) / num(at(c, "screen_h")),
       at: Date.parse(at(c, "server_time")) / 1000, // NaN if missing
     });
+    byTrial.set(id, rows);
   }
   return byTrial;
 }
 
 // The tablet app's row for tap i. Both logs stamp the same tap within a fraction of a second, so
-// a row far off in time is an older run with the same trial_id (or a simulator run): no object.
+// require both timestamps to be valid and within SAME_TAP_S: simulator runs, logs without times,
+// and older runs with the same trial_id show no object.
 const SAME_TAP_S = 30;
 function objectOf(i) {
-  const tap = tablet.get(ids[i]);
-  const apart = Math.abs(times[i] - tap?.at);
-  return tap && !(apart > SAME_TAP_S) ? tap : undefined; // NaN (a log without times) passes
+  const t = times[i];
+  const rows = tablet.get(ids[i]);
+  if (!rows || !Number.isFinite(t)) return undefined;
+  let best;
+  let bestGap = SAME_TAP_S;
+  for (const tap of rows) {
+    if (!Number.isFinite(tap.at)) continue;
+    const gap = Math.abs(t - tap.at);
+    if (gap <= bestGap) {
+      best = tap;
+      bestGap = gap;
+    }
+  }
+  return best;
 }
 
 // The last tap on a small copy of the tablet: the picture turned like it was on screen, the green
@@ -583,33 +597,37 @@ function setStatus(text, state) {
   $("live").className = `live ${state}`;
 }
 
-// A file's text, or null while it does not exist yet (404).
-async function fetchText(url) {
+const TAPS_TIMEOUT_MS = 3000;
+
+// A file's text, or null while it does not exist yet (404). Optional timeoutMs aborts a hung read.
+async function fetchText(url, timeoutMs) {
   const sep = url.includes("?") ? "&" : "?";
-  const res = await fetch(`${url}${sep}t=${Date.now()}`, { cache: "no-store" });
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.text();
+  const ctrl = timeoutMs ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(`${url}${sep}t=${Date.now()}`, {
+      cache: "no-store",
+      signal: ctrl?.signal,
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function poll() {
   try {
     const text = await fetchText(CSV_URL);
-    // The tablet app's log only adds object names: if it can't be read, the chart still works.
-    const taps = TAPS_URL ? await fetchText(TAPS_URL).catch(() => null) : null;
     if (text === null) {
       setStatus("Waiting for the first tap", "");
     } else {
-      if (text !== csvText || taps !== tapsText) { // any change to either log redraws
-        let grew = false;
-        if (text !== csvText) {
-          csvText = text;
-          const next = parseCsv(text);
-          grew = next.errors.length > errors.length;
-          ({ errors, raw, ids, times } = next);
-        }
-        tapsText = taps;
-        tablet = parseTaps(taps);
+      if (text !== csvText) {
+        csvText = text;
+        const next = parseCsv(text);
+        const grew = next.errors.length > errors.length;
+        ({ errors, raw, ids, times } = next);
         updateStats(grew);
         updateReplay();
         draw();
@@ -622,9 +640,28 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
+// Poll the optional tablet log independently so a slow or hung request never blocks the chart.
+async function pollTaps() {
+  try {
+    const taps = await fetchText(TAPS_URL, TAPS_TIMEOUT_MS);
+    if (taps !== tapsText) {
+      tapsText = taps;
+      tablet = parseTaps(taps);
+      updateReplay();
+      draw();
+    }
+  } catch {
+    // The tablet app's log only adds object names: ignore transient errors/timeouts and retry.
+  }
+  setTimeout(pollTaps, POLL_MS);
+}
+
 window.addEventListener("resize", draw);
 draw();
-if (TAPS_URL) loadPictures();
+if (TAPS_URL) {
+  loadPictures();
+  pollTaps();
+}
 poll();
 </script>
 </body>
