@@ -138,10 +138,19 @@ def plan(csv_path: Path, repo_id: str, space_id: str | None) -> list[Upload]:
     ]
     if space_id:
         uploads += [
-            Upload(space_id, "space", "index.html", CHART_PAGE.read_bytes()),
-            Upload(space_id, "space", "README.md", SPACE_CARD.read_bytes()),
+            Upload(space_id, "space", "index.html", for_dataset(CHART_PAGE, repo_id)),
+            Upload(space_id, "space", "README.md", for_dataset(SPACE_CARD, repo_id)),
         ]
     return uploads
+
+
+def for_dataset(path: Path, repo_id: str) -> bytes:
+    """`path` with the default dataset id replaced by `repo_id`, so the Space page reads (and its
+    card links) the dataset that was actually published, not always the default one."""
+    text = path.read_text(encoding="utf-8")
+    if DEFAULT_REPO not in text:
+        raise SystemExit(f"{path} no longer names {DEFAULT_REPO}: update push_results_hf.py")
+    return text.replace(DEFAULT_REPO, repo_id).encode()
 
 
 def add_operation(upload: Upload) -> Any:

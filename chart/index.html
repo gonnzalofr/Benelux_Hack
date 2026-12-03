@@ -229,8 +229,9 @@ function parseCsv(text) {
   if (err < 0) throw new Error("no error_mm column");
   // An empty or missing cell (a half-written row) is NaN, not 0: Number("") would be a perfect tap.
   const num = (s) => (s === undefined || s.trim() === "" ? NaN : Number(s));
+  // A row with fewer cells than the header is still being written (it may be cut mid-number).
   const rows = lines.slice(1).map((l) => l.split(",").map(num))
-    .filter((c) => Number.isFinite(c[err]));
+    .filter((c) => c.length >= head.length && Number.isFinite(c[err]));
   // The command already includes the correction, and the touch is mapped to the arm frame through
   // the tablet calibration, so touch minus command is the error without the correction: the arm,
   // the tablet mounting, the calibration and the touch noise together (not the arm alone).

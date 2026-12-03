@@ -86,6 +86,14 @@ def test_push_commits_csv_card_and_space(push, tap_log):
     ]
 
 
+def test_space_page_and_card_read_the_published_dataset(push, tap_log):
+    uploads = push.plan(tap_log, "org/data", "org/chart")
+    space = {u.path_in_repo: u.content.decode() for u in uploads if u.repo_type == "space"}
+    for name in ("index.html", "README.md"):
+        assert "org/data" in space[name]
+        assert push.DEFAULT_REPO not in space[name]
+
+
 def test_dataset_card_reports_the_run(push, tap_log):
     card = push.dataset_card("org/data", push.run_stats(tap_log), "other/chart")
     assert "30 taps" in card
