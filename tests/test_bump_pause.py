@@ -1,9 +1,13 @@
 import _thread
 import csv
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,8 +15,9 @@ from test_bench_app import FakeApp, _load_run_tap_bench
 from test_live_chart import load
 
 from benelux_hack import bump_pause
+from benelux_hack.bench import NoCorrection
 from benelux_hack.bench_app import AppClient
-from benelux_hack.bench_sim import SimTablet
+from benelux_hack.bench_sim import SimTablet, nominal_frame
 from benelux_hack.bump_pause import (
     IDLE,
     PAUSE_REQUESTED,
@@ -20,11 +25,12 @@ from benelux_hack.bump_pause import (
     PAUSED_UNVERIFIED,
     RUNNING,
     PauseControl,
+    PauseLockError,
     read_status,
     verify_parked,
     write_status,
 )
-from benelux_hack.dobot import TabletSetup
+from benelux_hack.dobot import DobotError, TabletSetup
 
 
 class ParkedArm:
@@ -334,3 +340,254 @@ def test_no_pause_control_ignores_the_file(tmp_path, monkeypatch):
     argv = ["--tapper", "sim", "--trials", "3", "--out", str(out), "--pause-file", str(pause_file)]
     assert script.main([*argv, "--no-pause-control"]) == 0
     assert read_status(pause_file).state == PAUSE_REQUESTED  # untouched: never read or reset
+
+
+def test_second_controller_is_rejected_without_clobbering_paused_bench(tmp_path):
+    path = tmp_path / ".bench_pause.json"
+    with control(path) as first:
+        write_status(path, PAUSED_SAFE, "judge moving iPad")
+        with pytest.raises(PauseLockError, match="already owns"), control(path):
+            pass
+        with pytest.raises(PauseLockError, match="already active"), first:
+            pass
+        assert read_status(path).state == PAUSED_SAFE
+        assert read_status(path).message == "judge moving iPad"
+    assert not path.exists()
+    with control(path):
+        assert read_status(path).state == RUNNING
+
+
+def test_cross_process_lock_blocks_second_bench_and_recovers_after_crash(
+    tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / ".bench_pause.json"
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    child_code = (
+        "import sys; from pathlib import Path; "
+        "from benelux_hack.bump_pause import PAUSED_SAFE, PauseControl, write_status; "
+        "p = Path(sys.argv[1]); "
+        "c = PauseControl(p); c.__enter__(); "
+        "write_status(p, PAUSED_SAFE, 'real bench paused'); "
+        "print('READY', flush=True); sys.stdin.read()"
+    )
+    env = {**os.environ, "PYTHONPATH": src_dir}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "READY"
+        assert read_status(path).state == PAUSED_SAFE
+
+        # Another PauseControl in a different process is rejected without resetting PAUSED_SAFE.
+        with pytest.raises(PauseLockError, match="already owns"), control(path):
+            pass
+        assert read_status(path).state == PAUSED_SAFE
+
+        # A second bench CLI pointing at a sibling CSV shares .bench_pause.json and is refused
+        # cleanly without writing its CSV or clobbering the paused bench.
+        sim_out = tmp_path / "sim.csv"
+        app = FakeApp()
+        client = AppClient("http://fake", sleep=lambda s: None)
+        client._call = app.handle
+        script = _load_run_tap_bench()
+        monkeypatch.setattr(script, "AppClient", lambda url: client)
+        rc = script.main(["--tapper", "sim", "--trials", "1", "--out", str(sim_out)])
+        assert rc == 1
+        assert "already owns" in capsys.readouterr().out
+        assert not sim_out.exists()
+        assert read_status(path).state == PAUSED_SAFE
+    finally:
+        # Simulate an abrupt crash: __exit__ never runs, leaving the stale PAUSED_SAFE file.
+        proc.kill()
+        proc.communicate(timeout=5)
+
+    assert read_status(path).state == PAUSED_SAFE
+    with control(path) as recovered:
+        assert read_status(path).state == RUNNING
+        assert recovered.wait_if_paused(None, simulated=True) is False
+    assert not path.exists()
+
+
+def test_pause_lock_failure_on_dobot_never_opens_or_stops_arm(tmp_path, monkeypatch, capsys):
+    pause_file = tmp_path / ".bench_pause.json"
+    out = tmp_path / "dobot.csv"
+    app = FakeApp()
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = app.handle
+    script = _load_run_tap_bench()
+
+    class UntouchedArm:
+        def __enter__(self):
+            raise AssertionError("arm must not be opened while another bench holds the pause lock")
+
+        def __exit__(self, *exc):
+            raise AssertionError("arm must not be stopped while another bench holds the pause lock")
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(script, "open_dobot", lambda tablet=None: UntouchedArm())
+    with control(pause_file):
+        write_status(pause_file, PAUSED_SAFE, "first bench paused")
+        rc = script.main(
+            [
+                "--tapper",
+                "dobot",
+                "--yes",
+                "--trials",
+                "1",
+                "--out",
+                str(out),
+                "--pause-file",
+                str(pause_file),
+            ]
+        )
+        assert rc == 1
+        assert "already owns" in capsys.readouterr().out
+        assert read_status(pause_file).state == PAUSED_SAFE
+
+
+def _run_args(out: Path, *, tapper: str = "sim", trials: int = 1, tap_retries: int = 1):
+    return SimpleNamespace(
+        tapper=tapper,
+        trials=trials,
+        corrector="none",
+        jump_mm=2.0,
+        max_correction_mm=20.0,
+        max_outlier_mm=40.0,
+        calibrate=False,
+        bump_at=None,
+        delay=0.0,
+        timeout=0.1,
+        tap_retries=tap_retries,
+        out=out,
+        weights=None,
+    )
+
+
+def test_pause_requested_during_timed_out_tap_pauses_before_retry(tmp_path):
+    path = tmp_path / ".bench_pause.json"
+    out = tmp_path / "trials.csv"
+    app = FakeApp()
+    now = [0.0]
+    client = AppClient(
+        "http://fake",
+        poll_s=0.05,
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+        clock=lambda: now[0],
+    )
+    client._call = app.handle
+    tablet = SimTablet(seed=0, nonlinearity_mm=0.0, noise_mm=0.0)
+    script = _load_run_tap_bench()
+    events = []
+
+    class DroppingFirstTapper(script.SimTapper):
+        def __init__(self):
+            super().__init__(client, tablet)
+            self.calls = 0
+
+        def tap(self, trial_id, command_mm):
+            self.calls += 1
+            if self.calls == 1:
+                # Operator clicks Pause during a tap whose touch response is lost.
+                bump_pause.request(path, "pause")
+                events.append("tap1_timeout")
+                return
+            events.append("tap2_ok")
+            super().tap(trial_id, command_mm)
+
+    def operator(p):
+        events.append(read_status(p).state)
+        bump_pause.request(p, "resume")
+        events.append("resume")
+
+    stats = {}
+    pause = control(path, operator)
+    errors = script.run(
+        _run_args(out, tapper="sim", trials=1, tap_retries=1),
+        client,
+        DroppingFirstTapper(),
+        tablet,
+        frame=nominal_frame(),
+        inset_px=100.0,
+        retry_delay_s=0.0,
+        stats=stats,
+        corrector=NoCorrection(),
+        pause=pause,
+    )
+    assert len(errors) == 1
+    assert stats["retries"] == 1
+    assert pause.pauses == 1
+    assert events == ["tap1_timeout", PAUSED_SAFE, "resume", "tap2_ok"]
+
+
+def test_pause_before_dobot_retry_runs_after_recovery_motion(tmp_path):
+    path = tmp_path / ".bench_pause.json"
+    out = tmp_path / "trials.csv"
+    app = FakeApp()
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = app.handle
+    tablet = SimTablet(seed=0, nonlinearity_mm=0.0, noise_mm=0.0)
+    sim_tapper = _load_run_tap_bench().SimTapper(client, tablet)
+    script = _load_run_tap_bench()
+    events = []
+
+    class RecoveringArm:
+        def __init__(self):
+            self.tablet = TabletSetup(surface_z=-50.0)
+            self.tolerance_mm = 1.0
+            self.z = -45.0  # below hover (-35.0) until recover() lifts the stylus
+
+        def pose(self):
+            return SimpleNamespace(x=220.0, y=0.0, z=self.z, r=0.0)
+
+        def recover(self):
+            events.append("recover")
+            self.z = -35.0
+
+    class FlakyDobotTapper:
+        def __init__(self):
+            self.arm = RecoveringArm()
+            self.calls = 0
+
+        @property
+        def recover(self):
+            return self.arm.recover
+
+        def tap(self, trial_id, command_mm):
+            self.calls += 1
+            if self.calls == 1:
+                bump_pause.request(path, "pause")
+                events.append("tap1_error")
+                raise DobotError("move timed out")
+            events.append("tap2_ok")
+            sim_tapper.tap(trial_id, command_mm)
+
+    def operator(p):
+        events.append(read_status(p).state)
+        bump_pause.request(p, "resume")
+        events.append("resume")
+
+    stats = {}
+    pause = control(path, operator)
+    errors = script.run(
+        _run_args(out, tapper="dobot", trials=1, tap_retries=1),
+        client,
+        FlakyDobotTapper(),
+        None,
+        frame=nominal_frame(),
+        inset_px=100.0,
+        retry_delay_s=0.0,
+        stats=stats,
+        corrector=NoCorrection(),
+        pause=pause,
+    )
+    assert len(errors) == 1
+    assert stats["retries"] == 1
+    assert pause.pauses == 1
+    assert events == ["tap1_error", "recover", PAUSED_SAFE, "resume", "tap2_ok"]

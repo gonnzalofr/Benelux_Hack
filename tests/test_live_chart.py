@@ -680,3 +680,253 @@ return out;
 def test_pause_button_is_off_on_a_static_copy_of_the_chart():
     res = _run_chart_js("?csv=https://example.org/trials.csv", "return { url: PAUSE_URL };")
     assert res["url"] is None
+
+
+def test_pause_button_clears_safe_banner_immediately_and_discards_stale_polls():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (SCRIPTS.parent / "chart" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert match, "no inline <script> found in chart/index.html"
+    chart_script = match.group(1)
+
+    runner = r"""
+const vm = require("vm");
+const makeEl = () => ({
+  hidden: false, disabled: false, textContent: "", className: "", title: "", style: {},
+  firstChild: { textContent: "" },
+  children: [],
+  listeners: {},
+  clientWidth: 800, clientHeight: 400, width: 800, height: 400,
+  offsetWidth: 120, offsetHeight: 40,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 400 }),
+  classList: { remove() {}, add() {} },
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+  append(...kids) { this.children.push(...kids); },
+  replaceChildren(...kids) { this.children = kids; },
+  getAttribute: () => null,
+  getContext: () => ({
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillText() {}, setLineDash() {}, arc() {}, fill() {}, save() {}, restore() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }),
+});
+const els = {};
+let customFetch = null;
+const ctx = vm.createContext({
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: {
+    documentElement: {},
+    getElementById: (id) => (els[id] ||= makeEl()),
+    createElement: makeEl,
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  location: { search: "", hostname: "127.0.0.1" },
+  URLSearchParams,
+  fetch: (url, opts) => {
+    if (customFetch) return customFetch(url, opts);
+    return Promise.resolve({ ok: false, status: 404, json: async () => null });
+  },
+  setTimeout: () => 0,
+  clearTimeout: () => 0,
+  AbortController,
+  Number, Math, Set, Map, Date, Object, Array, JSON, Error, Promise,
+  __els: els,
+  __setFetch: (fn) => { customFetch = fn; },
+});
+vm.runInContext(process.env.CHART_SCRIPT, ctx);
+
+const scenario = vm.runInContext(`(async () => {
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const defer = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const jsonRes = (body, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body });
+
+  const calls = [];
+  __setFetch((url, opts = {}) => {
+    const d = defer();
+    calls.push({ url, method: opts.method || "GET", body: opts.body || null, ...d });
+    return d.promise;
+  });
+
+  const btn = __els.pauseBtn;
+  const click = () => {
+    const fns = btn.listeners.click || [];
+    return Promise.all(fns.map((fn) => fn()));
+  };
+  const snap = () => ({
+    state: pauseState, cls: btn.className, text: btn.textContent,
+    disabled: btn.disabled, hidden: btn.hidden,
+  });
+
+  // Start in paused_safe.
+  showPause({ state: "paused_safe", control: true, message: "at hover" });
+
+  // 1) Poll A starts BEFORE Resume.
+  const pollBefore = pollPause();
+  const getBefore = calls.at(-1);
+
+  // 2) Click Resume: safe banner must clear IMMEDIATELY, before POST resolves; button disabled.
+  const resumeReq = click();
+  const postResume = calls.at(-1);
+  const duringResume = snap();
+
+  // 3) Extra click while Resume is pending must be ignored (only 1 POST in flight).
+  await click();
+  const postCountWhilePending = calls.filter((c) => c.method === "POST").length;
+
+  // 4) Poll B starts DURING Resume and finishes WHILE Resume is still pending -> must be discarded.
+  const pollDuringFast = pollPause();
+  const getDuringFast = calls.at(-1);
+  getDuringFast.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await pollDuringFast;
+  const afterPollDuringFast = snap();
+
+  // 5) Poll C starts DURING Resume and finishes AFTER Resume settles -> must be discarded.
+  const pollDuringSlow = pollPause();
+  const getDuringSlow = calls.at(-1);
+
+  // Resume POST settles with running.
+  postResume.resolve(jsonRes({ state: "running", control: true }));
+  await resumeReq;
+  const afterResumeSettled = snap();
+
+  // Resolve both stale polls (started before or during Resume) with paused_safe.
+  getBefore.resolve(jsonRes({ state: "paused_safe", control: true }));
+  getDuringSlow.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await Promise.all([pollBefore, pollDuringSlow]);
+  const afterStalePollsOnResume = snap();
+
+  // 6) Poll D starts AFTER Resume settles -> must be applied.
+  const pollAfterResume = pollPause();
+  const getAfterResume = calls.at(-1);
+  getAfterResume.resolve(jsonRes({ state: "running", control: true, message: "fresh" }));
+  await pollAfterResume;
+  const afterFreshPoll = { ...snap(), title: btn.title };
+
+  // 7) Same rules for Pause: stale poll started before or during Pause must be discarded.
+  const pollBeforePause = pollPause();
+  const getBeforePause = calls.at(-1);
+  const pauseReq = click();
+  const postPause = calls.at(-1);
+  const duringPause = snap();
+
+  // Click while Pause is pending is ignored.
+  await click();
+  const postCountDuringPause = calls.filter((c) => c.method === "POST").length;
+
+  const pollDuringPauseFast = pollPause();
+  const getDuringPauseFast = calls.at(-1);
+  getDuringPauseFast.resolve(jsonRes({ state: "running", control: true }));
+  await pollDuringPauseFast;
+
+  const pollDuringPauseSlow = pollPause();
+  const getDuringPauseSlow = calls.at(-1);
+
+  postPause.resolve(jsonRes({ state: "pause_requested", control: true }));
+  await pauseReq;
+  const afterPauseSettled = snap();
+
+  getBeforePause.resolve(jsonRes({ state: "running", control: true }));
+  getDuringPauseSlow.resolve(jsonRes({ state: "running", control: true }));
+  await Promise.all([pollBeforePause, pollDuringPauseSlow]);
+  const afterStalePollsOnPause = snap();
+
+  // Poll after Pause settles IS applied.
+  const pollAfterPause = pollPause();
+  const getAfterPause = calls.at(-1);
+  getAfterPause.resolve(jsonRes({ state: "paused_safe", control: true, message: "at hover" }));
+  await pollAfterPause;
+  const afterFreshPollPause = snap();
+
+  // 8) Poll started before Resume that resolves WHILE Resume is still pending -> discarded.
+  const pollPrePending = pollPause();
+  const getPrePending = calls.at(-1);
+  const resumeReq2 = click();
+  const postResume2 = calls.at(-1);
+  getPrePending.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await pollPrePending;
+  const afterPrePendingResolved = snap();
+  postResume2.resolve(jsonRes({ state: "running", control: true }));
+  await resumeReq2;
+  await flush();
+
+  return {
+    postResumeBody: JSON.parse(postResume.body),
+    postPauseBody: JSON.parse(postPause.body),
+    duringResume,
+    postCountWhilePending,
+    afterPollDuringFast,
+    afterResumeSettled,
+    afterStalePollsOnResume,
+    afterFreshPoll,
+    duringPause,
+    postCountDuringPause,
+    afterPauseSettled,
+    afterStalePollsOnPause,
+    afterFreshPollPause,
+    afterPrePendingResolved,
+  };
+})()`, ctx);
+
+scenario.then((res) => {
+  process.stdout.write(JSON.stringify(res));
+}).catch((err) => {
+  process.stderr.write(String(err && err.stack || err));
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "CHART_SCRIPT": chart_script},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    # Resume clears the safe banner immediately and disables the button while pending.
+    assert res["postResumeBody"] == {"action": "resume"}
+    assert res["duringResume"]["state"] != "paused_safe"
+    assert "safe" not in res["duringResume"]["cls"]
+    assert "SAFE TO MOVE IPAD" not in res["duringResume"]["text"]
+    assert res["duringResume"]["disabled"] is True
+    assert res["postCountWhilePending"] == 1
+
+    # Poll starting and completing during pending Resume cannot restore the safe banner.
+    assert res["afterPollDuringFast"]["state"] != "paused_safe"
+    assert "safe" not in res["afterPollDuringFast"]["cls"]
+    assert res["afterPollDuringFast"]["disabled"] is True
+
+    # Resume settles to running; stale polls started before or during Resume are discarded.
+    assert res["afterResumeSettled"]["state"] == "running"
+    assert res["afterResumeSettled"]["disabled"] is False
+    assert res["afterStalePollsOnResume"]["state"] == "running"
+    assert "safe" not in res["afterStalePollsOnResume"]["cls"]
+    assert res["afterStalePollsOnResume"]["text"] == "Pause for Bump"
+
+    # Poll starting after Resume settles IS applied.
+    assert res["afterFreshPoll"]["state"] == "running"
+    assert "(fresh)" in res["afterFreshPoll"]["title"]
+
+    # Pause enforces single-flight, disabled button, and discards stale polls.
+    assert res["postPauseBody"] == {"action": "pause"}
+    assert res["duringPause"]["disabled"] is True
+    assert res["postCountDuringPause"] == 2
+    assert res["afterPauseSettled"]["state"] == "pause_requested"
+    assert res["afterPauseSettled"]["disabled"] is False
+    assert res["afterStalePollsOnPause"]["state"] == "pause_requested"
+    assert res["afterFreshPollPause"]["state"] == "paused_safe"
+
+    # Poll started before Resume resolving while Resume is pending cannot restore safe banner.
+    assert res["afterPrePendingResolved"]["state"] != "paused_safe"
+    assert "safe" not in res["afterPrePendingResolved"]["cls"]
+    assert res["afterPrePendingResolved"]["disabled"] is True

@@ -46,13 +46,14 @@ from benelux_hack.bench_app import (  # noqa: E402
     AppError,
     SimTapper,
     Tapper,
+    TouchTimeout,
     VLMTargetResolver,
     calibrate_via_app,
     default_url,
     run_app_trial_with_retries,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
-from benelux_hack.bump_pause import PauseControl, default_path  # noqa: E402
+from benelux_hack.bump_pause import PauseControl, PauseLockError, default_path  # noqa: E402
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
 from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
@@ -207,6 +208,71 @@ def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
             arm.check(*point)
 
 
+def _run_trial_with_retries(
+    client: AppClient,
+    frame: TabletFrame,
+    corrector: Corrector,
+    tapper: Tapper,
+    log: TrialLog,
+    timeout: float,
+    *,
+    max_retries: int,
+    retry_delay_s: float,
+    target_resolver: VLMTargetResolver | None,
+    recover,
+    on_retry,
+    before_retry,
+) -> tuple:
+    """Run one trial with retries, calling `before_retry()` after any recovery motion completes."""
+    if before_retry is None or max_retries == 0:
+        return run_app_trial_with_retries(
+            client,
+            frame,
+            corrector,
+            tapper,
+            log,
+            timeout,
+            max_retries=max_retries,
+            retry_delay_s=retry_delay_s,
+            target_resolver=target_resolver,
+            recover=recover,
+            on_retry=on_retry,
+        )
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+    if isinstance(retry_delay_s, bool) or not math.isfinite(retry_delay_s) or retry_delay_s < 0.0:
+        raise ValueError(f"retry_delay_s must be a finite number >= 0, got {retry_delay_s!r}")
+
+    attempt = 0
+    while True:
+        try:
+            trial, error, _ = run_app_trial_with_retries(
+                client,
+                frame,
+                corrector,
+                tapper,
+                log,
+                timeout,
+                max_retries=0,
+                retry_delay_s=0.0,
+                target_resolver=target_resolver,
+            )
+            return trial, error, attempt
+        except WorkspaceError:
+            raise
+        except (TouchTimeout, DobotError) as error:
+            if attempt >= max_retries or (isinstance(error, DobotError) and recover is None):
+                raise
+            attempt += 1
+            if on_retry is not None:
+                on_retry(attempt, max_retries, error)
+            if isinstance(error, DobotError):
+                recover()
+            if retry_delay_s > 0.0:
+                time.sleep(retry_delay_s)
+            before_retry()
+
+
 def run(
     args: argparse.Namespace,
     client: AppClient,
@@ -222,88 +288,105 @@ def run(
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial.
 
-    With `pause`, a pause request from the live chart is honoured between trials (no motion);
-    its file is reset when the trials start and removed when they end, also on Ctrl+C or errors.
+    With `pause`, a pause request from the live chart is honoured between trials and before retry
+    attempts (no motion); its file is reset when the trials start and removed when they end, also
+    on Ctrl+C or errors.
     """
-    if frame is None or inset_px is None:
-        frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
-    if args.calibrate:
-        frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
-        print("Calibrated the tablet frame from 4 corner taps.")
-        if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
-            print(f"Saved it to {frame.save()}")
-    if corrector is None:
-        corrector = make_corrector(
-            args.corrector,
-            frame,
-            jump_mm=args.jump_mm,
-            max_correction_mm=args.max_correction_mm,
-            max_outlier_mm=args.max_outlier_mm,
-            weights=getattr(args, "weights", None),
-        )
-    max_retries = getattr(args, "tap_retries", 0)
-    errors: list[float] = []
-    last_id = None
-    total_retries = 0
-    with TrialLog(args.out) as log, pause or contextlib.nullcontext():
-        for k in range(args.trials):
-            if pause is not None:
-                pause.wait_if_paused(getattr(tapper, "arm", None), simulated=tablet is not None)
-            if tablet is not None and k == args.bump_at:
-                tablet.bump()
-                print("-- bump --")
-            skipped_before = getattr(corrector, "skipped_outliers", 0)
-
-            def _warn_retry(attempt: int, limit: int, err: Exception, step: int = k + 1) -> None:
-                print(
-                    f"warning: step {step} transient {type(err).__name__} ({err}); "
-                    f"retry {attempt}/{limit} on a fresh trial"
-                )
-
-            trial, error, retries_used = run_app_trial_with_retries(
-                client,
+    pause_cm = contextlib.nullcontext() if (pause is None or pause.active) else pause
+    with pause_cm:
+        if frame is None or inset_px is None:
+            frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
+        if args.calibrate:
+            frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
+            print("Calibrated the tablet frame from 4 corner taps.")
+            if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
+                print(f"Saved it to {frame.save()}")
+        if corrector is None:
+            corrector = make_corrector(
+                args.corrector,
                 frame,
-                corrector,
-                tapper,
-                log,
-                args.timeout,
-                max_retries=max_retries,
-                retry_delay_s=retry_delay_s,
-                target_resolver=vlm_resolver,
-                recover=getattr(tapper, "recover", None),
-                on_retry=_warn_retry,
+                jump_mm=args.jump_mm,
+                max_correction_mm=args.max_correction_mm,
+                max_outlier_mm=args.max_outlier_mm,
+                weights=getattr(args, "weights", None),
             )
-            total_retries += retries_used
-            expected_id = None if last_id is None else last_id + 1 + retries_used
-            if expected_id is not None and trial.trial_id != expected_id:
-                print(f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'")
-                print("         on in the page, or another client calling /api/next?")
-            last_id = trial.trial_id
-            errors.append(error)
-            vlm_note = ""
-            if vlm_resolver is not None and vlm_resolver.last_resolution is not None:
-                res = vlm_resolver.last_resolution
-                if res.used_vlm and res.prediction is not None:
-                    tx, ty = res.target
-                    tag = "cached" if res.cached else f"{res.prediction.latency_ms:.0f} ms"
-                    vlm_note = f"  [vlm ({tx:.3f}, {ty:.3f}) {tag}]"
-                else:
-                    reason = (res.fallback_reason or "unknown error").splitlines()[0][:140]
-                    print(
-                        f"warning: trial {trial.trial_id} VLM fallback "
-                        f"({trial.object or 'unknown'}): {reason}; using app target"
-                    )
-                    vlm_note = "  [vlm fallback]"
-            name = trial.object or ""
-            print(f"trial {trial.trial_id:4d}  {name:<8} error {error:6.2f} mm{vlm_note}")
-            if getattr(corrector, "skipped_outliers", 0) > skipped_before:
-                print(
-                    f"warning: trial {trial.trial_id} touch skipped as outlier "
-                    f"(>{args.max_outlier_mm:g} mm); learning unchanged "
-                    "(re-calibrate or raise --max-outlier-mm if the tablet moved)"
+        max_retries = getattr(args, "tap_retries", 0)
+        errors: list[float] = []
+        last_id = None
+        total_retries = 0
+        check_pause = (
+            (
+                lambda: pause.wait_if_paused(
+                    getattr(tapper, "arm", None), simulated=tablet is not None
                 )
-            if args.delay:
-                time.sleep(args.delay)
+            )
+            if pause is not None
+            else None
+        )
+        with TrialLog(args.out) as log:
+            for k in range(args.trials):
+                if check_pause is not None:
+                    check_pause()
+                if tablet is not None and k == args.bump_at:
+                    tablet.bump()
+                    print("-- bump --")
+                skipped_before = getattr(corrector, "skipped_outliers", 0)
+
+                def _warn_retry(
+                    attempt: int, limit: int, err: Exception, step: int = k + 1
+                ) -> None:
+                    print(
+                        f"warning: step {step} transient {type(err).__name__} ({err}); "
+                        f"retry {attempt}/{limit} on a fresh trial"
+                    )
+
+                trial, error, retries_used = _run_trial_with_retries(
+                    client,
+                    frame,
+                    corrector,
+                    tapper,
+                    log,
+                    args.timeout,
+                    max_retries=max_retries,
+                    retry_delay_s=retry_delay_s,
+                    target_resolver=vlm_resolver,
+                    recover=getattr(tapper, "recover", None),
+                    on_retry=_warn_retry,
+                    before_retry=check_pause,
+                )
+                total_retries += retries_used
+                expected_id = None if last_id is None else last_id + 1 + retries_used
+                if expected_id is not None and trial.trial_id != expected_id:
+                    print(
+                        f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'"
+                    )
+                    print("         on in the page, or another client calling /api/next?")
+                last_id = trial.trial_id
+                errors.append(error)
+                vlm_note = ""
+                if vlm_resolver is not None and vlm_resolver.last_resolution is not None:
+                    res = vlm_resolver.last_resolution
+                    if res.used_vlm and res.prediction is not None:
+                        tx, ty = res.target
+                        tag = "cached" if res.cached else f"{res.prediction.latency_ms:.0f} ms"
+                        vlm_note = f"  [vlm ({tx:.3f}, {ty:.3f}) {tag}]"
+                    else:
+                        reason = (res.fallback_reason or "unknown error").splitlines()[0][:140]
+                        print(
+                            f"warning: trial {trial.trial_id} VLM fallback "
+                            f"({trial.object or 'unknown'}): {reason}; using app target"
+                        )
+                        vlm_note = "  [vlm fallback]"
+                name = trial.object or ""
+                print(f"trial {trial.trial_id:4d}  {name:<8} error {error:6.2f} mm{vlm_note}")
+                if getattr(corrector, "skipped_outliers", 0) > skipped_before:
+                    print(
+                        f"warning: trial {trial.trial_id} touch skipped as outlier "
+                        f"(>{args.max_outlier_mm:g} mm); learning unchanged "
+                        "(re-calibrate or raise --max-outlier-mm if the tablet moved)"
+                    )
+                if args.delay:
+                    time.sleep(args.delay)
     if stats is not None:
         stats["retries"] = total_retries
     return errors
@@ -566,7 +649,8 @@ def main(argv: list[str] | None = None) -> int:
             except (DobotError, RuntimeError, ValueError) as error:
                 print(f"Refusing: {error}")
                 return 1
-            with arm:  # leaving it (also on Ctrl+C) stops the arm
+            # Acquire exclusive pause ownership before opening the arm (leaving arm stops it).
+            with pause or contextlib.nullcontext(), arm:
                 errors = run(
                     args,
                     client,
@@ -582,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
         return 130
-    except (AppError, DobotError, TimeoutError, WorkspaceError) as error:
+    except (AppError, DobotError, PauseLockError, TimeoutError, WorkspaceError) as error:
         print(f"Stopped: {error}")
         return 1
     summarize(
