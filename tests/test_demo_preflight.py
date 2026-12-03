@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import threading
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,12 @@ def load_preflight():
     sys.modules["demo_preflight_script"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _fresh_timestamp(offset_s: float = 0.0) -> str:
+    return (datetime.now().astimezone() - timedelta(seconds=offset_s)).isoformat(
+        timespec="milliseconds"
+    )
 
 
 def _start_json_server(routes: dict[str, tuple[int, Any]], *, expected_auth: str | None = None):
@@ -66,7 +73,7 @@ def _start_json_server(routes: dict[str, tuple[int, Any]], *, expected_auth: str
 
 
 def _write_level_json(path: Path, *, z: float = -52.3, tilt: float = 0.22, warnings=None) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "timestamp": "2026-12-04T08:45:00+01:00",
         "mode": "auto",
         "points": [{"index": 1, "x": 220.0, "y": 0.0, "z": z, "residual": 0.04}],
@@ -74,17 +81,19 @@ def _write_level_json(path: Path, *, z: float = -52.3, tilt: float = 0.22, warni
         "tilt_deg": tilt,
         "centre": {"x": 220.0, "y": 0.0, "z": z},
         "recommended": {"DOBOT_TABLET_Z": z, "DOBOT_PRESS_MM": 0.5},
-        "warnings": list(warnings or []),
+        "warnings": [] if warnings is None else warnings,
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _write_anchor_json(path: Path, *, z: float = -52.25, tilt: float = 0.18) -> None:
-    payload = {
+def _write_anchor_json(path: Path, *, z: float = -52.25, tilt: float = 0.18, warnings=None) -> None:
+    payload: dict[str, Any] = {
         "timestamp": "2026-12-04T08:50:00+01:00",
         "centre": {"x": 220.0, "y": 0.0, "z": z},
         "tilt_deg": tilt,
     }
+    if warnings is not None:
+        payload["warnings"] = warnings
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -96,8 +105,8 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
 
     results_dir = tmp_path / "results"
     results_dir.mkdir()
-    _write_level_json(results_dir / "tablet_level.json", z=-92.3, tilt=0.22)
-    _write_anchor_json(results_dir / "tablet_anchor.json", z=-92.2, tilt=0.18)
+    _write_level_json(results_dir / "tablet_level.json", z=-52.3, tilt=0.22)
+    _write_anchor_json(results_dir / "tablet_anchor.json", z=-52.2, tilt=0.18)
 
     app_srv, app_url, app_methods = _start_json_server(
         {
@@ -112,7 +121,7 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
                         "mode": "app",
                         "display": "fullscreen",
                         "css_px": [1180, 820],
-                        "at": "2026-12-04T09:00:05+01:00",
+                        "at": _fresh_timestamp(),
                     },
                 },
             ),
@@ -127,7 +136,7 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
                     "connected": False,
                     "busy": False,
                     "fault": None,
-                    "tablet": {"surface_z": -92.3},
+                    "tablet": {"surface_z": -52.3},
                 },
             )
         },
@@ -137,26 +146,31 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
         {"/health": (200, {"ok": True, "backend": "qwen2_vl", "model": "qwen", "device": "cuda:0"})}
     )
     try:
+        # Realistic remote setup: supported Jetson height (-52.3 mm), no laptop DOBOT_TABLET_Z.
         env = {
             "DOBOT_URL": dobot_url,
             "DOBOT_API_TOKEN": "secret-token",
-            "DOBOT_Z_MIN": "-110",
-            "DOBOT_TABLET_Z": "-92.3",
-            "DOBOT_PRESS_MM": "0.5",
-            "APP_URL": app_url,
             "VLM_URL": vlm_url,
             "CHART_PORT": "8055",
         }
         monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: env.get(name))
 
-        rc = preflight.main(["--results-dir", str(results_dir), "--jump-mm", "2.5"])
+        rc = preflight.main(
+            ["--app-url", app_url, "--results-dir", str(results_dir), "--jump-mm", "2.5"]
+        )
         out = capsys.readouterr().out
         assert rc == 0, out
         assert "Demo preflight PASSED" in out
-        assert "tablet_level.json: centre z=-92.30 mm, tilt=0.22 deg" in out
-        assert "tablet_anchor.json: z=-92.20 mm, tilt=0.18 deg" in out
+        assert "tablet_level.json: centre z=-52.30 mm, tilt=0.22 deg" in out
+        assert "tablet_anchor.json: z=-52.20 mm, tilt=0.18 deg" in out
         assert "tablet screen OK: mode=app, display=fullscreen" in out
-        assert "--corrector affine --jump-mm 2.5" in out
+        assert f"--corrector affine --jump-mm 2.5 --trials 40 --calibrate --server {app_url}" in out
+        expected_sim = (
+            f"--tapper sim --corrector affine --jump-mm 2.5 --trials 60 --bump-at 30 "
+            f"--server {app_url}"
+        )
+        assert expected_sim in out
+        assert "--calibrate --yes" not in out
         assert "http://127.0.0.1:8055/?bump=2.5" in out
         # Strictly read-only: only GET requests were ever sent.
         assert all(m == "GET" for m, _ in app_methods + dobot_methods + vlm_methods)
@@ -174,7 +188,12 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
             {
                 "mode": "app",
                 "version": 0,
-                "shown": {"version": 0, "mode": "app", "display": "browser"},
+                "shown": {
+                    "version": 0,
+                    "mode": "app",
+                    "display": "browser",
+                    "at": _fresh_timestamp(),
+                },
             },
             "shown.display='browser'",
         ),
@@ -182,7 +201,12 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
             {
                 "mode": "app",
                 "version": 1,
-                "shown": {"version": 1, "mode": "board", "display": "fullscreen"},
+                "shown": {
+                    "version": 1,
+                    "mode": "board",
+                    "display": "fullscreen",
+                    "at": _fresh_timestamp(),
+                },
             },
             "shown.mode='board'",
         ),
@@ -190,13 +214,45 @@ def test_readonly_preflight_passes_and_prints_matched_demo_commands(tmp_path, mo
             {
                 "mode": "board",
                 "version": 1,
-                "shown": {"version": 1, "mode": "app", "display": "fullscreen"},
+                "shown": {
+                    "version": 1,
+                    "mode": "app",
+                    "display": "fullscreen",
+                    "at": _fresh_timestamp(),
+                },
             },
             "screen mode is 'board'",
         ),
+        (
+            {
+                "mode": "app",
+                "version": 1,
+                "shown": {
+                    "version": 1,
+                    "mode": "app",
+                    "display": "fullscreen",
+                    "at": _fresh_timestamp(offset_s=60.0),
+                },
+            },
+            "stale",
+        ),
+        (
+            {
+                "mode": "app",
+                "version": 1,
+                "shown": {
+                    "version": 1,
+                    "mode": "app",
+                    "display": "fullscreen",
+                },
+            },
+            "no timestamp",
+        ),
     ],
 )
-def test_preflight_screen_check_requires_fullscreen_and_app_mode(screen_payload, expected_snippet):
+def test_preflight_screen_check_requires_recent_fullscreen_and_app_mode(
+    screen_payload, expected_snippet
+):
     preflight = load_preflight()
     app_srv, app_url, _ = _start_json_server(
         {
@@ -215,7 +271,9 @@ def test_preflight_screen_check_requires_fullscreen_and_app_mode(screen_payload,
         app_srv.server_close()
 
 
-def test_preflight_calibration_files_warn_on_tilt_and_z_mismatch_and_fail_on_bad_json(tmp_path):
+def test_preflight_calibration_files_warn_on_tilt_and_z_mismatch_and_handle_malformed_warnings(
+    tmp_path,
+):
     preflight = load_preflight()
     _write_level_json(
         tmp_path / "tablet_level.json", z=-54.0, tilt=1.8, warnings=["tilt too large"]
@@ -231,22 +289,50 @@ def test_preflight_calibration_files_warn_on_tilt_and_z_mismatch_and_fail_on_bad
     assert any("differs from tablet_level.json" in m for m in warns)
     assert any("differs from tablet_anchor.json" in m for m in warns)
 
+    # Malformed non-list warnings field must be reported as FAIL without raising TypeError.
+    _write_level_json(tmp_path / "tablet_level.json", z=-54.0, tilt=0.1, warnings=1)
+    _write_anchor_json(tmp_path / "tablet_anchor.json", z=-54.0, tilt=0.1, warnings=42)
+    rep_bad_warn = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep_bad_warn, tmp_path, active_tablet_z=-54.0)
+    fails = [r.message for r in rep_bad_warn.results if r.level == "FAIL"]
+    assert any("tablet_level.json: invalid 'warnings'" in m for m in fails)
+    assert any("tablet_anchor.json: invalid 'warnings'" in m for m in fails)
+
     (tmp_path / "tablet_anchor.json").write_text("{broken json", encoding="utf-8")
     rep2 = preflight.Reporter(quiet=True)
     preflight.check_calibration_files(rep2, tmp_path, active_tablet_z=-54.0)
     assert any(r.level == "FAIL" and "tablet_anchor.json" in r.message for r in rep2.results)
 
 
-def _write_rehearsal_csvs(tmp_path: Path, errors: list[float], *, tap_count: int | None = None):
+def _write_rehearsal_csvs(
+    tmp_path: Path,
+    errors: list[float],
+    *,
+    tap_count: int | None = None,
+    include_target_cols: bool = True,
+    reported_error_override: float | None = None,
+):
     trials_csv = tmp_path / "trials.csv"
     taps_csv = tmp_path / "taps.csv"
-    header = (
-        "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,"
-        "touch_x_mm,touch_y_mm,error_mm,time\n"
-    )
+    if include_target_cols:
+        header = (
+            "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,"
+            "touch_x_mm,touch_y_mm,error_mm,time\n"
+        )
+    else:
+        header = "trial_id,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time\n"
     lines = [header]
     for idx, err in enumerate(errors, start=1):
-        lines.append(f"{idx},220,0,220,0,{220 + err},0,{err:.3f},{1700000000 + idx}\n")
+        shown_err = err if reported_error_override is None else reported_error_override
+        if include_target_cols:
+            lines.append(
+                f"{idx},220.000,0.000,220.000,0.000,{220 + err:.3f},0.000,"
+                f"{shown_err:.3f},{1700000000 + idx}\n"
+            )
+        else:
+            lines.append(
+                f"{idx},220.000,0.000,{220 + err:.3f},0.000,{shown_err:.3f},{1700000000 + idx}\n"
+            )
     trials_csv.write_text("".join(lines), encoding="utf-8")
 
     n_taps = len(errors) if tap_count is None else tap_count
@@ -257,7 +343,7 @@ def _write_rehearsal_csvs(tmp_path: Path, errors: list[float], *, tap_count: int
     return trials_csv, taps_csv
 
 
-def test_verify_rehearsal_outputs_checks_rows_convergence_and_recovery(tmp_path):
+def test_verify_rehearsal_outputs_checks_rows_targets_convergence_and_recovery(tmp_path):
     preflight = load_preflight()
 
     good_errors = (
@@ -270,6 +356,18 @@ def test_verify_rehearsal_outputs_checks_rows_convergence_and_recovery(tmp_path)
     report = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
     assert report.ok, report.issues
     assert report.trials_count == 25 and report.taps_count == 25
+
+    # Missing target columns must fail.
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, good_errors, include_target_cols=False)
+    missing_targets = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert not missing_targets.ok
+    assert any("target_x_mm" in i for i in missing_targets.issues)
+
+    # Inconsistent error_mm vs |touch - target| must fail.
+    trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, good_errors, reported_error_override=0.1)
+    bad_err = preflight.verify_rehearsal_outputs(trials_csv, taps_csv)
+    assert not bad_err.ok
+    assert any("does not match |touch - target|" in i for i in bad_err.issues)
 
     # Missing tap rows should fail.
     trials_csv, taps_csv = _write_rehearsal_csvs(tmp_path, good_errors, tap_count=20)

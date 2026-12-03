@@ -27,7 +27,6 @@ from benelux_hack.preflight import (  # noqa: E402
     check_dobot_connection,
     check_dobot_tablet_z,
     check_vlm_health,
-    probe_http_json,
     resolve_app_url,
 )
 
@@ -79,7 +78,7 @@ def check_app_server(rep: Reporter, *, timeout: float = HTTP_TIMEOUT_S) -> None:
         rep.report("FAIL", str(error))
         return
     try:
-        current = probe_http_json(f"{app_url}/api/current", timeout=timeout)
+        current = preflight.probe_http_json(f"{app_url}/api/current", timeout=timeout)
     except ProbeError as error:
         rep.report(
             "WARN",
@@ -120,7 +119,7 @@ def check_so101(
     missing_tool_level = "FAIL" if strict else "INFO"
     missing_hf_level = "FAIL" if strict else "WARN"
     unplugged_port_level = "FAIL" if strict else "WARN"
-    unset_port_level = "WARN" if strict else "INFO"
+    unset_port_level = "FAIL" if strict else "INFO"
 
     lerobot_ver = preflight.package_version("lerobot")
     if lerobot_ver is not None:
@@ -193,8 +192,8 @@ def run_checks(
         )
         rep.report("INFO", f"serial ports: {listing}")
 
-    remote_surface_z = check_dobot_connection(rep, present_ports, timeout=timeout)
-    check_dobot_tablet_z(rep, remote_surface_z=remote_surface_z)
+    dobot_status = check_dobot_connection(rep, present_ports, timeout=timeout)
+    check_dobot_tablet_z(rep, status=dobot_status)
     check_app_server(rep, timeout=timeout)
     check_vlm_health(rep, timeout=timeout)
     check_jetson(rep)

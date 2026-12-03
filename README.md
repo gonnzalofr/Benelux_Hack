@@ -8,11 +8,13 @@ own error and corrects itself. See the [project plan](docs/PROJECT_PLAN.md).
 
 Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or paste the
 [local agent prompt](docs/LOCAL_AGENT_PROMPT.md) into your AI coding session. Then copy
-`.env.example` to `.env`, fill it in, and check everything with `python scripts/doctor.py`
+`.env.example` to `.env`, fill it in, and check the laptop with `python scripts/doctor.py`
 (read-only; checks Python, Flask, Dobot/pydobot/pyserial, `DOBOT_PORT`/`DOBOT_URL`,
-`DOBOT_TABLET_Z`, tablet app, optional VLM/Jetson, and `--so101` for SO-101) and
-`python scripts/demo_preflight.py` (read-only Friday demo check, or `--rehearse` for an offline
-end-to-end sim check).
+`DOBOT_TABLET_Z`, tablet app, optional VLM/Jetson, and `--so101` for SO-101). Before a live run,
+start `python app/server.py` and open it fullscreen on the iPad, then run
+`python scripts/demo_preflight.py` (read-only live readiness check); or run
+`python scripts/demo_preflight.py --rehearse` for an offline end-to-end sim check (no running app,
+iPad, or hardware required).
 
 ## Docs
 

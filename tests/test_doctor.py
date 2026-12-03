@@ -1,12 +1,14 @@
-"""Unit tests for scripts/doctor.py (Friday Dobot/iPad/Jetson/VLM stack + --so101)."""
+"""Unit tests for scripts/doctor.py and src/benelux_hack/preflight.py."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import socket
 import sys
 import threading
+import time
+import types
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -24,12 +26,6 @@ def load_doctor():
     sys.modules["doctor_script"] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _unused_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _start_json_server(routes: dict[str, tuple[int, Any]], *, expected_auth: str | None = None):
@@ -73,15 +69,17 @@ def _patch_packages(monkeypatch: pytest.MonkeyPatch, versions: dict[str, str]) -
     monkeypatch.setattr(preflight, "package_version", lambda name: versions.get(name))
 
 
+def _fail_probe(url: str, **kwargs: Any) -> dict[str, Any]:
+    raise preflight.ProbeError("connection refused")
+
+
 def test_default_mode_passes_friday_stack_without_so101_tools(monkeypatch, capsys):
     doctor = load_doctor()
-    app_port = _unused_port()
     _patch_env(
         monkeypatch,
         {
             "DOBOT_PORT": "FAKE_DOBOT_PORT",
             "DOBOT_TABLET_Z": "-52.5",
-            "APP_PORT": str(app_port),
             "ROBOT_FOLLOWER_PORT": "UNPLUGGED_SO101_PORT",
         },
     )
@@ -89,6 +87,7 @@ def test_default_mode_passes_friday_stack_without_so101_tools(monkeypatch, capsy
     monkeypatch.setattr(
         preflight, "list_serial_ports", lambda: {"FAKE_DOBOT_PORT": "USB-SERIAL CH9102"}
     )
+    monkeypatch.setattr(preflight, "probe_http_json", _fail_probe)
     monkeypatch.setattr(doctor.shutil, "which", lambda _cmd: None)
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
 
@@ -105,19 +104,19 @@ def test_default_mode_passes_friday_stack_without_so101_tools(monkeypatch, capsy
     assert "WARN  ROBOT_FOLLOWER_PORT=UNPLUGGED_SO101_PORT is not connected" in out
 
 
-def test_so101_flag_fails_when_so101_tools_or_ports_missing(monkeypatch, capsys):
+def test_so101_flag_fails_when_so101_tools_or_ports_missing_or_unset(monkeypatch, capsys):
     doctor = load_doctor()
     _patch_env(
         monkeypatch,
         {
             "DOBOT_PORT": "FAKE_DOBOT_PORT",
             "DOBOT_TABLET_Z": "-50.0",
-            "APP_PORT": str(_unused_port()),
             "ROBOT_FOLLOWER_PORT": "UNPLUGGED_SO101_PORT",
         },
     )
     _patch_packages(monkeypatch, {"flask": "3.1.0", "pyserial": "3.5", "pydobot": "1.3.2"})
     monkeypatch.setattr(preflight, "list_serial_ports", lambda: {"FAKE_DOBOT_PORT": "USB-SERIAL"})
+    monkeypatch.setattr(preflight, "probe_http_json", _fail_probe)
     monkeypatch.setattr(doctor.shutil, "which", lambda _cmd: None)
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
 
@@ -128,20 +127,37 @@ def test_so101_flag_fails_when_so101_tools_or_ports_missing(monkeypatch, capsys)
     assert "FAIL  ffmpeg not on PATH" in out
     assert "FAIL  HF token not found" in out
     assert "FAIL  ROBOT_FOLLOWER_PORT=UNPLUGGED_SO101_PORT is not connected" in out
+    assert "FAIL  ROBOT_LEADER_PORT not set" in out
+
+    # Even with all SO-101 tools and HF token present, unset SO-101 ports must fail --so101.
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.get_token = lambda: "fake-token"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setattr(doctor.shutil, "which", lambda _cmd: "/usr/bin/ffmpeg")
+    _patch_packages(
+        monkeypatch,
+        {
+            "flask": "3.1.0",
+            "pyserial": "3.5",
+            "pydobot": "1.3.2",
+            "lerobot": "0.7.0",
+            "av": "15.0.0",
+        },
+    )
+    _patch_env(monkeypatch, {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-50.0"})
+    rc_unset = doctor.main(["--so101"])
+    out_unset = capsys.readouterr().out
+    assert rc_unset == 1
+    assert "FAIL  ROBOT_FOLLOWER_PORT not set" in out_unset
+    assert "FAIL  ROBOT_LEADER_PORT not set" in out_unset
 
 
 def test_missing_flask_and_disconnected_dobot_port_fail(monkeypatch):
     doctor = load_doctor()
-    _patch_env(
-        monkeypatch,
-        {
-            "DOBOT_PORT": "MISSING_DOBOT_PORT",
-            "DOBOT_TABLET_Z": "-50.0",
-            "APP_PORT": str(_unused_port()),
-        },
-    )
+    _patch_env(monkeypatch, {"DOBOT_PORT": "MISSING_DOBOT_PORT", "DOBOT_TABLET_Z": "-50.0"})
     _patch_packages(monkeypatch, {"pyserial": "3.5"})
     monkeypatch.setattr(preflight, "list_serial_ports", lambda: {})
+    monkeypatch.setattr(preflight, "probe_http_json", _fail_probe)
     monkeypatch.setattr(doctor.shutil, "which", lambda _cmd: None)
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
 
@@ -200,8 +216,7 @@ def test_dobot_url_health_probe_and_bearer_token(monkeypatch):
             for msg, lvl in levels.items()
         )
         assert any(
-            lvl == "OK" and "remote Dobot service reports surface_z=-53.2" in msg
-            for msg, lvl in levels.items()
+            lvl == "OK" and "remote Dobot surface_z=-53.2" in msg for msg, lvl in levels.items()
         )
         assert any(lvl == "OK" and "tablet app reachable" in msg for msg, lvl in levels.items())
         assert any(lvl == "OK" and "VLM_URL=" in msg for msg, lvl in levels.items())
@@ -213,7 +228,6 @@ def test_dobot_url_health_probe_and_bearer_token(monkeypatch):
 
 
 def test_dobot_url_fault_and_unauthorized_fail(monkeypatch):
-    doctor = load_doctor()
     fault_srv, fault_url, _ = _start_json_server(
         {"/health": (200, {"ok": False, "fault": "lift timed out"})}
     )
@@ -222,13 +236,13 @@ def test_dobot_url_fault_and_unauthorized_fail(monkeypatch):
     )
     try:
         _patch_env(monkeypatch, {"DOBOT_URL": fault_url})
-        rep = doctor.Reporter(quiet=True)
+        rep = preflight.Reporter(quiet=True)
         preflight.check_dobot_connection(rep, None, timeout=2.0)
         assert rep.failures == 1
         assert "fault: lift timed out" in rep.results[0].message
 
         _patch_env(monkeypatch, {"DOBOT_URL": auth_url, "DOBOT_API_TOKEN": "wrong-token"})
-        rep2 = doctor.Reporter(quiet=True)
+        rep2 = preflight.Reporter(quiet=True)
         preflight.check_dobot_connection(rep2, None, timeout=2.0)
         assert rep2.failures == 1
         assert "401 Unauthorized" in rep2.results[0].message
@@ -236,6 +250,23 @@ def test_dobot_url_fault_and_unauthorized_fail(monkeypatch):
         for srv in (fault_srv, auth_srv):
             srv.shutdown()
             srv.server_close()
+
+
+def test_remote_mode_requires_jetson_tablet_height_even_if_local_env_set(monkeypatch):
+    _patch_env(monkeypatch, {"DOBOT_URL": "http://127.0.0.1:8070", "DOBOT_TABLET_Z": "-52.0"})
+    rep = preflight.Reporter(quiet=True)
+    status = preflight.DobotStatus(mode="remote", healthy=True, remote_surface_z=None)
+    active = preflight.check_dobot_tablet_z(rep, status=status, require_present=True)
+    assert active is None
+    assert rep.failures == 1
+    assert any("tablet=null" in r.message for r in rep.results if r.level == "FAIL")
+
+    # When Jetson has its own height, active height is Jetson's (not laptop's -52.0).
+    rep2 = preflight.Reporter(quiet=True)
+    status2 = preflight.DobotStatus(mode="remote", healthy=True, remote_surface_z=-55.5)
+    active2 = preflight.check_dobot_tablet_z(rep2, status=status2, require_present=True)
+    assert active2 == pytest.approx(-55.5)
+    assert rep2.failures == 0
 
 
 @pytest.mark.parametrize(
@@ -248,33 +279,144 @@ def test_dobot_url_fault_and_unauthorized_fail(monkeypatch):
         ({"DOBOT_TABLET_Z": "not-a-number"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "5.0"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "-95.0"}, "FAIL"),
-        ({"DOBOT_Z_MIN": "-110", "DOBOT_TABLET_Z": "-95.0"}, "OK"),
-        ({"DOBOT_Z_MIN": "-110", "DOBOT_TABLET_Z": "-115.0"}, "FAIL"),
+        # Stricter DOBOT_Z_MIN is enforced; looser DOBOT_Z_MIN cannot bypass DobotArm's -80 floor.
+        ({"DOBOT_Z_MIN": "-60", "DOBOT_TABLET_Z": "-52.0"}, "OK"),
+        ({"DOBOT_Z_MIN": "-60", "DOBOT_TABLET_Z": "-65.0"}, "FAIL"),
+        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-79.5"}, "FAIL"),
+        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-52.0"}, "OK"),
         ({"DOBOT_Z_MIN": "5", "DOBOT_TABLET_Z": "-50.0"}, "FAIL"),
         ({"DOBOT_Z_MIN": "nan", "DOBOT_TABLET_Z": "-50.0"}, "FAIL"),
         ({"DOBOT_TABLET_Z": "-79.5", "DOBOT_PRESS_MM": "2.0"}, "FAIL"),
-        ({"DOBOT_Z_MIN": "-100", "DOBOT_TABLET_Z": "-79.5", "DOBOT_PRESS_MM": "2.0"}, "OK"),
         ({"DOBOT_TABLET_Z": "-50.0", "DOBOT_PRESS_MM": "9.0"}, "FAIL"),
     ],
 )
-def test_dobot_tablet_z_validation_respects_dobot_z_min(monkeypatch, env, expect_level):
-    doctor = load_doctor()
+def test_dobot_tablet_z_validation_uses_driver_floor_and_optional_z_min(
+    monkeypatch, env, expect_level
+):
     _patch_env(monkeypatch, env)
-    rep = doctor.Reporter(quiet=True)
-    doctor.check_dobot_tablet_z(rep)
+    rep = preflight.Reporter(quiet=True)
+    preflight.check_dobot_tablet_z(rep)
     levels = [r.level for r in rep.results if r.level != "INFO"]
     assert levels == [expect_level], rep.results
 
 
+def test_validate_http_url_checks_explicit_ports():
+    assert preflight.validate_http_url("APP_URL", "http://example.local/") == "http://example.local"
+    assert preflight.validate_http_url("APP_URL", "https://127.0.0.1:8070") == (
+        "https://127.0.0.1:8070"
+    )
+    for bad in (
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:abc",
+        "ftp://127.0.0.1:5000",
+    ):
+        with pytest.raises(ValueError):
+            preflight.validate_http_url("APP_URL", bad)
+
+
+def test_credentialed_probe_rejects_redirects_without_forwarding_token(monkeypatch):
+    target_srv, target_url, target_seen = _start_json_server({"/steal": (200, {"ok": True})})
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"{target_url}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redir_srv.daemon_threads = True
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    redir_url = f"http://127.0.0.1:{redir_srv.server_port}"
+    try:
+        _patch_env(monkeypatch, {"DOBOT_URL": redir_url, "DOBOT_API_TOKEN": "top-secret"})
+        rep = preflight.Reporter(quiet=True)
+        preflight.check_dobot_connection(rep, None, timeout=2.0)
+        assert rep.failures == 1
+        assert "redirect" in rep.results[0].message.lower()
+        assert target_seen == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+def test_probe_http_json_enforces_total_elapsed_deadline():
+    stop_trickle = threading.Event()
+
+    class TrickleHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    if stop_trickle.is_set():
+                        break
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), TrickleHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(preflight.ProbeError):
+            preflight.probe_http_json(f"http://127.0.0.1:{srv.server_port}/health", timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+    finally:
+        stop_trickle.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_probe_http_json_preserves_http_status_when_error_body_read_fails(monkeypatch):
+    class StallingBody:
+        def read(self, _n: int = -1) -> bytes:
+            raise TimeoutError("stalled while reading error body")
+
+        def close(self) -> None:
+            pass
+
+    class FakeOpener:
+        def open(self, req: Any, timeout: float = 2.0) -> Any:
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, StallingBody())
+
+    monkeypatch.setattr(preflight.urllib.request, "build_opener", lambda *_args: FakeOpener())
+    with pytest.raises(preflight.ProbeError) as exc_info:
+        preflight.probe_http_json("http://127.0.0.1:8070/health", timeout=2.0)
+    assert exc_info.value.status == 401
+    assert "HTTP 401" in str(exc_info.value)
+
+
+def test_finite_number_rejects_oversized_json_integers():
+    assert preflight.finite_number(10**401) is None
+    assert preflight.finite_number(-(10**401)) is None
+    assert preflight.finite_number("1" + "0" * 401) is None
+
+
 def test_vlm_unreachable_is_warn_and_malformed_url_is_fail(monkeypatch):
-    doctor = load_doctor()
-    _patch_env(monkeypatch, {"VLM_URL": f"http://127.0.0.1:{_unused_port()}"})
-    rep = doctor.Reporter(quiet=True)
+    _patch_env(monkeypatch, {"VLM_URL": "http://127.0.0.1:8090"})
+    monkeypatch.setattr(preflight, "probe_http_json", _fail_probe)
+    rep = preflight.Reporter(quiet=True)
     preflight.check_vlm_health(rep, timeout=0.5)
     assert rep.failures == 0
     assert rep.warnings == 1
 
     _patch_env(monkeypatch, {"VLM_URL": "not-a-url"})
-    rep2 = doctor.Reporter(quiet=True)
+    rep2 = preflight.Reporter(quiet=True)
     preflight.check_vlm_health(rep2, timeout=0.5)
     assert rep2.failures == 1

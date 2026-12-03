@@ -5,7 +5,7 @@
 
 Default mode NEVER moves the arm, NEVER opens a serial port, and NEVER modifies results/. It
 checks `.env` / Dobot config, `results/tablet_level.json` & `results/tablet_anchor.json`, the
-tablet app (`/api/current` and `/api/screen` fullscreen/app state), optional `DOBOT_URL` and
+tablet app (`/api/current` and `/api/screen` fresh fullscreen/app state), optional `DOBOT_URL` and
 `VLM_URL` health endpoints, and prints ready-to-paste Friday Demo v1 commands.
 
 `--rehearse` starts `app/server.py` on an ephemeral localhost port in a temp dir, runs
@@ -22,6 +22,7 @@ import importlib.util
 import json
 import math
 import os
+import shlex
 import statistics
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +44,6 @@ from benelux_hack.preflight import (  # noqa: E402
     check_dobot_tablet_z,
     check_vlm_health,
     finite_number,
-    probe_http_json,
     resolve_app_url,
 )
 from benelux_hack.tablet_probe import RESIDUAL_WARN_MM, TILT_WARN_DEG  # noqa: E402
@@ -50,6 +51,8 @@ from benelux_hack.tablet_probe import RESIDUAL_WARN_MM, TILT_WARN_DEG  # noqa: E
 DEFAULT_CHART_PORT = 8050
 DEFAULT_JUMP_MM = 2.0
 DEFAULT_DEMO_TRIALS = 40
+SCREEN_STALE_AFTER_S = 10.0  # page polls /api/screen 4x/s; >10 s means tablet slept or disconnected
+TRIAL_ERROR_TOL_MM = 0.005  # TrialLog rounds coordinates and error_mm to 0.001 mm
 REHEARSE_TRIALS = 25
 REHEARSE_BUMP_AT = 15
 REHEARSE_TIMEOUT_S = 60.0
@@ -94,7 +97,7 @@ def check_env_and_dobot(
     *,
     timeout: float = HTTP_TIMEOUT_S,
 ) -> float | None:
-    """Check `.env`, DOBOT_PORT / DOBOT_URL (/health), and DOBOT_TABLET_Z (with DOBOT_Z_MIN)."""
+    """Check `.env`, DOBOT_PORT / DOBOT_URL (/health), and active backend's tablet height."""
     if config.ENV_FILE.is_file():
         rep.report("OK", f".env found ({config.ENV_FILE})")
     else:
@@ -105,14 +108,14 @@ def check_env_and_dobot(
         if config.get("DOBOT_PORT") and not config.get("DOBOT_URL")
         else None
     )
-    remote_surface_z = check_dobot_connection(
+    status = check_dobot_connection(
         rep,
         present_ports,
         timeout=timeout,
         require_configured=True,
         check_pydobot=True,
     )
-    return check_dobot_tablet_z(rep, remote_surface_z=remote_surface_z, require_present=True)
+    return check_dobot_tablet_z(rep, status=status, require_present=True)
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -120,6 +123,30 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"expected JSON object, got {type(data).__name__}")
     return data
+
+
+def _parse_warnings_field(name: str, record: dict[str, Any], rep: Reporter) -> list[str]:
+    """Validate optional `warnings` array in a calibration JSON without aborting preflight."""
+    raw = record.get("warnings")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        rep.report(
+            "FAIL",
+            f"{name}: invalid 'warnings' field (expected JSON array, got {type(raw).__name__})",
+        )
+        return []
+    valid: list[str] = []
+    bad_entries = 0
+    for item in raw:
+        if isinstance(item, str):
+            if item.strip():
+                valid.append(item)
+        else:
+            bad_entries += 1
+    if bad_entries:
+        rep.report("FAIL", f"{name}: 'warnings' contains {bad_entries} non-string item(s)")
+    return valid
 
 
 def _extract_anchor_z(record: dict[str, Any]) -> float | None:
@@ -188,9 +215,7 @@ def check_calibration_files(
                 if r is not None
             ]
             max_res = max(residuals) if residuals else None
-            warnings = [
-                str(w) for w in (record.get("warnings") or []) if isinstance(w, str) and w.strip()
-            ]
+            warnings = _parse_warnings_field(level_path.name, record, rep)
             parts: list[str] = []
             if centre_z is not None:
                 parts.append(f"centre z={centre_z:.2f} mm")
@@ -219,7 +244,7 @@ def check_calibration_files(
             ):
                 rep.report(
                     "WARN",
-                    f"DOBOT_TABLET_Z ({active_tablet_z:.2f} mm) differs from tablet_level.json "
+                    f"active tablet z ({active_tablet_z:.2f} mm) differs from tablet_level.json "
                     f"({ref_z:.2f} mm) by {abs(active_tablet_z - ref_z):.2f} mm",
                 )
 
@@ -235,9 +260,7 @@ def check_calibration_files(
             anchor_z = _extract_anchor_z(record)
             tilt = finite_number(record.get("tilt_deg"))
             xy = _extract_anchor_xy(record)
-            warnings = [
-                str(w) for w in (record.get("warnings") or []) if isinstance(w, str) and w.strip()
-            ]
+            warnings = _parse_warnings_field(anchor_path.name, record, rep)
             stamp = record.get("timestamp") or record.get("saved_at")
             parts = []
             if anchor_z is not None:
@@ -260,9 +283,52 @@ def check_calibration_files(
             ):
                 rep.report(
                     "WARN",
-                    f"DOBOT_TABLET_Z ({active_tablet_z:.2f} mm) differs from tablet_anchor.json "
+                    f"active tablet z ({active_tablet_z:.2f} mm) differs from tablet_anchor.json "
                     f"({anchor_z:.2f} mm) by {abs(active_tablet_z - anchor_z):.2f} mm",
                 )
+
+
+def _check_screen_freshness(
+    shown: dict[str, Any],
+    *,
+    max_age_s: float = SCREEN_STALE_AFTER_S,
+    now: datetime | None = None,
+) -> tuple[bool, str | None]:
+    """Return `(is_fresh, failure_reason)` for `shown['at']`."""
+    raw_at = shown.get("at")
+    if not isinstance(raw_at, str) or not raw_at.strip():
+        return (
+            False,
+            "tablet /api/screen report has no timestamp ('at' missing); "
+            "reopen the tablet page on the iPad and tap for fullscreen",
+        )
+    try:
+        reported_at = datetime.fromisoformat(raw_at.strip())
+    except ValueError:
+        return (
+            False,
+            f"tablet /api/screen report has invalid timestamp {raw_at!r}; "
+            "reopen the tablet page on the iPad",
+        )
+    if now is None:
+        current = (
+            datetime.now(reported_at.tzinfo) if reported_at.tzinfo is not None else datetime.now()
+        )
+    elif reported_at.tzinfo is not None and now.tzinfo is None:
+        current = now.astimezone(reported_at.tzinfo)
+    elif reported_at.tzinfo is None and now.tzinfo is not None:
+        current = now.replace(tzinfo=None)
+    else:
+        current = now
+    age_s = (current - reported_at).total_seconds()
+    if age_s > max_age_s:
+        return (
+            False,
+            f"tablet screen report is stale ({age_s:.1f} s old, limit {max_age_s:g} s) — "
+            "the iPad may have slept or disconnected; reopen the tablet page and tap for "
+            "fullscreen",
+        )
+    return True, None
 
 
 def check_app_and_screen(
@@ -270,25 +336,30 @@ def check_app_and_screen(
     *,
     app_url: str | None = None,
     timeout: float = HTTP_TIMEOUT_S,
-) -> None:
-    """Verify app server `/api/current` and `/api/screen` (`shown.display == fullscreen`, `app`)."""
+    max_screen_age_s: float = SCREEN_STALE_AFTER_S,
+    now: datetime | None = None,
+) -> str | None:
+    """Verify app server `/api/current` and a recent fullscreen `app` report on `/api/screen`.
+
+    Returns the resolved app URL if valid, else None.
+    """
     try:
         base_url = resolve_app_url(app_url)
     except ValueError as error:
         rep.report("FAIL", str(error))
-        return
+        return None
 
     try:
-        current = probe_http_json(f"{base_url}/api/current", timeout=timeout)
+        current = preflight.probe_http_json(f"{base_url}/api/current", timeout=timeout)
     except ProbeError as error:
         rep.report(
             "FAIL",
             f"tablet app unreachable at {base_url} ({error}) — start with `python app/server.py`",
         )
-        return
+        return base_url
     if "trial_id" not in current:
         rep.report("FAIL", f"{base_url}/api/current returned unexpected JSON (missing trial_id)")
-        return
+        return base_url
     rep.report(
         "OK",
         f"tablet app /api/current OK at {base_url} "
@@ -296,10 +367,10 @@ def check_app_and_screen(
     )
 
     try:
-        screen = probe_http_json(f"{base_url}/api/screen", timeout=timeout)
+        screen = preflight.probe_http_json(f"{base_url}/api/screen", timeout=timeout)
     except ProbeError as error:
         rep.report("FAIL", f"tablet app /api/screen failed ({error})")
-        return
+        return base_url
 
     server_mode = screen.get("mode")
     if server_mode != "app":
@@ -316,7 +387,7 @@ def check_app_and_screen(
             "no tablet page reported /api/screen yet (shown is null): open the app URL on the "
             "iPad and tap once to enter fullscreen",
         )
-        return
+        return base_url
 
     shown_mode = shown.get("mode")
     display = shown.get("display")
@@ -331,6 +402,11 @@ def check_app_and_screen(
             f"tablet reports shown.display={display!r}, expected 'fullscreen' "
             "(tap the iPad page once for fullscreen)",
         )
+    is_fresh, stale_reason = _check_screen_freshness(shown, max_age_s=max_screen_age_s, now=now)
+    if not is_fresh and stale_reason is not None:
+        screen_ok = False
+        rep.report("FAIL", stale_reason)
+
     if screen_ok and server_mode == "app":
         rep.report(
             "OK",
@@ -348,6 +424,7 @@ def check_app_and_screen(
         and shown_ver < srv_ver
     ):
         rep.report("WARN", f"tablet shown.version={shown_ver} lags server version={srv_ver}")
+    return base_url
 
 
 def format_demo_commands(
@@ -355,10 +432,16 @@ def format_demo_commands(
     jump_mm: float = DEFAULT_JUMP_MM,
     trials: int = DEFAULT_DEMO_TRIALS,
     chart_port: int | None = None,
+    server_url: str | None = None,
 ) -> str:
-    """Return ready-to-paste Friday Demo v1 commands with matching --jump-mm and ?bump=."""
+    """Return ready-to-paste Friday Demo v1 commands (matching --jump-mm, ?bump=, and --server).
+
+    Omits `--yes` on the real-arm command so `run_tap_bench.py` still prints its safety checklist
+    until the operator explicitly confirms motion.
+    """
     port = _chart_port() if chart_port is None else chart_port
     jump = f"{jump_mm:g}"
+    server_flag = f" --server {shlex.quote(server_url)}" if server_url else ""
     lines = [
         f"Friday Demo v1 commands (--corrector affine, matching --jump-mm {jump} & ?bump={jump}):",
         "  1. Tablet app (if not running):",
@@ -366,12 +449,13 @@ def format_demo_commands(
         "  2. Live chart (open in browser / projector):",
         f"     python scripts/live_chart.py --port {port}",
         f"     URL: http://127.0.0.1:{port}/?bump={jump}",
-        "  3. Live Dobot demo run (4-corner calibrate + affine corrector):",
+        "  3. Live Dobot demo run (dry-run checklist first; add --yes only after confirming",
+        "     approach check, clear workspace, and iPad fullscreen with finger mode off):",
         f"     python scripts/run_tap_bench.py --tapper dobot --corrector affine "
-        f"--jump-mm {jump} --trials {trials} --calibrate --yes",
+        f"--jump-mm {jump} --trials {trials} --calibrate{server_flag}",
         "  4. Offline sim backup (zero hardware):",
         f"     python scripts/run_tap_bench.py --tapper sim --corrector affine "
-        f"--jump-mm {jump} --trials 60 --bump-at 30",
+        f"--jump-mm {jump} --trials 60 --bump-at 30{server_flag}",
     ]
     return "\n".join(lines)
 
@@ -382,7 +466,7 @@ def run_preflight(
     results_dir: Path | None = None,
     timeout: float = HTTP_TIMEOUT_S,
     quiet: bool = False,
-) -> Reporter:
+) -> tuple[Reporter, str | None]:
     rep = Reporter(quiet=quiet)
     active_z = check_env_and_dobot(rep, timeout=timeout)
     check_calibration_files(
@@ -390,9 +474,9 @@ def run_preflight(
         results_dir or (config.REPO_ROOT / "results"),
         active_tablet_z=active_z,
     )
-    check_app_and_screen(rep, app_url=app_url, timeout=timeout)
+    resolved_app = check_app_and_screen(rep, app_url=app_url, timeout=timeout)
     check_vlm_health(rep, timeout=timeout)
-    return rep
+    return rep, resolved_app
 
 
 # -- Offline rehearsal mode (--rehearse) -------------------------------------------------------
@@ -408,7 +492,7 @@ def verify_rehearsal_outputs(
     bump_peak_min_mm: float = REHEARSE_BUMP_PEAK_MIN_MM,
     post_bump_max_mm: float = REHEARSE_POST_BUMP_MAX_MM,
 ) -> RehearsalReport:
-    """Verify `trials.csv` & `taps.csv` rows, pre-bump convergence, and post-bump recovery."""
+    """Verify `trials.csv` & `taps.csv` rows, coordinate consistency, convergence, and recovery."""
     issues: list[str] = []
     errors: list[float] = []
     trial_ids: list[int] = []
@@ -424,11 +508,13 @@ def verify_rehearsal_outputs(
             reader = csv.DictReader(handle)
             required_cols = {
                 "trial_id",
-                "error_mm",
+                "target_x_mm",
+                "target_y_mm",
                 "command_x_mm",
                 "command_y_mm",
                 "touch_x_mm",
                 "touch_y_mm",
+                "error_mm",
             }
             missing_cols = required_cols - set(reader.fieldnames or [])
             if missing_cols:
@@ -437,18 +523,32 @@ def verify_rehearsal_outputs(
                 for row in reader:
                     tid = finite_number(row.get("trial_id"))
                     err = finite_number(row.get("error_mm"))
-                    coords_ok = all(
-                        finite_number(row.get(col)) is not None
-                        for col in ("command_x_mm", "command_y_mm", "touch_x_mm", "touch_y_mm")
-                    )
+                    gx = finite_number(row.get("target_x_mm"))
+                    gy = finite_number(row.get("target_y_mm"))
+                    cx = finite_number(row.get("command_x_mm"))
+                    cy = finite_number(row.get("command_y_mm"))
+                    tx = finite_number(row.get("touch_x_mm"))
+                    ty = finite_number(row.get("touch_y_mm"))
                     if (
                         tid is None
                         or not tid.is_integer()
                         or err is None
                         or err < 0
-                        or not coords_ok
+                        or gx is None
+                        or gy is None
+                        or cx is None
+                        or cy is None
+                        or tx is None
+                        or ty is None
                     ):
                         issues.append(f"trials.csv has invalid row: {row!r}")
+                        break
+                    computed_err = math.hypot(tx - gx, ty - gy)
+                    if abs(err - computed_err) > TRIAL_ERROR_TOL_MM:
+                        issues.append(
+                            f"trials.csv trial {int(tid)}: error_mm={err:.3f} does not match "
+                            f"|touch - target|={computed_err:.3f} mm"
+                        )
                         break
                     trial_ids.append(int(tid))
                     errors.append(err)
@@ -540,8 +640,11 @@ def _wait_server_ready(base_url: str, *, timeout_s: float = 5.0) -> None:
     deadline = time.monotonic() + timeout_s
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            probe_http_json(f"{base_url}/api/current", timeout=0.5)
+            preflight.probe_http_json(f"{base_url}/api/current", timeout=min(0.5, remaining))
             return
         except ProbeError as error:
             last_error = error
@@ -741,13 +844,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.rehearse:
         return run_rehearsal(jump_mm=args.jump_mm)
 
-    rep = run_preflight(
+    rep, resolved_app = run_preflight(
         app_url=args.app_url,
         results_dir=args.results_dir,
         timeout=args.timeout,
     )
     print()
-    print(format_demo_commands(jump_mm=args.jump_mm, trials=args.trials))
+    print(
+        format_demo_commands(
+            jump_mm=args.jump_mm,
+            trials=args.trials,
+            server_url=resolved_app,
+        )
+    )
     if not rep.failures:
         suffix = f" ({rep.warnings} warning(s))" if rep.warnings else ""
         print(f"\nDemo preflight PASSED{suffix}.")
