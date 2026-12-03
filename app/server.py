@@ -16,6 +16,7 @@ import math
 import random
 import sys
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -44,27 +45,45 @@ CSV_COLUMNS = [
     "screen_h",
     "server_time",
     "angle_deg",
+    "run_id",
 ]
+
+# How many past trials the server remembers, so a late tap is scored against its own trial.
+TRIAL_HISTORY_SIZE = 1000
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 
+# When this server started (ISO 8601). trial_id starts again at 1 after a restart, so the page and
+# the robot loop compare run_id to notice a restart even when a trial_id repeats.
+RUN_ID = datetime.now().astimezone().isoformat(timespec="seconds")
+
 # The trial shown right now. trial_id 0 means "nothing shown yet".
 # `aspect` is the screen width / height the target was turned for: the page draws the photo for
 # that shape, so the grab point stays on the target even if the page is resized later.
-current = {"trial_id": 0, "object": None, "image": None, "target": None, "angle": 0, "aspect": None}
+current = {
+    "trial_id": 0,
+    "object": None,
+    "image": None,
+    "target": None,
+    "angle": 0,
+    "aspect": None,
+    "run_id": RUN_ID,
+}
 
 # Width / height of the tablet screen. The page tells us when it polls /api/current.
 # We need it to rotate the grab point exactly like the page rotates the picture.
 screen_aspect: float | None = None
 
-# Trials that already got their tap. One tap per trial: a quick double tap is ignored.
-tapped_trials: set[int] = set()
+# Trials that already got their tap, keyed by (run_id, trial_id). One tap per trial per run:
+# a quick double tap is ignored, while a late tap from an earlier server run never blocks this run.
+tapped_trials: set[tuple[str, int]] = set()
 
-# The photo angle of every trial, so a late tap is saved with its own trial's angle.
-trial_angles: dict[int, float] = {}
+# The last TRIAL_HISTORY_SIZE trials: trial_id -> {"target", "object", "angle"}. A tap is scored
+# against its own trial from here, so a late tap (sent after the next trial started) is still right.
+trial_history: OrderedDict[int, dict] = OrderedDict()
 
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
@@ -99,17 +118,32 @@ def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
     return {"x": round(0.5 + rx / aspect, 5), "y": round(0.5 + ry, 5)}
 
 
+def archive_old_taps() -> None:
+    """Rename results/taps.csv if an older server wrote it with different columns.
+
+    Call this while holding `lock`, before starting a new trial or saving a tap, so readers like
+    bench_app.py never count rows from an old file that is about to be archived.
+    """
+    if not TAPS_FILE.exists():
+        return
+    with TAPS_FILE.open(newline="", encoding="utf-8") as f:
+        header = next(csv.reader(f), None)
+    if header != CSV_COLUMNS:
+        # Written by an older server with other columns: appending would misalign every row.
+        # Keep it under a new name and start a fresh file.
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive = TAPS_FILE.with_name(f"taps-old-{stamp}.csv")
+        suffix = 1
+        while archive.exists():
+            archive = TAPS_FILE.with_name(f"taps-old-{stamp}-{suffix}.csv")
+            suffix += 1
+        TAPS_FILE.rename(archive)
+
+
 def save_tap(row: dict) -> None:
     """Append one tap to results/taps.csv, writing the header the first time."""
     TAPS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if TAPS_FILE.exists():
-        with TAPS_FILE.open(newline="", encoding="utf-8") as f:
-            header = next(csv.reader(f), None)
-        if header != CSV_COLUMNS:
-            # Written by an older server with other columns: appending would misalign every row.
-            # Keep it under a new name and start a fresh file.
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            TAPS_FILE.rename(TAPS_FILE.with_name(f"taps-old-{stamp}.csv"))
+    archive_old_taps()
     new_file = not TAPS_FILE.exists()
     with TAPS_FILE.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
@@ -168,6 +202,7 @@ def next_trial():
             angle = round(random.uniform(-limit, limit), 1)
     target = rotate_point(obj["grab"]["x"], obj["grab"]["y"], angle, aspect or 1.0)
     with lock:
+        archive_old_taps()
         current.update(
             trial_id=current["trial_id"] + 1,
             object=obj["object"],
@@ -176,7 +211,13 @@ def next_trial():
             angle=angle,
             aspect=aspect if angle else None,
         )
-        trial_angles[current["trial_id"]] = angle
+        trial_history[current["trial_id"]] = {
+            "target": target,
+            "object": obj["object"],
+            "angle": angle,
+        }
+        while len(trial_history) > TRIAL_HISTORY_SIZE:
+            trial_history.popitem(last=False)  # forget the oldest trial
         return jsonify(current)
 
 
@@ -186,22 +227,34 @@ def tap():
     data = request.get_json(force=True)
     touch = data["touch"]
     trial_id = data.get("trial_id")
+    raw_run_id = data.get("run_id")
+    # Omitted run_id (e.g. SimTapper) means this server run; any other value keeps its own run_id.
+    sender_run = RUN_ID if raw_run_id is None else str(raw_run_id)
+    note = None  # extra explanation for the reply, e.g. when the trial is unknown
     # The whole check-save-mark sequence holds the lock, so two copies of one tap can't both save.
     with lock:
-        if trial_id and trial_id in tapped_trials:
-            # Second tap for the same trial (double tap or stylus bounce): don't save it.
+        if trial_id and (sender_run, trial_id) in tapped_trials:
+            # Second tap for the same trial in the same run (double tap or bounce): don't save it.
             return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
-        # Read the shared trial once, so a /api/next in the middle can't change it under us.
-        target = current["target"]
-        object_name = current["object"]
-        angle = trial_angles.get(trial_id, 0.0) if trial_id else 0.0  # trial 0: no photo shown
-        if not trial_id or target is None:
+        # Score the tap against ITS OWN trial (looked up by trial_id), not the one shown now:
+        # a late tap for trial 3 that arrives after trial 4 started still uses trial 3's target.
+        trial = trial_history.get(trial_id) if trial_id and sender_run == RUN_ID else None
+        no_target = {"x": None, "y": None}
+        if not trial_id:
             # trial_id 0 = the sender saw no target: save the touch, but there is no error.
-            target, object_name = {"x": None, "y": None}, None
+            target, object_name, angle = no_target, None, 0.0
             dx = dy = dist = None
+        elif trial is None:
+            # A trial this server run doesn't know (server restarted, or too old): save the touch
+            # with empty target and error columns, and say why in the reply.
+            target, object_name, angle = no_target, None, None
+            dx = dy = dist = None
+            note = (
+                f"trial {trial_id} is unknown to this server run (restarted, or more than "
+                f"{TRIAL_HISTORY_SIZE} trials ago): tap saved without target or error"
+            )
         else:
-            # A tap might arrive for an old trial; it is still saved, against the current target.
-            # TODO (server owner): keep a history of targets so old trial_ids use their own target.
+            target, object_name, angle = trial["target"], trial["object"], trial["angle"]
             dx = touch["x"] - target["x"]
             dy = touch["y"] - target["y"]
             dist = math.hypot(dx, dy)
@@ -224,23 +277,28 @@ def tap():
                 "screen_h": screen_px.get("h"),
                 "server_time": datetime.now().astimezone().isoformat(),
                 "angle_deg": angle,
+                "run_id": sender_run,
             }
         )
         # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
         if trial_id:
-            tapped_trials.add(trial_id)
+            tapped_trials.add((sender_run, trial_id))
     error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}
-    return jsonify({"ok": True, "error": error})
+    reply = {"ok": True, "error": error}
+    if note:
+        reply["note"] = note
+    return jsonify(reply)
 
 
 @app.get("/api/taps")
 def taps():
     """Saved taps of trials after ?since=TRIAL_ID (default 0, so trial-0 taps need ?since=-1)."""
-    if not TAPS_FILE.exists():
-        return jsonify([])
     since = request.args.get("since", type=int, default=0)
-    with TAPS_FILE.open(newline="", encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
+    with lock:  # never read while /api/next or /api/tap is archiving or appending to the file
+        if not TAPS_FILE.exists():
+            return jsonify([])
+        with TAPS_FILE.open(newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
     return jsonify(rows)
 
 
