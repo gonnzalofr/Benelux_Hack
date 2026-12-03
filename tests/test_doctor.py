@@ -420,3 +420,110 @@ def test_vlm_unreachable_is_warn_and_malformed_url_is_fail(monkeypatch):
     rep2 = preflight.Reporter(quiet=True)
     preflight.check_vlm_health(rep2, timeout=0.5)
     assert rep2.failures == 1
+
+
+def test_dobot_url_warns_on_cleartext_http_token_for_non_loopback_only(monkeypatch):
+    probed: list[str] = []
+
+    def fake_probe(url: str, **kwargs: Any) -> dict[str, Any]:
+        probed.append(url)
+        return {"ok": True, "connected": False, "busy": False, "fault": None, "tablet": None}
+
+    monkeypatch.setattr(preflight, "probe_http_json", fake_probe)
+
+    # Non-loopback http:// + token -> non-blocking WARN before probe, probe still succeeds.
+    _patch_env(
+        monkeypatch,
+        {"DOBOT_URL": "http://192.168.1.50:8070", "DOBOT_API_TOKEN": "secret-token"},
+    )
+    rep = preflight.Reporter(quiet=True)
+    status = preflight.check_dobot_connection(rep, None, timeout=2.0)
+    assert status.healthy is True
+    assert rep.failures == 0
+    assert probed == ["http://192.168.1.50:8070/health"]
+    warns = [r.message for r in rep.results if r.level == "WARN"]
+    assert len(warns) == 1
+    assert "cleartext HTTP" in warns[0]
+    assert "https://" in warns[0].lower() or "tunnel" in warns[0].lower()
+
+    # Loopback hosts, https://, and unauthenticated http:// must NOT emit the cleartext warning.
+    for env in (
+        {"DOBOT_URL": "http://127.0.0.1:8070", "DOBOT_API_TOKEN": "secret-token"},
+        {"DOBOT_URL": "http://localhost:8070", "DOBOT_API_TOKEN": "secret-token"},
+        {"DOBOT_URL": "http://[::1]:8070", "DOBOT_API_TOKEN": "secret-token"},
+        {"DOBOT_URL": "https://jetson.local:8070", "DOBOT_API_TOKEN": "secret-token"},
+        {"DOBOT_URL": "http://192.168.1.50:8070"},
+    ):
+        _patch_env(monkeypatch, env)
+        rep_ok = preflight.Reporter(quiet=True)
+        preflight.check_dobot_connection(rep_ok, None, timeout=2.0)
+        assert rep_ok.failures == 0
+        assert rep_ok.warnings == 0, f"unexpected warning for {env}: {rep_ok.results}"
+
+
+def test_probe_http_json_bypasses_ambient_proxy_for_auth_and_loopback(monkeypatch):
+    # Credentialed non-loopback probe must attach ProxyHandler({}) and _NoRedirectHandler.
+    seen_handlers: list[tuple[Any, ...]] = []
+
+    class FakeReply:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __enter__(self) -> FakeReply:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def read(self, _n: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b'{"ok": true}'
+
+    class FakeOpener:
+        def open(self, _req: Any, timeout: float = 2.0) -> FakeReply:
+            return FakeReply()
+
+    def fake_build_opener(*handlers: Any) -> FakeOpener:
+        seen_handlers.append(handlers)
+        return FakeOpener()
+
+    monkeypatch.setattr(preflight.urllib.request, "build_opener", fake_build_opener)
+    preflight.probe_http_json(
+        "http://192.168.1.50:8070/health",
+        headers={"Authorization": "Bearer secret"},
+    )
+    auth_handlers = seen_handlers[-1]
+    assert any(
+        isinstance(h, preflight.urllib.request.ProxyHandler) and h.proxies == {}
+        for h in auth_handlers
+    )
+    assert any(isinstance(h, preflight._NoRedirectHandler) for h in auth_handlers)
+
+    # Loopback probe without auth must also bypass ambient proxies end-to-end.
+    monkeypatch.undo()
+    srv, url, _ = _start_json_server({"/health": (200, {"ok": True})})
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        payload = preflight.probe_http_json(f"{url}/health", timeout=2.0)
+        assert payload == {"ok": True}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dobot_url_health_requires_ok_true(monkeypatch):
+    srv, url, _ = _start_json_server({"/health": (200, {"status": "wrong-service"})})
+    try:
+        _patch_env(monkeypatch, {"DOBOT_URL": url})
+        rep = preflight.Reporter(quiet=True)
+        status = preflight.check_dobot_connection(rep, None, timeout=2.0)
+        assert status.healthy is False
+        assert rep.failures == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()

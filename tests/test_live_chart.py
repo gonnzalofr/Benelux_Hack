@@ -311,10 +311,12 @@ const makeEl = () => ({
   hidden: false, textContent: "", className: "", style: {},
   firstChild: { textContent: "" },
   children: [],
+  listeners: {},
   clientWidth: 800, clientHeight: 400, width: 800, height: 400,
   offsetWidth: 120, offsetHeight: 40,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 400 }),
   classList: { remove() {}, add() {} },
-  addEventListener() {},
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
   append(...kids) { this.children.push(...kids); },
   replaceChildren(...kids) { this.children = kids; },
   getAttribute: () => null,
@@ -449,3 +451,71 @@ def test_chart_gap_query_param_clamps_safely(search, expected_gap):
         assert res["marks"] == [4]
     else:
         assert res["marks"] == []
+
+
+def test_chart_worse_color_touch_pointerup_and_prototype_safe_pictures():
+    html = (SCRIPTS.parent / "chart" / "index.html").read_text(encoding="utf-8")
+    assert ".better small.worse" in html
+    assert "var(--bad)" in html
+
+    snippet = r"""
+const worseCsv = [
+  "trial_id,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+  "1,10,10,11.2,11.6,2.30,1700000001",
+  "2,10,10,11.2,11.6,2.30,1700000002",
+  "3,10,10,11.2,11.6,2.30,1700000003",
+  "4,10,10,11.2,11.6,2.30,1700000004",
+  "5,10,10,11.2,11.6,2.30,1700000005",
+].join("\n");
+({ errors, raw, ids, times } = parseCsv(worseCsv));
+updateStats(false);
+const worseClass = __els.betterNote.className;
+
+// Reset clears the worse class as well as the text.
+errors = [];
+updateStats(false);
+const resetClass = __els.betterNote.className;
+
+// Touch pointerup and pointercancel clear hover; mouse pointerup keeps hover.
+({ errors, raw, ids, times } = parseCsv(worseCsv));
+draw();
+const fire = (type, ev = {}) => {
+  for (const fn of __els.plot.listeners[type] || []) {
+    fn({ currentTarget: __els.plot, clientX: 200, pointerType: "touch", ...ev });
+  }
+};
+fire("pointerdown", { pointerType: "mouse" });
+const afterDown = hover;
+fire("pointerup", { pointerType: "mouse" });
+const afterMouseUp = hover;
+fire("pointerup", { pointerType: "touch" });
+const afterTouchUp = hover;
+fire("pointerdown", { pointerType: "touch" });
+const afterTouchDown = hover;
+fire("pointercancel", { pointerType: "touch" });
+const afterCancel = hover;
+
+// Object names colliding with Object.prototype must not produce an image src.
+tablet = new Map([[5, [{
+  object: "toString", angle: 0, target: [0.5, 0.5], touch: [0.5, 0.5],
+  aspect: 1.6, at: 1700000005, bg: null, lightDeg: NaN, light: NaN,
+}]]]);
+updateReplay();
+const protoImgHidden = __els.objImg.hidden;
+const protoImgSrc = __els.objImg.src || null;
+
+return {
+  worseClass, resetClass, afterDown, afterMouseUp, afterTouchUp,
+  afterTouchDown, afterCancel, protoImgHidden, protoImgSrc,
+};
+"""
+    res = _run_chart_js("", snippet)
+    assert res["worseClass"] == "worse"
+    assert res["resetClass"] == ""
+    assert res["afterDown"] is not None
+    assert res["afterMouseUp"] == res["afterDown"]
+    assert res["afterTouchUp"] is None
+    assert res["afterTouchDown"] is not None
+    assert res["afterCancel"] is None
+    assert res["protoImgHidden"] is True
+    assert res["protoImgSrc"] is None

@@ -7,6 +7,7 @@ Used by `scripts/doctor.py` and `scripts/demo_preflight.py`.
 from __future__ import annotations
 
 import importlib.metadata
+import ipaddress
 import json
 import math
 import time
@@ -111,8 +112,26 @@ def validate_http_url(name: str, raw_url: str) -> str:
     return cleaned
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Return True for localhost or any loopback IP literal (127.0.0.0/8, ::1)."""
+    cleaned = host.strip().rstrip(".").lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _unwrap_response(response: Any) -> Any:
+    if isinstance(response, urllib.error.HTTPError) and response.fp is not None:
+        return response.fp
+    return response
+
+
 def _set_response_timeout(response: Any, remaining_s: float) -> None:
-    raw_fp = getattr(response, "fp", None)
+    target = _unwrap_response(response)
+    raw_fp = getattr(target, "fp", None)
     sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
     if sock is not None and hasattr(sock, "settimeout"):
         try:
@@ -123,14 +142,15 @@ def _set_response_timeout(response: Any, remaining_s: float) -> None:
 
 def _read_bounded(response: Any, max_bytes: int, deadline: float, timeout: float) -> bytes:
     """Read up to `max_bytes` from `response` without exceeding total wall-clock `deadline`."""
-    reader = getattr(response, "read1", response.read)
+    target = _unwrap_response(response)
+    reader = getattr(target, "read1", target.read)
     chunks: list[bytes] = []
     total = 0
     while total < max_bytes:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProbeError(f"timed out after {timeout:g} s")
-        _set_response_timeout(response, remaining)
+        _set_response_timeout(target, remaining)
         chunk = reader(min(READ_CHUNK_BYTES, max_bytes - total))
         if not chunk:
             break
@@ -148,11 +168,16 @@ def probe_http_json(
     """Read-only HTTP GET returning a parsed JSON object (bounded size and total deadline)."""
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     has_auth = any(k.lower() == "authorization" for k in (headers or {}))
-    opener = (
-        urllib.request.build_opener(_NoRedirectHandler())
-        if has_auth
-        else urllib.request.build_opener()
-    )
+    host = urlsplit(url).hostname or ""
+    handlers: list[Any] = []
+    if has_auth:
+        # Never forward bearer tokens via HTTP redirects or ambient HTTP proxies.
+        handlers.append(_NoRedirectHandler())
+        handlers.append(urllib.request.ProxyHandler({}))
+    elif _is_loopback_host(host):
+        # Keep loopback probes (e.g. offline rehearsal) strictly local even with proxy env vars.
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     deadline = time.monotonic() + timeout
     try:
         with opener.open(req, timeout=timeout) as reply:
@@ -272,6 +297,14 @@ def check_dobot_connection(
         token = config.get("DOBOT_API_TOKEN")
         if token:
             headers["Authorization"] = f"Bearer {token}"
+            parts = urlsplit(dobot_url)
+            if parts.scheme == "http" and not _is_loopback_host(parts.hostname or ""):
+                rep.report(
+                    "WARN",
+                    f"DOBOT_URL={dobot_url} sends DOBOT_API_TOKEN over cleartext HTTP; "
+                    "use https:// or an encrypted tunnel (Wendy Cloud / SSH) for remote "
+                    "deployments",
+                )
         remote_surface_z: float | None = None
         healthy = False
         try:
@@ -286,11 +319,9 @@ def check_dobot_connection(
                 rep.report("FAIL", f"DOBOT_URL={dobot_url} /health unreachable ({error})")
         else:
             fault = health.get("fault")
-            if fault or health.get("ok") is False:
-                rep.report(
-                    "FAIL",
-                    f"DOBOT_URL={dobot_url} /health reports fault: {fault or 'ok=false'}",
-                )
+            if fault or health.get("ok") is not True:
+                reason = fault or f"ok={health.get('ok')!r}"
+                rep.report("FAIL", f"DOBOT_URL={dobot_url} /health reports fault: {reason}")
             else:
                 healthy = True
                 tablet = health.get("tablet")

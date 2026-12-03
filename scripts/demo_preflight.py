@@ -453,7 +453,8 @@ def format_demo_commands(
         "     approach check, clear workspace, and iPad fullscreen with finger mode off):",
         f"     python scripts/run_tap_bench.py --tapper dobot --corrector affine "
         f"--jump-mm {jump} --trials {trials} --calibrate{server_flag}",
-        "  4. Offline sim backup (zero hardware):",
+        "  4. Sim backup on the tablet app (zero hardware; overwrites results/trials.csv —",
+        "     use `python scripts/demo_preflight.py --rehearse` for an isolated offline check):",
         f"     python scripts/run_tap_bench.py --tapper sim --corrector affine "
         f"--jump-mm {jump} --trials 60 --bump-at 30{server_flag}",
     ]
@@ -697,102 +698,117 @@ def run_rehearsal(
         http = make_server(
             "127.0.0.1", 0, server_mod.app, threaded=True, request_handler=QuietHandler
         )
+        server_started = False
         server_thread = threading.Thread(target=http.serve_forever, daemon=True)
-        server_thread.start()
-        base_url = f"http://127.0.0.1:{http.server_port}"
-        proc: subprocess.Popen[str] | None = None
-
         try:
-            _wait_server_ready(base_url)
-            print(f"OK    started offline app/server.py on {base_url}")
+            server_thread.start()
+            server_started = True
+            base_url = f"http://127.0.0.1:{http.server_port}"
+            proc: subprocess.Popen[str] | None = None
 
-            env = dict(os.environ)
-            src_dir = str(REPO_ROOT / "src")
-            existing_pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
-            env.pop("APP_URL", None)
-            env.pop("APP_PORT", None)
+            try:
+                _wait_server_ready(base_url)
+                print(f"OK    started offline app/server.py on {base_url}")
 
-            cmd = [
-                sys.executable,
-                str(RUN_TAP_BENCH_PATH),
-                "--tapper",
-                "sim",
-                "--corrector",
-                "affine",
-                "--jump-mm",
-                f"{jump_mm:g}",
-                "--trials",
-                str(trials),
-                "--bump-at",
-                str(bump_at),
-                "--seed",
-                str(seed),
-                "--server",
-                base_url,
-                "--out",
-                str(trials_csv),
-            ]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-            if proc.returncode != 0:
-                print(f"FAIL  run_tap_bench.py exited with code {proc.returncode}")
-                if stdout.strip():
-                    print("stdout tail:\n" + "\n".join(stdout.strip().splitlines()[-10:]))
-                if stderr.strip():
-                    print("stderr tail:\n" + "\n".join(stderr.strip().splitlines()[-10:]))
+                # Strip ambient proxy vars so the rehearsal stays strictly on loopback.
+                proxy_keys = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+                env = {k: v for k, v in os.environ.items() if k.lower() not in proxy_keys}
+                env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+                if os.name != "nt":
+                    env["no_proxy"] = "127.0.0.1,localhost,::1"
+                src_dir = str(REPO_ROOT / "src")
+                existing_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = (
+                    f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+                )
+                env.pop("APP_URL", None)
+                env.pop("APP_PORT", None)
+
+                cmd = [
+                    sys.executable,
+                    str(RUN_TAP_BENCH_PATH),
+                    "--tapper",
+                    "sim",
+                    "--corrector",
+                    "affine",
+                    "--jump-mm",
+                    f"{jump_mm:g}",
+                    "--trials",
+                    str(trials),
+                    "--bump-at",
+                    str(bump_at),
+                    "--seed",
+                    str(seed),
+                    "--server",
+                    base_url,
+                    "--out",
+                    str(trials_csv),
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+                if proc.returncode != 0:
+                    print(f"FAIL  run_tap_bench.py exited with code {proc.returncode}")
+                    if stdout.strip():
+                        print("stdout tail:\n" + "\n".join(stdout.strip().splitlines()[-10:]))
+                    if stderr.strip():
+                        print("stderr tail:\n" + "\n".join(stderr.strip().splitlines()[-10:]))
+                    return 1
+
+                report = verify_rehearsal_outputs(
+                    trials_csv,
+                    taps_csv,
+                    expected_trials=trials,
+                    bump_at=bump_at,
+                )
+                print(
+                    f"{'OK' if report.ok else 'FAIL':<4}  rehearsal: "
+                    f"trials={report.trials_count}, taps={report.taps_count}, "
+                    f"initial={report.initial_error_mm:.2f} mm, "
+                    f"pre-bump(5)={report.pre_bump_mean_mm:.2f} mm, "
+                    f"bump peak={report.bump_peak_mm:.2f} mm, "
+                    f"post-bump(5)={report.post_bump_mean_mm:.2f} mm"
+                )
+                for issue in report.issues:
+                    print(f"FAIL  {issue}")
+                return 0 if report.ok else 1
+            except subprocess.TimeoutExpired:
+                print(f"FAIL  run_tap_bench.py timed out after {timeout_s:g} s")
                 return 1
-
-            report = verify_rehearsal_outputs(
-                trials_csv,
-                taps_csv,
-                expected_trials=trials,
-                bump_at=bump_at,
-            )
-            print(
-                f"{'OK' if report.ok else 'FAIL':<4}  rehearsal: "
-                f"trials={report.trials_count}, taps={report.taps_count}, "
-                f"initial={report.initial_error_mm:.2f} mm, "
-                f"pre-bump(5)={report.pre_bump_mean_mm:.2f} mm, "
-                f"bump peak={report.bump_peak_mm:.2f} mm, "
-                f"post-bump(5)={report.post_bump_mean_mm:.2f} mm"
-            )
-            for issue in report.issues:
-                print(f"FAIL  {issue}")
-            return 0 if report.ok else 1
-        except subprocess.TimeoutExpired:
-            print(f"FAIL  run_tap_bench.py timed out after {timeout_s:g} s")
-            return 1
-        except (RuntimeError, OSError) as error:
-            print(f"FAIL  rehearsal setup failed: {error}")
-            return 1
-        except KeyboardInterrupt:
-            print("Stopped (Ctrl+C).")
-            return 130
+            except (RuntimeError, OSError) as error:
+                print(f"FAIL  rehearsal setup failed: {error}")
+                return 1
+            except KeyboardInterrupt:
+                print("Stopped (Ctrl+C).")
+                return 130
+            finally:
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.communicate(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.communicate(timeout=5.0)
+                    else:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                        if proc.stderr is not None:
+                            proc.stderr.close()
         finally:
-            if proc is not None:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.communicate(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.communicate(timeout=5.0)
-                else:
-                    if proc.stdout is not None:
-                        proc.stdout.close()
-                    if proc.stderr is not None:
-                        proc.stderr.close()
-            http.shutdown()
-            http.server_close()
-            server_thread.join(timeout=5.0)
+            try:
+                if server_started:
+                    http.shutdown()
+            finally:
+                http.server_close()
+                if server_started:
+                    server_thread.join(timeout=5.0)
 
 
 def main(argv: list[str] | None = None) -> int:

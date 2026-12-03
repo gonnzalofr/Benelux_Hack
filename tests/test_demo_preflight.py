@@ -411,3 +411,64 @@ def test_rehearse_end_to_end_offline_leaves_no_repo_artifacts(capsys):
         for p in (repo_results.iterdir() if repo_results.exists() else [])
     }
     assert after == before
+
+
+def test_rehearsal_strips_proxy_env_and_closes_server_if_proc_cleanup_fails(monkeypatch):
+    pytest.importorskip("flask")
+    import subprocess
+
+    preflight_mod = load_preflight()
+    captured_env: dict[str, str] = {}
+    server_events: list[str] = []
+
+    class FakeHttp:
+        server_port = 54321
+
+        def serve_forever(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            server_events.append("shutdown")
+
+        def server_close(self) -> None:
+            server_events.append("close")
+
+    class FailingTerminateProc:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            captured_env.update(kwargs["env"])
+            self.returncode = None
+            self.stdout = None
+            self.stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise subprocess.TimeoutExpired(cmd=["sim"], timeout=timeout or 1.0)
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            raise OSError("cannot terminate child")
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
+    monkeypatch.setattr("werkzeug.serving.make_server", lambda *_a, **_kw: FakeHttp())
+    monkeypatch.setattr(preflight_mod, "_wait_server_ready", lambda _url: None)
+    monkeypatch.setattr(preflight_mod.subprocess, "Popen", FailingTerminateProc)
+
+    with pytest.raises(OSError, match="cannot terminate child"):
+        preflight_mod.run_rehearsal(timeout_s=0.1)
+
+    assert not any(k.lower() in {"http_proxy", "https_proxy", "all_proxy"} for k in captured_env)
+    assert "127.0.0.1" in captured_env.get("NO_PROXY", "")
+    assert server_events == ["shutdown", "close"]
+
+
+def test_format_demo_commands_distinguishes_live_sim_backup_from_rehearse():
+    preflight_mod = load_preflight()
+    text = preflight_mod.format_demo_commands(
+        jump_mm=2.0, trials=40, chart_port=8050, server_url="http://127.0.0.1:5000"
+    )
+    assert "--server http://127.0.0.1:5000" in text
+    assert "results/trials.csv" in text
+    assert "--rehearse" in text
