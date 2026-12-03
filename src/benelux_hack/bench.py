@@ -130,6 +130,8 @@ class TabletFrame:
 
     def corners_px(self, inset_px: float = 0.0) -> list[Point]:
         w, h = self.size_px
+        if not (math.isfinite(inset_px) and 0.0 <= inset_px < min(w, h) / 2):
+            raise ValueError(f"calibration inset {inset_px} px must be in [0, {min(w, h) / 2:g})")
         i = inset_px
         return [(i, i), (w - i, i), (w - i, h - i), (i, h - i)]
 
@@ -160,6 +162,13 @@ class TabletGeometry:
 
     size_px: tuple[int, int]
     mm_per_px: float
+
+    def __post_init__(self) -> None:
+        w, h = self.size_px
+        if w <= 0 or h <= 0:
+            raise ValueError(f"screen size {self.size_px} px must be positive")
+        if not (math.isfinite(self.mm_per_px) and self.mm_per_px > 0):
+            raise ValueError(f"pixel pitch {self.mm_per_px} mm/px must be a positive number")
 
     @classmethod
     def from_ppi(cls, size_px: tuple[int, int], ppi: float) -> TabletGeometry:

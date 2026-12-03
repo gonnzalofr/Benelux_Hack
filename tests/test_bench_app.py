@@ -227,3 +227,33 @@ def test_dobot_guess_is_the_ipad_and_sim_keeps_its_tablet(monkeypatch):
     frame, inset_px = script.frame_guess("sim")
     assert frame == nominal_frame()
     assert inset_px == 100.0
+
+
+def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch):
+    from benelux_hack.dobot import DobotArm, TabletSetup, WorkspaceError
+
+    spec = importlib.util.spec_from_file_location("run_tap_bench", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    arm = DobotArm(port="FAKE", tablet=TabletSetup(surface_z=-50.0))
+
+    # Default iPad 11" (264 ppi) passes preflight cleanly.
+    monkeypatch.setenv("TABLET_PPI", "264")
+    frame, inset_px = script.frame_guess("dobot")
+    script.check_calibration_plan(frame, inset_px, arm)
+
+    # Low TABLET_PPI pushes near corners below x=150: refused before any tap or app trial.
+    monkeypatch.setenv("TABLET_PPI", "233.9")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(WorkspaceError):
+        script.check_calibration_plan(frame, inset_px, arm)
+
+    # Huge TABLET_PPI typo (e.g. 2640) makes inset >= h/2: refused instead of inverted taps.
+    monkeypatch.setenv("TABLET_PPI", "2640")
+    frame, inset_px = script.frame_guess("dobot")
+    with pytest.raises(ValueError, match="inset"):
+        script.check_calibration_plan(frame, inset_px, arm)
+    # main() also rejects it before contacting the server or opening the arm.
+    assert (
+        script.main(["--tapper", "dobot", "--calibrate", "--yes", "--server", "http://unused"]) == 1
+    )

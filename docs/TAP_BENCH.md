@@ -186,9 +186,12 @@ pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever un
   the app reports normalised touches, so only the mm size matters). `--tapper sim` keeps the
   simulator's 10.1" tablet.
 - The calibration corners are 19 mm in from each edge (`CALIBRATION_INSET_MM`): at x 160-280 mm,
-  y +-94.5 mm, reach <= 296 mm, inside the Dobot's workspace box (x 150-300, |y| <= 150, reach
-  <= 310). The iPad's near edge is at x = 141 mm, so targets in the strip within 9 mm of the
-  edge nearest the arm are out of reach and the arm refuses them; keep app targets out of it.
+  y +-94.5 mm, reach <= 296 mm, inside the Dobot's workspace box (x 150-300, |y| <= 150) and radial
+  reach limit (reach <= 310 mm). App targets must satisfy both limits: on the iPad, the near edge is
+  at x = 141 mm (the strip within ~9 mm of the edge nearest the arm is below x = 150), and the two
+  far corners sit at (298.9, +-113.5) mm with reach 320 mm > 310 mm (clipping ~31 mm along the top
+  edge and ~10 mm down each side edge, with only ~1 mm margin to x = 300). Keep app targets well
+  inside both the near edge and the far corners.
 
 Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
 

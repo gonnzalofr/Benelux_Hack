@@ -90,11 +90,29 @@ def mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else float("nan")
 
 
+def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
+    """Check all 4 calibration corners against the arm's workspace before any tap."""
+    from benelux_hack.dobot import DobotError, tap_waypoints
+
+    if arm.tablet is None:
+        raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
+    for corner_px in frame.corners_px(inset_px):
+        x, y = frame.to_mm(corner_px)
+        for point in tap_waypoints(x, y, arm.tablet):
+            arm.check(*point)
+
+
 def run(
-    args: argparse.Namespace, client: AppClient, tapper: Tapper, tablet: SimTablet | None
+    args: argparse.Namespace,
+    client: AppClient,
+    tapper: Tapper,
+    tablet: SimTablet | None,
+    frame: TabletFrame | None = None,
+    inset_px: float | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial."""
-    frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
+    if frame is None or inset_px is None:
+        frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
     if args.calibrate:
         frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
         print("Calibrated the tablet frame from 4 corner taps.")
@@ -151,6 +169,14 @@ def main(argv: list[str] | None = None) -> int:
         print("Not moving: re-run with --yes.")
         return 2
 
+    try:
+        frame, inset_px = frame_guess(args.tapper)
+        if args.calibrate:
+            frame.corners_px(inset_px)
+    except ValueError as error:
+        print(f"Bad tablet frame settings: {error}")
+        return 1
+
     client = AppClient(args.server)
     try:
         client.current()  # fail fast, before anything moves
@@ -162,12 +188,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.tapper == "sim":
             tablet = SimTablet(seed=args.seed)
-            errors = run(args, client, SimTapper(client, tablet), tablet)
+            errors = run(
+                args, client, SimTapper(client, tablet), tablet, frame=frame, inset_px=inset_px
+            )
         else:
-            from benelux_hack.dobot import DobotArm  # pydobot only needed here
+            from benelux_hack.dobot import DobotArm, DobotError  # pydobot only needed here
 
-            with DobotArm.from_config() as arm:  # leaving it (also on Ctrl+C) stops the arm
-                errors = run(args, client, DobotTapper(arm), None)
+            try:
+                arm = DobotArm.from_config()
+                if args.calibrate:
+                    check_calibration_plan(frame, inset_px, arm)
+            except (DobotError, ValueError) as error:
+                print(f"Refusing: {error}")
+                return 1
+            with arm:  # leaving it (also on Ctrl+C) stops the arm
+                errors = run(args, client, DobotTapper(arm), None, frame=frame, inset_px=inset_px)
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
         return 130
