@@ -39,6 +39,7 @@
 
   <script>
     let trial = { trial_id: 0, target: null };  // what the server says is shown now
+    let tapped = false;  // true after this trial's tap: ignore more touches until the next target
 
     const $ = (id) => document.getElementById(id);
 
@@ -53,6 +54,7 @@
         $("target").style.top = trial.target.y * 100 + "%";
       }
       document.querySelectorAll(".touch").forEach((el) => el.remove());  // clear old red dots
+      tapped = false;  // new target: ready for one tap
     }
 
     // Ask the server what to show. Called about 3 times a second (see API.md "Flow").
@@ -74,6 +76,10 @@
 
     // Every touch (finger, stylus or mouse) ends up here.
     async function onTouch(ev) {
+      // One tap per trial (see API.md): skip double taps and taps before a target is shown.
+      if (tapped || !trial.target) return;
+      tapped = true;
+
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
 
@@ -96,6 +102,7 @@
         }),
       });
       const reply = await res.json();
+      if (!reply.ok) return;  // server ignored it (already tapped)
       $("status").textContent = reply.error
         ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
         : "tap saved (no target yet)";

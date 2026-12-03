@@ -53,6 +53,8 @@ Reply:
 ```
 `error` = touch minus target, in normalised units. A tap with an old `trial_id` is still saved.
 If no target is shown yet (`trial_id` 0), the tap is saved with empty error columns and `error` is `null`.
+**One tap per trial:** a second tap with the same `trial_id` (not 0) is not saved; the reply is
+HTTP 409 `{"ok": false, "message": "..."}`. The page also ignores touches until the next target.
 
 ### `GET /api/taps`
 All saved taps as a JSON list, newest last. Optional `?since=TRIAL_ID` returns only later trials.

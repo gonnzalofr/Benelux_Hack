@@ -52,6 +52,9 @@ app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 # The trial shown right now. trial_id 0 means "nothing shown yet".
 current = {"trial_id": 0, "object": None, "image": None, "target": None}
 
+# Trials that already got their tap. One tap per trial: a quick double tap is ignored.
+tapped_trials: set[int] = set()
+
 
 def load_objects() -> list[dict]:
     """Read app/objects.json: the photos and their grab points."""
@@ -104,6 +107,12 @@ def tap():
     """Record one touch and return how far it was from the target."""
     data = request.get_json(force=True)
     touch = data["touch"]
+    trial_id = data.get("trial_id")
+    if trial_id and trial_id in tapped_trials:
+        # Second tap for the same trial (double tap or stylus bounce): don't save it.
+        return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
+    if trial_id:
+        tapped_trials.add(trial_id)
     # A tap might arrive for an old trial; it is still saved, against the current target.
     # TODO (server owner): keep a history of targets so old trial_ids use their own target.
     target = current["target"] or {"x": None, "y": None}
@@ -118,7 +127,7 @@ def tap():
     screen_px = data.get("screen_px", {})
     save_tap(
         {
-            "trial_id": data.get("trial_id"),
+            "trial_id": trial_id,
             "object": current["object"],
             "target_x": target["x"],
             "target_y": target["y"],

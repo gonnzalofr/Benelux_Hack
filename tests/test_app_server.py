@@ -37,3 +37,12 @@ def test_tap_before_first_target_is_valid_json(server):
     reply = client.post("/api/tap", json={"trial_id": 0, "touch": {"x": 0.5, "y": 0.5}})
     assert reply.get_json() == {"ok": True, "error": None}
     assert len(client.get("/api/taps").get_json()) == 1
+
+
+def test_double_tap_saves_one_row(server):
+    client = server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    assert client.post("/api/tap", json=tap).status_code == 200
+    assert client.post("/api/tap", json=tap).status_code == 409
+    assert len(client.get("/api/taps").get_json()) == 1
