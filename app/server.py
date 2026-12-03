@@ -86,7 +86,8 @@ def index():
 @app.get("/api/current")
 def get_current():
     """The trial being shown now (the page polls this)."""
-    return jsonify(current)
+    with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
+        return jsonify(current)
 
 
 @app.post("/api/next")
