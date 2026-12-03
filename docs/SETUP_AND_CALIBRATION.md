@@ -117,7 +117,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 | What changed | Redo |
 |---|---|
 | Tablet moved, re-taped or tilted | 2 (pose), 3, 4, 5 |
-| Arm moved, re-clamped, power-cycled or re-homed | 1 (homing, iPad clear), 4, 5 |
+| Arm moved, re-clamped, power-cycled or re-homed | 1 (homing, iPad clear), then 2 (pose: the iPad was moved for homing), 3, 4, 5 |
 | A camera bumped or re-mounted | 2 (that camera), then 3 and 5 (the iPad left the app) |
 | Camera focus or resolution changed | 2 from `views` + `intrinsics` (`docs/CAMERAS.md`) |
 | Page reloaded, rotated, address bar shown | 3, 5 |
