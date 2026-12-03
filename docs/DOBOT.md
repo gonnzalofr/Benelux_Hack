@@ -62,8 +62,10 @@ you to home the arm or move it by hand into the box.
 - Every target, and all three points of a tap, are checked before anything is sent.
 - Each move waits until the pose arrives within 1 mm, so only one move is ever queued.
 - **Stop path:** leaving the `with` block normally, on an error or on Ctrl+C halts and clears the
-  Dobot's command queue, lifts the stylus straight up to hover height if it is lower, and closes
-  the port (`try/finally`).
+  Dobot's command queue, waits for the move in progress to finish (halting cannot cut it short),
+  lifts the stylus straight up to hover height if it is lower, and closes the port (`try/finally`).
+  A session that sent no motion command never lifts: reading the pose with the stylus held on the
+  glass leaves it there.
 - The pen holder's rotation `r` is kept at whatever it was when the arm connected.
 - The Magician has **no emergency-stop button**. Whoever runs it keeps a hand on the power switch
   at the back of the base.
@@ -75,7 +77,9 @@ The tap z is never guessed: you measure it on the real setup, after homing.
 1. Lay the tablet flat and fix it (tape), inside the workspace box.
 2. Hold the **unlock button** on the forearm, guide the stylus down by hand until it just touches
    the glass (the test app shows a touch), and release the button. The arm holds the pose.
-3. Run `python scripts/dobot_check.py` and note `z`.
+3. Run `python scripts/dobot_check.py` and note `z`. This never moves the arm, even when
+   `DOBOT_TABLET_Z` is already set. If the old tablet values in `.env` are out of range (e.g. after
+   re-homing), it says so and prints the pose anyway.
 4. Repeat at the four corners of the area you will tap. If the values differ by more than about
    1 mm, level the tablet. Use the **highest** z as `DOBOT_TABLET_Z` in `.env`.
 5. Dry-run one tap, then run it:

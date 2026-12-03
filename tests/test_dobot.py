@@ -1,5 +1,6 @@
 import pytest
 
+from benelux_hack import dobot
 from benelux_hack.dobot import (
     DobotArm,
     DobotError,
@@ -54,13 +55,22 @@ class FakeDevice:
 def make_arm(device, **kwargs):
     kwargs.setdefault("tablet", TABLET)
     clock = iter(range(10_000))
-    return DobotArm(
-        port="FAKE",
-        open_device=lambda port: device,
-        sleep=lambda s: None,
-        clock=lambda: float(next(clock)),
-        **kwargs,
-    )
+    kwargs.setdefault("sleep", lambda s: None)
+    kwargs.setdefault("clock", lambda: float(next(clock)))
+    return DobotArm(port="FAKE", open_device=lambda port: device, **kwargs)
+
+
+class SimClock:
+    """Time that passes only when the driver sleeps, like a real polling loop."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def __call__(self):
+        return self.now
 
 
 def test_workspace_rejects_points_outside_box_floor_and_reach():
@@ -183,3 +193,67 @@ def test_port_comes_from_config(monkeypatch):
     monkeypatch.setenv("DOBOT_PORT", "port-from-env")
     arm = DobotArm.from_config(tablet=None)
     assert arm.port == "port-from-env"
+
+
+class GlidingDevice(FakeDevice):
+    """Moves `step` mm toward the last target per pose read; halt does not stop the running move."""
+
+    def __init__(self, step=5.0, **kwargs):
+        super().__init__(**kwargs)
+        self.step = step
+        self.target = list(self.position)
+
+    def move_to(self, x, y, z, r):
+        self.moves.append((x, y, z))
+        self.target = [x, y, z, r]
+
+    def pose(self):
+        gap = [t - p for t, p in zip(self.target[:3], self.position[:3], strict=True)]
+        dist = sum(g * g for g in gap) ** 0.5
+        frac = 1.0 if dist <= self.step else self.step / dist
+        self.position = [p + g * frac for p, g in zip(self.position[:3], gap, strict=True)] + [
+            self.target[3]
+        ]
+        return (*self.position, 0.0, 0.0, 0.0, 0.0)
+
+
+def test_reading_the_pose_never_moves_the_arm_even_with_the_stylus_low():
+    device = FakeDevice(start=(200.0, 0.0, TABLET.surface_z, 0.0))  # held on the glass by hand
+    with make_arm(device) as arm:
+        arm.pose()
+    assert device.moves == []
+    assert device.closed
+    device = FakeDevice(start=(200.0, 0.0, TABLET.surface_z, 0.0))
+    with pytest.raises(KeyboardInterrupt), make_arm(device):
+        raise KeyboardInterrupt
+    assert device.moves == []
+    assert device.closed
+
+
+def test_ctrl_c_right_after_the_press_is_queued_waits_for_it_then_lifts():
+    # Slow enough that the first pose read after the halt still looks like hover height.
+    device = GlidingDevice(step=0.5, start=(220.0, 10.0, TABLET.hover_z, 0.0))
+    clock = SimClock()
+    with pytest.raises(KeyboardInterrupt), make_arm(device, clock=clock, sleep=clock.sleep) as arm:
+        arm.move_to(220.0, 10.0, TABLET.hover_z)
+        device.move_to(220.0, 10.0, TABLET.tap_z, 0.0)  # press queued, still at hover height
+        raise KeyboardInterrupt
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)
+    assert device.pose()[2] == pytest.approx(TABLET.hover_z, abs=1.0)  # arrival tolerance
+    assert device.closed
+
+
+def test_port_argument_works_without_dobot_port(monkeypatch):
+    def missing():
+        raise RuntimeError("DOBOT_PORT is not set")
+
+    monkeypatch.setattr(dobot, "_require_port", missing)
+    monkeypatch.setenv("DOBOT_PRESS_MM", "10")  # invalid, but unused when a tablet is passed
+    assert DobotArm.from_config(port="COM5", tablet=TABLET).port == "COM5"
+    with pytest.raises(RuntimeError, match="DOBOT_PORT"):
+        DobotArm.from_config(tablet=None)
+
+
+def test_workspace_error_shows_the_bounds_that_were_checked():
+    with pytest.raises(WorkspaceError, match=r"\[149, 301\]"):
+        Workspace().check(148.5, 0.0, 10.0, z_floor=0.0, slack=1.0)

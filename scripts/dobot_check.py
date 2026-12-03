@@ -34,8 +34,18 @@ def main() -> int:
     parser.add_argument("--yes", action="store_true", help="really move the arm")
     args = parser.parse_args()
 
-    tablet = TabletSetup.from_env()
-    arm = DobotArm.from_config(tablet=tablet, **({"port": args.port} if args.port else {}))
+    port = {"port": args.port} if args.port else {}
+    try:
+        tablet = TabletSetup.from_env()
+        arm = DobotArm.from_config(tablet=tablet, **port)
+    except ValueError as error:
+        print(f"The tablet settings in .env are not usable: {error}")
+        if args.tap:
+            return 1
+        # Reading the pose and homing need no tablet; they are how you re-measure it.
+        print("Ignoring them for now. Re-measure the tablet and fix .env (docs/DOBOT.md).")
+        tablet = None
+        arm = DobotArm.from_config(tablet=None, **port)
 
     if args.home:
         print("Homing: the firmware moves every joint to its limit and back to the home pose.")

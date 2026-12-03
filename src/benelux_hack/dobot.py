@@ -6,8 +6,9 @@
 Coordinates are the Dobot's own Cartesian frame in millimetres (x forward from the base, y to the
 left, z up). Safety (REVIEW.md rule 3): slow by default, every target is checked against a
 workspace box and a z floor before it is sent, the arm only moves from a pose inside that box, and
-leaving the `with` block (normally, on error or on Ctrl+C) halts the queue, lifts the stylus
-straight up to hover height and closes the port.
+leaving the `with` block (normally, on error or on Ctrl+C) halts the queue, waits for the move in
+progress to finish, lifts the stylus straight up to hover height and closes the port. A session
+that sent no motion command (e.g. reading the pose while measuring the tablet) never lifts.
 
 pydobot is imported only when a real arm is opened, so the rest of the package works without it.
 """
@@ -74,10 +75,12 @@ class Workspace:
         z_range = (max(self.z[0], z_floor), self.z[1])
         for axis, value, (low, high) in (("x", x, self.x), ("y", y, self.y), ("z", z, z_range)):
             if not low - slack <= value <= high + slack:
-                raise WorkspaceError(f"{axis}={value:.1f} mm is outside [{low}, {high}]")
+                raise WorkspaceError(
+                    f"{axis}={value:.1f} mm is outside [{low - slack:g}, {high + slack:g}]"
+                )
         reach = math.hypot(x, y)
         if reach > self.max_reach + slack:
-            raise WorkspaceError(f"reach {reach:.1f} mm is beyond {self.max_reach} mm")
+            raise WorkspaceError(f"reach {reach:.1f} mm is beyond {self.max_reach + slack:g} mm")
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,7 @@ class DobotArm:
     move_timeout_s: float = 30.0
     home_timeout_s: float = 90.0
     press_s: float = 0.2  # dwell at the bottom of a tap so the touchscreen registers it
+    settle_s: float = 0.5  # the arm is at rest once the pose has not changed for this long
     open_device: Callable[[str], Device] | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -168,12 +172,15 @@ class DobotArm:
                 raise ValueError(f"hover z {self.tablet.hover_z} is above the workspace top")
         self._device: Device | None = None
         self._r = 0.0
+        self._sent_motion = False  # the stop path lifts only if this session moved the arm
 
     @classmethod
     def from_config(cls, **overrides: Any) -> DobotArm:
         """Port from DOBOT_PORT and tablet height from DOBOT_TABLET_Z etc. (.env or env vars)."""
-        overrides.setdefault("port", _require_port())
-        overrides.setdefault("tablet", TabletSetup.from_env())
+        if "port" not in overrides:
+            overrides["port"] = _require_port()
+        if "tablet" not in overrides:
+            overrides["tablet"] = TabletSetup.from_env()
         return cls(**overrides)
 
     # -- connection -------------------------------------------------------------------------
@@ -189,6 +196,7 @@ class DobotArm:
             device.close()
             raise
         self._device = device
+        self._sent_motion = False
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
@@ -197,20 +205,30 @@ class DobotArm:
         except Exception as stop_error:
             if exc_type is None:
                 raise
-            print(f"dobot: stop path failed ({stop_error!r}); port closed", file=sys.stderr)
+            print(f"dobot: stop path failed ({stop_error!r})", file=sys.stderr)
         return False
 
     def stop(self, *, halt: bool = True) -> None:
-        """Halt queued motion, lift the stylus to hover height, close the port. Safe to repeat."""
+        """Halt queued motion, lift the stylus to hover height, close the port. Safe to repeat.
+
+        Halting clears the queue but lets the move in progress finish, so the lift is decided
+        only once the arm is at rest. Nothing is lifted if this session sent no motion command:
+        then the stylus is where someone put it by hand (e.g. on the glass to measure z).
+        """
         if self._device is None:
             return
         try:
             if halt:
                 self._device.halt()
-            try:
-                self._lift_to_hover()
-            except (DobotError, WorkspaceError) as error:
-                print(f"dobot: not lifting to hover: {error}", file=sys.stderr)
+            if self._sent_motion:
+                try:
+                    if halt:
+                        self._wait_until_still(
+                            self.move_timeout_s, "arm did not come to rest", self.settle_s
+                        )
+                    self._lift_to_hover()
+                except (DobotError, WorkspaceError) as error:
+                    print(f"dobot: not lifting to hover: {error}", file=sys.stderr)
         finally:
             device, self._device = self._device, None
             device.close()
@@ -235,7 +253,7 @@ class DobotArm:
         """Straight-line move to (x, y, z) mm, keeping r fixed. Waits until it arrives."""
         self.check(x, y, z)
         self._start_pose()
-        self._connected().move_to(x, y, z, self._r)
+        self._send_move(x, y, z)
         return self._wait_until_at((x, y, z), self.move_timeout_s)
 
     def tap(self, x: float, y: float) -> None:
@@ -255,19 +273,14 @@ class DobotArm:
     def home(self) -> Pose:
         """Run the Magician's homing routine (big, firmware-planned motion; not box-checked)."""
         device = self._connected()
+        self._sent_motion = True
         expected = device.home() & 0xFFFFFFFF
         deadline = self.clock() + self.home_timeout_s
         while (device.queue_index() & 0xFFFFFFFF) < expected:
             self._wait_or_fail(deadline, "homing did not finish")
-        last, still_since = self.pose(), self.clock()
-        while self.clock() - still_since < 1.0:  # done once the pose stops changing for 1 s
-            self._wait_or_fail(deadline, "homing did not settle")
-            now = self.pose()
-            if _distance(now, last) > 0.1:
-                still_since = self.clock()
-            last = now
-        self._r = last.r
-        return last
+        rest = self._wait_until_still(deadline - self.clock(), "homing did not settle", 1.0)
+        self._r = rest.r
+        return rest
 
     # -- internals --------------------------------------------------------------------------
 
@@ -293,8 +306,24 @@ class DobotArm:
         if self.tablet is None or self.pose().z >= self.tablet.hover_z - self.tolerance_mm:
             return
         now = self._start_pose()  # also checks the lift itself: same x, y, z up to hover
-        self._connected().move_to(now.x, now.y, self.tablet.hover_z, self._r)
+        self._send_move(now.x, now.y, self.tablet.hover_z)
         self._wait_until_at((now.x, now.y, self.tablet.hover_z), self.move_timeout_s)
+
+    def _send_move(self, x: float, y: float, z: float) -> None:
+        self._sent_motion = True  # before sending: Ctrl+C mid-send may still have queued it
+        self._connected().move_to(x, y, z, self._r)
+
+    def _wait_until_still(self, timeout_s: float, message: str, still_s: float) -> Pose:
+        """Wait until the pose stays within 0.1 mm of one spot for `still_s`; return it."""
+        deadline = self.clock() + timeout_s
+        now = anchor = self.pose()
+        still_since = self.clock()
+        while self.clock() - still_since < still_s:
+            self._wait_or_fail(deadline, message)
+            now = self.pose()
+            if _distance(now, anchor) > 0.1:
+                anchor, still_since = now, self.clock()
+        return now
 
     def _wait_until_at(self, target: tuple[float, float, float], timeout_s: float) -> Pose:
         deadline = self.clock() + timeout_s
