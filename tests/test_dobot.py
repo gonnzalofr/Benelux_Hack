@@ -485,6 +485,28 @@ def test_start_pose_floor_allows_the_arrival_tolerance_along_a_tilted_plane():
             arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
 
 
+def test_reported_poses_near_the_plane_height_limit_can_still_move_and_lift():
+    # The glass is exactly at TABLET_Z_RANGE's top (z = 0) at (220, 0); a tap there presses to -1.
+    # The arm reports (220.5, 0, -1): arrived, but the plane extrapolates to z = 0.03125 above
+    # the range at that x. The next move and the stop-path lift must still be allowed.
+    tilted = TabletSetup(surface_z=0.0, plane=(-13.75, 0.0625, 0.0))
+    assert tilted.tap_z_at(220.0, 0.0) == -1.0
+    device = FakeDevice()
+    with make_arm(device, tablet=tilted) as arm:
+        device.position = [220.5, 0.0, -1.0, 0.0]
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+        # Commanded targets stay strict: the glass at x = 221 is above the range.
+        with pytest.raises(WorkspaceError, match="outside"):
+            arm.tap(221.0, 0.0)
+
+    device2 = FakeDevice()
+    with pytest.raises(KeyboardInterrupt), make_arm(device2, tablet=tilted) as arm:
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))  # motion sent: stop() will lift
+        device2.position = [220.5, 0.0, -1.0, 0.0]  # pressed, and drifted 0.5 mm
+        raise KeyboardInterrupt
+    assert device2.moves[-1] == (220.5, 0.0, pytest.approx(15.03125))
+
+
 def test_tablet_setup_from_level_file_matches_tablet_probe_output(tmp_path, monkeypatch):
     from benelux_hack.tablet_probe import Contact, ProbeSettings, level, save
 

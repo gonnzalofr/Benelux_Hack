@@ -175,8 +175,14 @@ class TabletSetup:
         _, b, c = self.plane
         return math.sqrt(1.0 + b * b + c * c)
 
-    def surface_z_at(self, x: float, y: float) -> float:
-        """Tablet surface z (mm) at `(x, y)`, validating against `TABLET_Z_RANGE`."""
+    def surface_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Tablet surface z (mm) at `(x, y)`, validating against `TABLET_Z_RANGE`.
+
+        Commanded targets use `slack_mm = 0`. For a pose the arm *reported* (within the arrival
+        tolerance `slack_mm` of a valid target) the range widens by the height the plane can
+        change over that distance, `slack_mm * hypot(b, c)` (<= 0.09 mm per mm at 5 deg), so a
+        lift or the next move from an accepted arrival is not refused.
+        """
         if (
             isinstance(x, bool)
             or isinstance(y, bool)
@@ -188,20 +194,21 @@ class TabletSetup:
         a, b, c = self.plane
         z = a + b * x + c * y
         low, high = TABLET_Z_RANGE
-        if not (math.isfinite(z) and low <= z <= high):
+        margin = max(0.0, slack_mm) * math.hypot(b, c)
+        if not (math.isfinite(z) and low - margin <= z <= high + margin):
             raise WorkspaceError(
                 f"tablet plane surface z={z:.2f} mm at ({x:.1f}, {y:.1f}) is outside "
                 f"[{low:g}, {high:g}]"
             )
         return z
 
-    def tap_z_at(self, x: float, y: float) -> float:
-        """Press height (mm) at `(x, y)`."""
-        return self.surface_z_at(x, y) - self.press_mm
+    def tap_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Press height (mm) at `(x, y)` (`slack_mm`: see `surface_z_at`)."""
+        return self.surface_z_at(x, y, slack_mm) - self.press_mm
 
-    def hover_z_at(self, x: float, y: float) -> float:
-        """Hover height (mm) at `(x, y)`."""
-        return self.surface_z_at(x, y) + self.hover_mm
+    def hover_z_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Hover height (mm) at `(x, y)` (`slack_mm`: see `surface_z_at`)."""
+        return self.surface_z_at(x, y, slack_mm) + self.hover_mm
 
     @classmethod
     def from_env(cls) -> TabletSetup | None:
@@ -452,9 +459,12 @@ class DobotArm:
     def z_floor(self) -> float:
         return self.tablet.tap_z if self.tablet else UNCALIBRATED_Z_FLOOR
 
-    def z_floor_at(self, x: float, y: float) -> float:
-        """Lowest allowed z (mm) at `(x, y)` (follows the tilted tablet plane when configured)."""
-        return self.tablet.tap_z_at(x, y) if self.tablet else UNCALIBRATED_Z_FLOOR
+    def z_floor_at(self, x: float, y: float, slack_mm: float = 0.0) -> float:
+        """Lowest allowed z (mm) at `(x, y)` (follows the tilted tablet plane when configured).
+
+        `slack_mm` > 0 only for (x, y) the arm reported, never for a commanded target.
+        """
+        return self.tablet.tap_z_at(x, y, slack_mm) if self.tablet else UNCALIBRATED_Z_FLOOR
 
     def check(self, x: float, y: float, z: float) -> None:
         """Raise WorkspaceError if (x, y, z) mm is not an allowed target."""
@@ -545,7 +555,7 @@ class DobotArm:
         """
         start = self.pose()
         try:
-            floor = self.z_floor_at(start.x, start.y)
+            floor = self.z_floor_at(start.x, start.y, self.tolerance_mm)
             slope = self.tablet.slope_factor if self.tablet else 1.0
             self.workspace.check(start.x, start.y, start.z, floor - self.tolerance_mm * slope)
         except WorkspaceError as error:
@@ -565,10 +575,12 @@ class DobotArm:
         if self.tablet is None:
             return
         now = self.pose()
-        hover_z = self.tablet.hover_z_at(now.x, now.y)
+        # (now.x, now.y) is a reported pose, so the plane gets the arrival tolerance as slack.
+        hover_z = self.tablet.hover_z_at(now.x, now.y, self.tolerance_mm)
         if now.z >= hover_z - self.tolerance_mm:
             return
-        self.check(now.x, now.y, hover_z)
+        floor = self.z_floor_at(now.x, now.y, self.tolerance_mm)
+        self.workspace.check(now.x, now.y, hover_z, floor)
         self._send_move(now.x, now.y, hover_z)
         self._wait_until_at((now.x, now.y, hover_z), self.move_timeout_s)
 

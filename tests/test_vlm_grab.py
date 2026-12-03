@@ -750,6 +750,23 @@ def test_pillow_renderer_follows_svg_defaults_and_refuses_what_it_cannot_draw(mo
         assert rasterize_svg_to_png(svg) is None
         assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
 
+    # Inline styles count like attributes; anything the renderer cannot honour is refused.
+    img = _rendered(head + b'<rect width="100" height="100" style="fill:none"/></svg>')
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+    img = _rendered(head + b'<rect width="100" height="100" fill="#000" style="fill: #fff"/></svg>')
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+    for svg in (
+        head + b'<rect width="100" height="100" style="display:none"/></svg>',
+        head + b'<style>rect { fill: none }</style><rect width="100" height="100"/></svg>',
+        # Only rotate() is drawn: a translated (or scaled) shape would land elsewhere.
+        head + b'<rect width="10" height="10" transform="translate(50 0)"/></svg>',
+        head + b'<g transform="rotate(10 50 50) scale(2)"><rect width="10" height="10"/></g></svg>',
+    ):
+        assert rasterize_svg_to_png(svg) is None
+        assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+    rotated = head + b'<rect width="10" height="10" fill="#fff" transform="rotate(90, 50 50)"/>'
+    assert _rendered(rotated + b"</svg>").getpixel((95, 5)) == (255, 255, 255)
+
     # A stroke width that overflows once scaled also keeps the passthrough.
     svg = head + b'<rect width="50" height="50" stroke="#fff" stroke-width="1e308"/></svg>'
     assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")

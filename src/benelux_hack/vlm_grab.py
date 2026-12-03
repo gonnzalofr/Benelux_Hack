@@ -168,16 +168,57 @@ def _svg_float(value: str | None, default: float = 0.0) -> float:
 
 
 def _parse_svg_rotations(transform: str | None) -> list[tuple[float, float, float]]:
+    """Parse a transform list made only of `rotate(...)`; raise ValueError on anything else.
+
+    The Pillow renderer applies rotations only, so `translate`, `scale`, `matrix` or `skew` would
+    draw the shape in the wrong place: refuse them rather than send an altered picture.
+    """
     if not transform:
         return []
     rotations: list[tuple[float, float, float]] = []
+    rest = transform
     for match in _ROTATE_RE.finditer(transform):
         angle = float(match.group(1))
         cx = float(match.group(2)) if match.group(2) is not None else 0.0
         cy = float(match.group(3)) if match.group(3) is not None else 0.0
-        if math.isfinite(angle) and math.isfinite(cx) and math.isfinite(cy):
-            rotations.append((angle, cx, cy))
+        if not (math.isfinite(angle) and math.isfinite(cx) and math.isfinite(cy)):
+            raise ValueError(f"non-finite SVG rotation in {transform!r}")
+        rotations.append((angle, cx, cy))
+        rest = rest.replace(match.group(0), " ", 1)
+    if rest.replace(",", " ").strip():
+        raise ValueError(f"unsupported SVG transform {transform!r} (only rotate() is drawn)")
     return rotations
+
+
+# Inline `style` properties: these are applied like the attributes of the same name; the
+# cosmetic ones are ignored as their attributes are; anything else (display, transform, ...)
+# could change the geometry, so the picture is refused instead.
+_STYLE_APPLIED = frozenset({"fill", "stroke", "stroke-width", "fill-rule"})
+_STYLE_IGNORED = frozenset(
+    {
+        "opacity",
+        "fill-opacity",
+        "stroke-opacity",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+    }
+)
+
+
+def _svg_presentation(elem: ET.Element) -> dict[str, str]:
+    """The element's presentation attributes, with inline `style` declarations taking priority."""
+    props = {k: v for k, v in elem.attrib.items() if k in _STYLE_APPLIED}
+    for declaration in elem.attrib.get("style", "").split(";"):
+        if not declaration.strip():
+            continue
+        name, sep, value = declaration.partition(":")
+        name = name.strip().lower()
+        if not sep or name not in _STYLE_APPLIED | _STYLE_IGNORED:
+            raise ValueError(f"unsupported SVG style {declaration.strip()!r}")
+        if name in _STYLE_APPLIED:
+            props[name] = value.strip()
+    return props
 
 
 def _apply_svg_rotations(
@@ -397,18 +438,17 @@ def _rasterize_svg_with_pil(
         tag = _strip_ns(elem.tag)
         if tag == "defs":
             return
+        if tag == "style":
+            raise ValueError("SVG <style> sheets are not supported by the Pillow renderer")
         cur_rots = rotations + _parse_svg_rotations(elem.attrib.get("transform"))
-        fill = (
-            _resolve_svg_color(elem.attrib["fill"], gradients)
-            if "fill" in elem.attrib
-            else inherited_fill
-        )
+        props = _svg_presentation(elem)
+        fill = _resolve_svg_color(props["fill"], gradients) if "fill" in props else inherited_fill
         stroke = (
-            _resolve_svg_color(elem.attrib["stroke"], gradients)
-            if "stroke" in elem.attrib
+            _resolve_svg_color(props["stroke"], gradients)
+            if "stroke" in props
             else inherited_stroke
         )
-        sw = _svg_float(elem.attrib.get("stroke-width"), inherited_sw)
+        sw = _svg_float(props.get("stroke-width"), inherited_sw)
         sw_px = max(1, round(sw * scale_stroke))
 
         if tag in ("svg", "g"):
@@ -468,7 +508,7 @@ def _rasterize_svg_with_pil(
                     return
         elif tag == "path":
             subpaths = _parse_svg_path_subpaths(elem.attrib.get("d", ""))
-            even_odd = elem.attrib.get("fill-rule") == "evenodd"
+            even_odd = props.get("fill-rule") == "evenodd"
             for sp_idx, pts in enumerate(subpaths):
                 if len(pts) < 2:
                     continue
