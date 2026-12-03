@@ -46,9 +46,9 @@ focus or resolution); the pose is re-run **every setup**, with the iPad in its f
 
 **Open `http://LAPTOP-IP:5000/` once on the iPad** and tap it once for full screen. That is the
 only URL the iPad ever needs: from then on the laptop switches what it shows (the tap app, the
-calibration board, the latency clock or blank) with `python scripts/ipad_screen.py MODE`, and the
-calibration scripts do it themselves, so the viewport (and full screen) never changes between the
-board and the app.
+calibration board, the latency clock, blank or the centre alignment dot) with
+`python scripts/ipad_screen.py MODE`, and the calibration scripts do it themselves, so the viewport
+(and full screen) never changes between the board and the app.
 
 ```bash
 python app/server.py                                    # leave it running; iPad: http://LAPTOP-IP:5000/, tap once
@@ -69,8 +69,10 @@ python scripts/ipad_screen.py app   # if a script left it on another screen
 
 - **Finger mode off** (the default; never open `/?finger=1` for a robot run).
 - **Full screen, and keep it that way.** Touches are normalised by the browser viewport, so showing
-  or hiding the address bar, rotating or zooming changes the mapping. The page has no full-screen
-  button yet (#25 item 4): hide the browser bars (e.g. open it from Add to Home Screen) first.
+  or hiding the address bar, rotating or zooming changes the mapping. Tap the page once with a
+  finger to enter full screen (the first tap only requests full screen and is not sent as a trial
+  tap), or open it from Add to Home Screen (`standalone` mode). Check the bottom-right viewport
+  pill reads `fullscreen` or `standalone`, not `NOT full screen`.
 
 Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) adds a row to
 `results/taps.csv`. Turn finger mode off again and reload nothing after this point.
@@ -78,20 +80,39 @@ Good: the target shows edge to edge, and a finger tap (finger mode on, briefly) 
 ## 4. Tablet height (probe) and one tap check
 
 The arm finds the glass height itself with the probe ([DOBOT.md](DOBOT.md), "Level the tablet
-(probe)"); the page stays open with finger mode off. Measure only the start height by hand: hold
-the unlock button, lower the stylus over the centre of the screen to about **5 mm above** the glass
-(not touching), release, and read `z` with `python scripts/dobot_check.py`. Then, with a hand on
-the arm's power switch:
+(probe)"); the page stays open with finger mode off. To align the stylus visually over the middle of
+the screen, you can run `python scripts/ipad_screen.py centre` (white screen with thin crosshairs
+and a red centre dot), then switch back with `python scripts/ipad_screen.py app` before probing
+(taps are ignored outside `app` mode). Hold the unlock button, lower the stylus over the **centre**
+of the screen just above the glass (not touching), release, and record the anchor (read-only;
+nothing moves):
 
 ```bash
-python scripts/tablet_probe.py --start-z <z>                        # plan only; nothing moves
-python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes   # first run: short travel
+python scripts/tablet_probe.py --save-anchor                        # writes results/tablet_anchor.json
 ```
 
-Put the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, and check one tap:
+The probe works wherever the iPad sits inside the workspace (not only at `(220, 0)`): the anchor
+records `x, y, z_above_glass`, centres the 5 probe points and the 15 mm touch-place check on
+`(x, y)`, and starts the probe at `z_above_glass + 5 mm` when `--start-z` is omitted. Only the
+probe reads the anchor: steps 5 and 6 (`run_tap_bench.py --calibrate`) still start from the iPad
+centred at `(220, 0)`, so for those runs the iPad must sit centred there (screen top away from the
+arm). If the stylus/pen-holder
+puts the glass below `-80` mm, set `DOBOT_Z_MIN` in `.env` (allowed `[-140, -20]`, e.g.
+`DOBOT_Z_MIN=-115`) or pass `--floor`. Then, with a hand on the arm's power switch:
 
 ```bash
-python scripts/dobot_check.py --tap 220 0 --yes   # stops 3 mm above the glass, asks before tapping
+python scripts/tablet_probe.py --anchor-file                        # plan only; nothing moves
+python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes   # first run: short travel
+```
+
+(If the iPad is centred at the default `(220, 0)` you can pass `--start-z <z>` directly instead of
+using an anchor file, or pass `--anchor X,Y --span 50 --start-z <z>`.)
+
+Put the printed `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` (and `DOBOT_Z_MIN` if printed) in `.env`, and
+check one tap at the probed centre:
+
+```bash
+python scripts/dobot_check.py --tap <cx> <cy> --yes   # stops 3 mm above the glass, asks before tapping
 ```
 
 Good: no tilt or residual warning (tilt under 1 deg, residuals under 0.3 mm), the stylus stops just
@@ -112,7 +133,8 @@ verify with one short run. `--out` keeps the demo's `results/trials.csv` (opened
 python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --out results/verify.csv
 ```
 
-It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`: iPad (A16)
+It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`, centred at
+`(220, 0)`; it does not read `results/tablet_anchor.json`: iPad (A16)
 11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 19 mm from each edge),
 one ordinary app trial each, fits the frame by least squares, then runs 5 trials. (`--tapper sim`
 keeps the 10.1" simulated tablet.)
@@ -149,7 +171,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes
 
 | Result | Where |
 |---|---|
-| Tablet height | `DOBOT_TABLET_Z` in `.env`; the probe's points and plane in `results/tablet_level.json` |
+| Tablet height | `DOBOT_TABLET_Z` (and optional `DOBOT_Z_MIN`) in `.env`; the probe's anchor in `results/tablet_anchor.json` and points/plane in `results/tablet_level.json` |
 | Tablet-to-Dobot frame | Today: in memory for that run only, never saved; the corner taps sit in `results/taps.csv` as ordinary trials. Proposed: `results/calibration.csv` (app/API.md) |
 | Camera board | `results/board.json` (PR #32) |
 | Camera intrinsics and poses | `results/cameras/cam<N>_intrinsics.json`, `cam<N>_pose.json` (PR #32) |

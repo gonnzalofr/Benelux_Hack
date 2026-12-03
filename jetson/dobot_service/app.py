@@ -28,9 +28,10 @@ Safety & access control:
   POST /stop with {"reset_fault": true}.
 
 Settings come from the environment (wendy.json `env`): DOBOT_PORT (serial device path),
-DOBOT_TABLET_Z / DOBOT_PRESS_MM / DOBOT_HOVER_MM, DOBOT_SERVICE_HOST (default 127.0.0.1),
-DOBOT_SERVICE_PORT (default 8070), DOBOT_API_TOKEN, DOBOT_TLS_CERT / DOBOT_TLS_KEY,
-DOBOT_REQUEST_TIMEOUT_S (default 60) and DOBOT_HOME_TIMEOUT_S (default 120).
+DOBOT_TABLET_Z / DOBOT_Z_MIN / DOBOT_PRESS_MM / DOBOT_HOVER_MM,
+DOBOT_SERVICE_HOST (default 127.0.0.1), DOBOT_SERVICE_PORT (default 8070),
+DOBOT_API_TOKEN, DOBOT_TLS_CERT / DOBOT_TLS_KEY, DOBOT_REQUEST_TIMEOUT_S (default 60)
+and DOBOT_HOME_TIMEOUT_S (default 120).
 """
 
 from __future__ import annotations

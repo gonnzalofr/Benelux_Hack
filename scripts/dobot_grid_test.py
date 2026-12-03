@@ -34,6 +34,7 @@ from benelux_hack.dobot import (  # noqa: E402
     DobotArm,
     DobotError,
     TabletSetup,
+    Workspace,
     WorkspaceError,
     tap_waypoints,
 )
@@ -286,7 +287,7 @@ def main(argv: list[str] | None = None, open_arm: Callable[..., DobotArm] | None
             return 1
         print("Ignoring them for hover mode (the z floor stays at 0).")
         tablet = None
-        arm = open_arm(tablet=None, **port)
+        arm = open_arm(tablet=None, workspace=Workspace(), **port)
     if args.draw and tablet is None:
         print("--draw needs DOBOT_TABLET_Z: the paper surface height, measured like the tablet")
         print("(pen just touching the paper, then `python scripts/dobot_check.py`, docs/DOBOT.md).")

@@ -28,7 +28,7 @@ grid = load()
 def no_dotenv(monkeypatch):
     """Ignore this laptop's .env: each test sets the tablet height it needs."""
     monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
-    for name in ("DOBOT_TABLET_Z", "DOBOT_PRESS_MM", "DOBOT_HOVER_MM"):
+    for name in ("DOBOT_TABLET_Z", "DOBOT_PRESS_MM", "DOBOT_HOVER_MM", "DOBOT_Z_MIN"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -313,3 +313,19 @@ def test_summarize_reports_nonzero_error_and_spread():
     text = "\n".join(grid.summarize(rows))
     assert "worst per-point spread 0.20 mm" in text
     assert "|reported - commanded|: mean 0.40 mm, max 0.60 mm" in text
+
+
+def test_hover_fallback_ignores_invalid_dobot_z_min_while_draw_refuses(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    monkeypatch.setenv("DOBOT_Z_MIN", "-500")
+    out = tmp_path / "grid.csv"
+    # Hover plan (uses default DobotArm.from_config, no --yes) must not crash on fallback.
+    status = grid.main(["--out", str(out)])
+    assert status == 0
+    captured = capsys.readouterr().out
+    assert "Ignoring them for hover mode" in captured
+    assert "Nothing moved" in captured
+    # Draw mode still refuses invalid DOBOT_Z_MIN.
+    assert grid.main(["--draw", "--out", str(out)]) == 1

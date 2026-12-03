@@ -194,9 +194,9 @@ starting the server for a fresh run — so a join does not mix earlier runs into
   of one flat `DOBOT_TABLET_Z`, and the frame guess is centred on the file's `centre` (the centroid
   of the probe points: the default frame guess unless you passed `--points`). The file's
   `DOBOT_PRESS_MM` applies unless `DOBOT_PRESS_MM` is set in `.env` or the shell environment
-  (likewise `DOBOT_HOVER_MM`); the run prints the press depth it uses. Refused if the tilt is
-  over 5 deg, or the plane leaves `TABLET_Z_RANGE` at the centre or at any tap; every move still
-  passes `Workspace.check`.
+  (likewise `DOBOT_HOVER_MM` and `DOBOT_Z_MIN`); the run prints the press depth it uses. Refused if
+  the tilt is over 5 deg, or the plane leaves `[DOBOT_Z_MIN, 0]` (default `TABLET_Z_RANGE`) at the
+  centre or at any tap; every move still passes `Workspace.check`.
 
 **Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
 y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just

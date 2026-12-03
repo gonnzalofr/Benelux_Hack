@@ -513,6 +513,7 @@ def test_tablet_setup_from_level_file_matches_tablet_probe_output(tmp_path, monk
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
     monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
     monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
 
     # Generate a real tablet_level.json via tablet_probe.save().
     a, b, c = -51.8, 0.008, -0.004
@@ -584,6 +585,7 @@ def test_tablet_setup_from_level_file_rejects_malformed_files(
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
     monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
     monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
     bad_path = tmp_path / "bad_level.json"
     bad_path.write_text(payload, encoding="utf-8")
     with pytest.raises(ValueError, match=match):
@@ -648,6 +650,7 @@ def test_tilted_plane_validates_surface_consistency_and_slack(tmp_path, monkeypa
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
     monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
     monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
     for name, payload, match in (
         (
             "rec_mismatch.json",
@@ -669,3 +672,140 @@ def test_tilted_plane_validates_surface_consistency_and_slack(tmp_path, monkeypa
     for bad_slack in (float("inf"), float("nan"), -0.5, True):
         with pytest.raises(ValueError, match="slack_mm"):
             tilted.surface_z_at(220.0, 0.0, slack_mm=bad_slack)  # type: ignore[arg-type]
+
+
+def test_tilted_plane_and_level_file_respect_dobot_z_min(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+
+    # Real-hardware deep iPad at z = -100.7 mm, centre (225.2, -38.9) with a gentle tilt.
+    b, c = 0.005, -0.004
+    cx, cy = 225.2, -38.9
+    a = -100.7 - b * cx - c * cy
+    level_path = tmp_path / "deep_level.json"
+    level_path.write_text(
+        json.dumps(
+            {
+                "plane": {"a": a, "b": b, "c": c},
+                "centre": {"x": cx, "y": cy, "z": -100.7},
+                "recommended": {
+                    "DOBOT_TABLET_Z": -100.7,
+                    "DOBOT_PRESS_MM": 0.5,
+                    "DOBOT_Z_MIN": -115.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Refused without DOBOT_Z_MIN (default floor is -80 mm).
+    with pytest.raises(ValueError, match="DOBOT_Z_MIN"):
+        TabletSetup.from_level_file(level_path)
+
+    # Accepted once DOBOT_Z_MIN=-115 is configured, and taps follow the tilted plane below -80 mm.
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    loaded = TabletSetup.from_level_file(level_path)
+    assert loaded.z_min == -115.0
+    assert loaded.surface_z_at(cx, cy) == pytest.approx(-100.7)
+    assert loaded.tap_z_at(245.2, -38.9) == pytest.approx(-100.7 + 0.005 * 20.0 - 0.5)
+
+    device = FakeDevice(start=(cx, cy, -50.0, 0.0))
+    clock = iter(range(10_000))
+    with DobotArm.from_config(
+        tablet=loaded,
+        open_device=lambda port: device,
+        sleep=lambda s: None,
+        clock=lambda: float(next(clock)),
+    ) as arm:
+        arm.tap(245.2, -38.9)
+    assert device.moves[1] == (245.2, -38.9, pytest.approx(-101.1))
+
+
+def test_dobot_z_min_defaults_and_env_isolation(monkeypatch):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("DOBOT_Z_MIN", raising=False)
+    assert dobot.dobot_z_min() == -80.0
+    assert Workspace.from_env().z == (-80.0, 150.0)
+
+    # Setting DOBOT_Z_MIN in env must NOT leak into bare Workspace() or TabletSetup() defaults.
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    assert dobot.dobot_z_min() == -115.0
+    assert Workspace().z == (-80.0, 150.0)
+    assert Workspace.from_env().z == (-115.0, 150.0)
+    with pytest.raises(ValueError, match="DOBOT_TABLET_Z"):
+        TabletSetup(surface_z=-100.7)
+    assert TabletSetup(surface_z=-100.7, z_min=-115.0).tap_z == pytest.approx(-101.7)
+
+
+@pytest.mark.parametrize("bad", ["-141", "-500", "-19", "0", "10", "nan", "inf", "-inf", "abc"])
+def test_dobot_z_min_rejects_out_of_bounds_or_non_finite(monkeypatch, bad):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_Z_MIN", bad)
+    with pytest.raises(ValueError):
+        dobot.dobot_z_min()
+    with pytest.raises(ValueError):
+        Workspace.from_env()
+
+
+def test_from_config_wires_dobot_z_min_for_deep_tablet(monkeypatch):
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    monkeypatch.setenv("DOBOT_Z_MIN", "-115")
+    monkeypatch.setenv("DOBOT_TABLET_Z", "-100.7")
+    monkeypatch.setenv("DOBOT_PRESS_MM", "0.5")
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+
+    device = FakeDevice(start=(225.2, -38.9, -50.0, 0.0))
+    clock = iter(range(10_000))
+    arm = DobotArm.from_config(
+        open_device=lambda port: device,
+        sleep=lambda s: None,
+        clock=lambda: float(next(clock)),
+    )
+    assert arm.workspace.z[0] == -115.0
+    assert arm.tablet is not None
+    assert arm.tablet.surface_z == pytest.approx(-100.7)
+    assert arm.tablet.tap_z == pytest.approx(-101.2)
+    with arm:
+        arm.tap(225.2, -38.9)
+        with pytest.raises(WorkspaceError):
+            arm.move_to(225.2, -38.9, -102.0)
+    assert device.moves == [
+        (225.2, -38.9, pytest.approx(-85.7)),
+        (225.2, -38.9, pytest.approx(-101.2)),
+        (225.2, -38.9, pytest.approx(-85.7)),
+    ]
+
+
+@pytest.mark.parametrize("bad_floor", [float("nan"), float("inf"), float("-inf")])
+def test_workspace_check_rejects_non_finite_z_floor(bad_floor):
+    with pytest.raises(WorkspaceError):
+        Workspace().check(200.0, 0.0, 10.0, z_floor=bad_floor)
+
+
+def test_dobot_check_fallback_ignores_invalid_dobot_z_min_for_pose_and_home(monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "dobot_check.py"
+    spec = importlib.util.spec_from_file_location("dobot_check_script_test", script_path)
+    check_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_mod)
+
+    monkeypatch.setattr(dobot.config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DOBOT_PORT", "FAKE")
+    monkeypatch.setenv("DOBOT_Z_MIN", "-500")
+    monkeypatch.delenv("DOBOT_TABLET_Z", raising=False)
+
+    # Homing plan (no --yes) ignores invalid DOBOT_Z_MIN instead of crashing on fallback.
+    monkeypatch.setattr(sys, "argv", ["dobot_check.py", "--home"])
+    assert check_mod.main() == 0
+    assert "Ignoring them for now" in capsys.readouterr().out
+
+    # --tap still refuses when DOBOT_Z_MIN is invalid.
+    monkeypatch.setattr(sys, "argv", ["dobot_check.py", "--tap", "220", "0"])
+    assert check_mod.main() == 1
