@@ -15,8 +15,13 @@ and lightweight environments without NumPy or PyTorch stay import-safe.
 
 from __future__ import annotations
 
+import argparse
 import math
+import os
+import platform
 import random
+import statistics
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -55,6 +60,7 @@ __all__ = [
     "NumpyTransformerWeights",
     "RandomizedBench",
     "TapStep",
+    "benchmark_numpy_latency",
     "build_history_rows",
     "build_query_row",
     "export_weights_npz",
@@ -415,13 +421,27 @@ class RandomizedBench:
         prev_command: Any = _USE_CURRENT_PREV,
         *,
         iterations: int = 6,
+        tol_mm: float = 0.05,
     ) -> Point:
-        """Fixed-point inverse `c*` such that `landing_mm(c*, prev_command) == target`."""
+        """Fixed-point inverse `c*` such that `landing_mm(c*, prev_command) == target`.
+
+        Raises `ValueError` if the fixed-point iterate does not converge within `tol_mm`.
+        """
+        if iterations < 1:
+            raise ValueError(f"iterations must be >= 1, got {iterations}")
+        if not (math.isfinite(tol_mm) and tol_mm > 0.0):
+            raise ValueError(f"tol_mm must be finite and > 0, got {tol_mm}")
         prev = self.prev_command if prev_command is _USE_CURRENT_PREV else prev_command
         cmd = target
         for _ in range(iterations):
             lx, ly = self.landing_mm(cmd, prev)
             cmd = (cmd[0] + target[0] - lx, cmd[1] + target[1] - ly)
+        residual = distance(self.landing_mm(cmd, prev), target)
+        if not math.isfinite(residual) or residual > tol_mm:
+            raise ValueError(
+                f"optimal_command did not converge after {iterations} iterations "
+                f"(residual={residual:.4g} mm > tol_mm={tol_mm:g} mm)"
+            )
         return cmd
 
     def apply_pending_bump(self) -> bool:
@@ -524,6 +544,8 @@ def build_history_rows(
     where positions and delta-commands are scaled by `POS_SCALE_MM` (100 mm) and measured errors
     `touch - command` are scaled by `ERR_SCALE_MM` (10 mm). Left slots are zero-padded.
     """
+    if context_len < 1:
+        raise ValueError(f"context_len must be >= 1, got {context_len}")
     recent = list(history)[-context_len:]
     pad = context_len - len(recent)
     rows: list[list[float]] = [[0.0] * HISTORY_RAW_DIM for _ in range(pad)]
@@ -656,7 +678,8 @@ class NumpyTransformerWeights:
                 raise ValueError(f"weight {key!r} has shape {arr.shape}, expected {shape}")
             if not bool(np.all(np.isfinite(arr))):
                 raise ValueError(f"weight {key!r} contains non-finite values")
-            cleaned[key] = np.ascontiguousarray(arr)
+            # Own an independent C-contiguous copy so external mutations cannot alias weights.
+            cleaned[key] = np.array(arr, dtype=np.float32, copy=True, order="C")
 
         self.d_model = int(d_model)
         self.nhead = int(nhead)
@@ -729,7 +752,15 @@ class NumpyTransformerWeights:
             "meta_centre_mm": np.array(self.centre_mm, dtype=np.float32),
             **self.params,
         }
-        np.savez(target, **payload)
+        # Write through a temp file via a binary stream (avoids np.savez appending ".npz").
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            with tmp.open("wb") as handle:
+                np.savez(handle, **payload)
+            tmp.replace(target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load_npz(cls, path: Path | str) -> NumpyTransformerWeights:
@@ -749,6 +780,10 @@ class NumpyTransformerWeights:
             d_ff = int(data["meta_d_ff"])
             context_len = int(data["meta_context_len"])
             centre_arr = np.asarray(data["meta_centre_mm"], dtype=np.float64)
+            if centre_arr.shape != (2,):
+                raise ValueError(
+                    f"{path} meta_centre_mm must have shape (2,), got {centre_arr.shape}"
+                )
             centre_mm = (float(centre_arr[0]), float(centre_arr[1]))
             params = {k: data[k] for k in data.files if not k.startswith("meta_")}
         return cls(
@@ -1003,8 +1038,10 @@ def _get_torch_model_class() -> type[Any]:
 
 
 def to_numpy_weights(model: Any, *, centre_mm: Point = CENTRE_MM) -> NumpyTransformerWeights:
-    """Convert a PyTorch `InContextCorrectorNet` into a `NumpyTransformerWeights` snapshot."""
-    state = {k: v.detach().cpu().float().numpy() for k, v in model.state_dict().items()}
+    """Convert a PyTorch `InContextCorrectorNet` into an independent NumPy snapshot."""
+    # Explicit .copy() detaches storage from CPU PyTorch tensors so later optimizer steps
+    # cannot mutate this snapshot.
+    state = {k: v.detach().cpu().float().numpy().copy() for k, v in model.state_dict().items()}
     return NumpyTransformerWeights(
         state,
         d_model=model.d_model,
@@ -1153,6 +1190,8 @@ class NeuralCorrector:
         """Load a PyTorch `.pt` checkpoint saved by `scripts/train_neural_corrector.py`."""
         torch = _require_torch()
         payload = torch.load(Path(path), map_location=device, weights_only=True)
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"checkpoint {path} did not contain a mapping")
         cfg = payload["model_config"]
         model_cls = _get_torch_model_class()
         model = model_cls(
@@ -1163,7 +1202,14 @@ class NeuralCorrector:
             context_len=int(cfg["context_len"]),
         )
         model.load_state_dict(payload["model_state_dict"])
+        for name, param in model.named_parameters():
+            if not bool(torch.isfinite(param).all()):
+                raise ValueError(f"checkpoint {path} weight {name!r} contains non-finite values")
         saved_centre = tuple(float(v) for v in payload.get("centre_mm", CENTRE_MM))
+        if len(saved_centre) != 2:
+            raise ValueError(
+                f"checkpoint {path} centre_mm must have 2 values, got {saved_centre!r}"
+            )
         return cls.from_torch_model(
             model,
             centre=(saved_centre[0], saved_centre[1]) if centre is None else centre,
@@ -1216,3 +1262,100 @@ class NeuralCorrector:
             self.skipped_outliers += 1
             return
         self._history.append((command, touch, dcmd))
+
+
+# -- Standalone pure-NumPy latency benchmark --------------------------------------------------
+
+
+def benchmark_numpy_latency(
+    *,
+    runs: int = 200,
+    warmup: int = 20,
+    npz_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Measure single-tap CPU inference latency for pure-NumPy `NeuralCorrector`.
+
+    Intended to be run outside pytest on a dedicated machine with explicit BLAS thread
+    configuration (for example `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`).
+    """
+    if runs < 1 or warmup < 0:
+        raise ValueError(f"runs must be >= 1 and warmup >= 0, got runs={runs}, warmup={warmup}")
+    np = _require_numpy()
+    weights = (
+        load_weights_npz(npz_path)
+        if npz_path is not None
+        else NumpyTransformerWeights.random_init(
+            d_model=DEFAULT_D_MODEL,
+            nhead=DEFAULT_NHEAD,
+            num_layers=DEFAULT_NUM_LAYERS,
+            d_ff=DEFAULT_D_FF,
+            context_len=DEFAULT_CONTEXT_LEN,
+            seed=0,
+        )
+    )
+    corrector = NeuralCorrector.from_numpy_weights(weights)
+    bench = RandomizedBench(
+        EpisodeConfig(offset_mm=(3.0, -2.0), backlash_mm=0.4, noise_mm=(0.2, 0.2)), seed=0
+    )
+    for _ in range(weights.context_len):
+        target = bench.sample_target()
+        cmd = corrector.command(target)
+        touch, _, _, _, _ = bench.tap_mm(cmd)
+        corrector.update(cmd, touch)
+
+    for _ in range(warmup):
+        corrector.command((235.0, -25.0))
+
+    times_ms: list[float] = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        corrector.command((235.0, -25.0))
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    times_ms.sort()
+    p95_idx = min(len(times_ms) - 1, int(0.95 * len(times_ms)))
+    return {
+        "runs": runs,
+        "median_ms": statistics.median(times_ms),
+        "p95_ms": times_ms[p95_idx],
+        "python": platform.python_version(),
+        "numpy": str(getattr(np, "__version__", "unknown")),
+        "machine": platform.machine(),
+        "platform": platform.platform(),
+        "thread_env": {
+            var: os.environ.get(var, "<unset>")
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+        },
+    }
+
+
+def _benchmark_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Benchmark pure-NumPy NeuralCorrector single-tap CPU latency."
+    )
+    parser.add_argument("--npz", type=Path, default=None, help="optional .npz weights file")
+    parser.add_argument("--runs", type=int, default=200, help="timed calls")
+    parser.add_argument("--warmup", type=int, default=20, help="untimed warmup calls")
+    parser.add_argument(
+        "--max-median-ms",
+        type=float,
+        default=None,
+        help="optional median latency budget in ms (exits non-zero if exceeded)",
+    )
+    args = parser.parse_args(argv)
+    stats = benchmark_numpy_latency(runs=args.runs, warmup=args.warmup, npz_path=args.npz)
+    env_str = " ".join(f"{k}={v}" for k, v in stats["thread_env"].items())
+    print(
+        f"Pure-NumPy NeuralCorrector latency ({stats['runs']} runs): "
+        f"median={stats['median_ms']:.3f} ms, p95={stats['p95_ms']:.3f} ms "
+        f"[Python {stats['python']}, NumPy {stats['numpy']}, {stats['platform']}, {env_str}]"
+    )
+    if args.max_median_ms is not None and stats["median_ms"] > args.max_median_ms:
+        print(
+            f"FAIL: median {stats['median_ms']:.3f} ms exceeds budget {args.max_median_ms:.3f} ms"
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_benchmark_main())

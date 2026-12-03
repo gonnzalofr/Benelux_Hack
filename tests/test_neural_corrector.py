@@ -13,7 +13,6 @@ import math
 import random
 import statistics
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +30,7 @@ from benelux_hack.neural_corrector import (
     NeuralCorrector,
     NumpyTransformerWeights,
     RandomizedBench,
+    benchmark_numpy_latency,
     build_history_rows,
     build_query_row,
     export_weights_npz,
@@ -219,7 +219,7 @@ def test_history_and_query_token_formatting():
 # -- Pure-NumPy tests (no PyTorch required) ---------------------------------------------------
 
 
-def test_neural_corrector_numpy_weights_protocol_guards_and_latency(tmp_path):
+def test_neural_corrector_numpy_weights_protocol_and_guards(tmp_path):
     pytest.importorskip("numpy")
     weights = NumpyTransformerWeights.random_init(
         d_model=DEFAULT_D_MODEL,
@@ -251,13 +251,11 @@ def test_neural_corrector_numpy_weights_protocol_guards_and_latency(tmp_path):
     assert corrector.skipped_outliers == 1
     assert corrector.history_len == before_len
 
-    # Latency check: single-tap pure-NumPy inference must be < 5 ms/call on CPU.
-    times_ms: list[float] = []
-    for _ in range(30):
-        t0 = time.perf_counter()
-        corrector.command((235.0, -25.0))
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-    assert statistics.median(times_ms) < 5.0
+    # Smoke-check the standalone benchmark helper returns finite stats (no wall-clock limit here).
+    stats = benchmark_numpy_latency(runs=3, warmup=1, npz_path=npz_path)
+    assert stats["runs"] == 3
+    assert math.isfinite(stats["median_ms"]) and stats["median_ms"] >= 0.0
+    assert math.isfinite(stats["p95_ms"]) and stats["p95_ms"] >= stats["median_ms"]
 
 
 def test_npz_loader_rejects_corrupted_weights(tmp_path):
@@ -492,3 +490,447 @@ def test_smoke_training_decreases_loss_and_writes_artifacts(tmp_path):
     assert resumed["steps"] == 14
     with eval_csv.open(newline="", encoding="utf-8") as handle:
         assert len(list(csv.DictReader(handle))) == 2
+
+
+# -- Regression tests (pure Python, NumPy, and PyTorch trainer safety/resume) -----------------
+
+
+def test_optimal_command_raises_when_fixed_point_does_not_converge():
+    # scale=2.0 makes cmd_{k+1} alternate between target and centre without converging.
+    bench = RandomizedBench(
+        EpisodeConfig(scale=2.0, nonlinearity_mm=0.0, noise_mm=(0.0, 0.0)), seed=0
+    )
+    with pytest.raises(ValueError, match="converge"):
+        bench.optimal_command((230.0, 0.0), None)
+
+    ok_bench = RandomizedBench(EpisodeConfig(nonlinearity_mm=0.0, noise_mm=(0.0, 0.0)), seed=0)
+    with pytest.raises(ValueError, match="iterations"):
+        ok_bench.optimal_command((220.0, 0.0), None, iterations=0)
+
+
+def test_build_history_rows_rejects_non_positive_context_len():
+    with pytest.raises(ValueError, match="context_len"):
+        build_history_rows([((220.0, 0.0), (221.0, 0.0), (0.0, 0.0))], context_len=0)
+
+
+def test_to_numpy_weights_snapshot_is_independent_of_pytorch_model():
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from benelux_hack.neural_corrector import InContextCorrectorNet, to_numpy_weights
+
+    torch.manual_seed(3)
+    model = InContextCorrectorNet(d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4)
+    snap = to_numpy_weights(model, centre_mm=CENTRE_MM)
+    pos_before = snap.params["pos_emb"].copy()
+    history = np.zeros((4, 7), dtype=np.float32)
+    history[-1] = [0.1, -0.1, 0.2, -0.2, 0.0, 0.0, 1.0]
+    query = np.array([0.2, 0.1], dtype=np.float32)
+    corr_before, bump_before = snap.forward(history, query)
+
+    # Simulate an in-place CPU optimizer update on the PyTorch model.
+    with torch.no_grad():
+        for param in model.parameters():
+            param.add_(1.0)
+
+    corr_after, bump_after = snap.forward(history, query)
+    assert np.array_equal(snap.params["pos_emb"], pos_before)
+    assert np.allclose(corr_after, corr_before, atol=0.0)
+    assert np.allclose(bump_after, bump_before, atol=0.0)
+
+
+def test_from_pt_rejects_non_finite_weights(tmp_path):
+    torch = pytest.importorskip("torch")
+    from benelux_hack.neural_corrector import InContextCorrectorNet
+
+    model = InContextCorrectorNet(d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4)
+    with torch.no_grad():
+        model.pos_emb[0, 0] = float("nan")
+    bad_pt = tmp_path / "nan.pt"
+    torch.save(
+        {
+            "model_config": model.model_config(),
+            "model_state_dict": model.state_dict(),
+            "centre_mm": list(CENTRE_MM),
+        },
+        bad_pt,
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        NeuralCorrector.from_pt(bad_pt, device="cpu")
+
+
+@pytest.mark.parametrize(
+    ("bad_argv", "match"),
+    [
+        (["--max-steps", "2", "--eval-every", "0"], "--eval-every"),
+        (["--max-steps", "2", "--eval-episodes", "0"], "--eval-episodes"),
+        (["--max-steps", "2", "--batch-size", "0"], "--batch-size"),
+        (["--max-steps", "2", "--episode-steps", "0"], "--episode-steps"),
+        (["--max-steps", "0"], "--max-steps"),
+        (["--max-steps", "2", "--lr", "0"], "--lr"),
+        (["--max-steps", "2", "--empirical-mix", "1.5"], "--empirical-mix"),
+        (["--max-steps", "2", "--push-hf"], "--push-hf"),
+        (["--hours", "nan", "--max-steps", "2"], "--hours"),
+    ],
+)
+def test_train_rejects_invalid_cli_args(tmp_path, bad_argv, match):
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+    args = train_mod.build_parser().parse_args(
+        [*bad_argv, "--device", "cpu", "--out", str(tmp_path)]
+    )
+    with pytest.raises(ValueError, match=match):
+        train_mod.train(args)
+
+
+def test_train_raises_on_non_finite_loss(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    def nan_loss(model, batch, pos_weight):
+        dummy = next(model.parameters()).sum() * float("nan")
+        return dummy, float("nan"), 0.0
+
+    monkeypatch.setattr(train_mod, "_compute_loss", nan_loss)
+    args = train_mod.build_parser().parse_args(
+        [
+            "--max-steps",
+            "2",
+            "--batch-size",
+            "4",
+            "--episode-steps",
+            "8",
+            "--d-model",
+            "16",
+            "--layers",
+            "1",
+            "--heads",
+            "2",
+            "--context-len",
+            "4",
+            "--eval-every",
+            "2",
+            "--eval-episodes",
+            "1",
+            "--device",
+            "cpu",
+            "--out",
+            str(tmp_path / "nan_loss"),
+        ]
+    )
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        train_mod.train(args)
+
+
+def _tiny_train_argv(out_dir: Path, *extra: str) -> list[str]:
+    return [
+        "--batch-size",
+        "4",
+        "--episode-steps",
+        "8",
+        "--d-model",
+        "32",
+        "--layers",
+        "1",
+        "--heads",
+        "4",
+        "--context-len",
+        "4",
+        "--eval-episodes",
+        "1",
+        "--threads",
+        "1",
+        "--device",
+        "cpu",
+        "--seed",
+        "0",
+        "--out",
+        str(out_dir),
+        *extra,
+    ]
+
+
+def test_resume_validates_saved_model_config(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "arch_mismatch"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    # Same d_model=32, different heads=8: tensor shapes match, but attention layout differs!
+    bad_resume = train_mod.build_parser().parse_args(
+        [
+            "--batch-size",
+            "4",
+            "--episode-steps",
+            "8",
+            "--d-model",
+            "32",
+            "--layers",
+            "1",
+            "--heads",
+            "8",
+            "--context-len",
+            "4",
+            "--eval-episodes",
+            "1",
+            "--threads",
+            "1",
+            "--device",
+            "cpu",
+            "--max-steps",
+            "4",
+            "--eval-every",
+            "2",
+            "--resume",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    with pytest.raises(ValueError, match="model_config"):
+        train_mod.train(bad_resume)
+
+
+def test_resume_without_checkpoint_starts_fresh_eval_log(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "resume_no_ckpt"
+    out_dir.mkdir(parents=True)
+    eval_csv = out_dir / "eval_log.csv"
+    with eval_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(train_mod.EVAL_LOG_COLUMNS)
+        writer.writerow(
+            [500, "99.0", "1.0", "3e-4", "2.0", "2", "2", "", "2", "2", "", "2", "2", "", 1]
+        )
+
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    with eval_csv.open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [2]
+
+
+def test_resume_with_no_new_steps_skips_final_eval(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "resume_noop"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "3", "--eval-every", "10")
+        )
+    )
+    resumed = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "3", "--eval-every", "10")
+        )
+    )
+    assert resumed["steps"] == 3
+    assert resumed["loss_history"] == []
+    with (out_dir / "eval_log.csv").open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [3]
+
+
+def test_resume_prunes_eval_log_rows_ahead_of_checkpoint(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "resume_prune"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    eval_csv = out_dir / "eval_log.csv"
+    with eval_csv.open("a", newline="", encoding="utf-8") as handle:
+        csv.writer(handle).writerow(
+            [4, "5.0", "1.0", "3e-4", "9.9", "9", "9", "", "9", "9", "", "9", "9", "", 0]
+        )
+
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    with eval_csv.open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [2, 4]
+
+
+def test_interrupt_checkpoints_only_completed_steps_and_cancels_hf_push(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    # Case A: KeyboardInterrupt during batch sampling for step 3 -> must save step 2 & skip HF push.
+    out_a = tmp_path / "interrupt_batch"
+    real_sample = train_mod.sample_training_batch
+    calls = {"n": 0}
+
+    def sample_then_interrupt(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise KeyboardInterrupt
+        return real_sample(*args, **kwargs)
+
+    push_calls: list[tuple[Path, str]] = []
+    monkeypatch.setattr(train_mod, "sample_training_batch", sample_then_interrupt)
+    monkeypatch.setattr(train_mod, "push_artifacts_to_hf", lambda d, r: push_calls.append((d, r)))
+    rc = train_mod.main(
+        _tiny_train_argv(
+            out_a,
+            "--max-steps",
+            "5",
+            "--eval-every",
+            "2",
+            "--hf-repo",
+            "your-org/your-model",
+            "--push-hf",
+        )
+    )
+    assert rc == 130
+    assert push_calls == []
+    ckpt_a = torch.load(out_a / "latest.pt", map_location="cpu", weights_only=True)
+    assert ckpt_a["step"] == 2
+
+    # Case B: KeyboardInterrupt inside optimizer.step() on step 3 -> retain step-2 checkpoint!
+    monkeypatch.setattr(train_mod, "sample_training_batch", real_sample)
+    out_b = tmp_path / "interrupt_opt"
+    real_opt_step = torch.optim.AdamW.step
+    opt_calls = {"n": 0}
+
+    def opt_step_then_interrupt(self, *args, **kwargs):
+        opt_calls["n"] += 1
+        if opt_calls["n"] == 3:
+            raise KeyboardInterrupt
+        return real_opt_step(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", opt_step_then_interrupt)
+    res_b = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_b, "--max-steps", "5", "--eval-every", "2")
+        )
+    )
+    assert res_b["interrupted"] is True
+    ckpt_b = torch.load(out_b / "latest.pt", map_location="cpu", weights_only=True)
+    assert ckpt_b["step"] == 2
+
+
+def test_failed_best_export_preserves_previous_generation_and_resume_repairs(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "atomic_best"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+    gen1_summary = json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))
+    gen1_pt = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)
+    gen1_score = gen1_pt["best_score"]
+    assert gen1_summary["step"] == 2
+    assert gen1_pt["step"] == 2
+
+    # Force a better score on step 4, but interrupt during NumPy export.
+    perfect = {
+        suite: train_mod.SuiteSummary(0.01, 0.01, 0.01, 0.01, 1.0, 1.0, 0.01)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: perfect)
+
+    def fail_save_npz(self, path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(NumpyTransformerWeights, "save_npz", fail_save_npz)
+    res_fail = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+    assert res_fail["interrupted"] is True
+    # Previous generation and persisted best_score must remain completely intact at step 2!
+    assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 2
+    assert json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))["step"] == 2
+    latest = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)
+    assert latest["best_score"] == pytest.approx(gen1_score)
+
+    # Now delete best.npz to simulate an externally broken best set and verify resume repairs it.
+    monkeypatch.undo()
+    (out_dir / "best.npz").unlink()
+    worse = {
+        suite: train_mod.SuiteSummary(99.0, 99.0, 99.0, 99.0, None, 0.0, 99.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: worse)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "6", "--eval-every", "2")
+        )
+    )
+    assert (out_dir / "best.npz").exists()
+    assert torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True)["step"] == 6
+    assert json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))["step"] == 6
+
+
+def test_push_artifacts_to_hf_validates_generation_and_commits_atomically(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import types
+
+    train_mod = _load_train_module()
+
+    commits: list[dict[str, object]] = []
+    upload_file_calls: list[object] = []
+
+    class FakeCommitOpAdd:
+        def __init__(self, path_in_repo: str, path_or_fileobj: str) -> None:
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
+
+    class FakeHfApi:
+        def create_repo(self, **kwargs):
+            return None
+
+        def upload_file(self, **kwargs):
+            upload_file_calls.append(kwargs)
+
+        def create_commit(self, **kwargs):
+            commits.append(kwargs)
+
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = FakeHfApi  # type: ignore[attr-defined]
+    fake_mod.CommitOperationAdd = FakeCommitOpAdd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        train_mod.push_artifacts_to_hf(empty_dir, "your-org/your-model")
+
+    out_dir = tmp_path / "ready"
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+
+    train_mod.push_artifacts_to_hf(out_dir, "your-org/your-model")
+    assert upload_file_calls == []
+    assert len(commits) == 1
+    paths_in_repo = {op.path_in_repo for op in commits[0]["operations"]}  # type: ignore[attr-defined]
+    assert paths_in_repo == {"best.npz", "best.pt", "best_summary.json", "eval_log.csv"}

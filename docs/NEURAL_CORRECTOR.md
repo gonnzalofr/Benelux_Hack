@@ -27,9 +27,10 @@ Instead, `InContextCorrectorNet` is trained across thousands of **domain-randomi
   noise statistics from `results/trials.csv` via `bench_fit.fit_sim_config` and mixes perturbed
   empirical episodes into training.
 
-Because every inference call adapts from the live rolling context of real `(command, touch)` pairs,
-the weights learned overnight on GPU transfer directly to any unseen real tablet pose and recover
-from live table bumps without retraining.
+Because every inference call adapts from a live rolling context of `(command, touch)` pairs,
+the **design goal** is that weights trained overnight in simulation can transfer to unseen physical
+tablet poses and recover from live table bumps without retraining. Only simulation testing has been
+completed so far; Dobot hardware validation is still pending.
 
 ## Architecture
 
@@ -55,12 +56,22 @@ from live table bumps without retraining.
   that `NeuralCorrector.from_npz()` executes in `< 1 ms` per tap on CPU using only NumPy (no
   PyTorch startup or GPU required on the demo laptop, matching PyTorch outputs to `< 1e-4` mm).
 
+## Requirements
+
+- **Pure-Python simulator & protocol (`EpisodeConfig`, `RandomizedBench`, `NeuralCorrector` with a
+  custom predictor)**: Python 3.12+ standard library only.
+- **Portable CPU inference (`.npz` weights)**: `numpy` (no PyTorch or GPU required on the demo
+  laptop).
+- **Training (`scripts/train_neural_corrector.py`) & `.pt` checkpoints**: `torch` + `numpy`
+  (plus `huggingface_hub` only if uploading with `--push-hf`).
+
 ## Held-Out Benchmark Suites (Zero Data Leakage)
 
-At every `--eval-every` checkpoint, `scripts/train_neural_corrector.py` evaluates the exported
-pure-NumPy `NeuralCorrector` head-to-head against `NoCorrection`, `MeanOffsetCorrector`,
-`AffineCorrector`, and `MapCorrector` on **3 fixed held-out suites** (50 episodes each,
-`seed = 10_000..10_049`, 80 taps per episode, disjoint from training RNG streams):
+At every `--eval-every` checkpoint, `scripts/train_neural_corrector.py` evaluates the **in-memory
+PyTorch model** (batched inference verified in `tests/test_neural_corrector.py` to match the
+pure-NumPy `NeuralCorrector` within `< 1e-4` mm) head-to-head against `NoCorrection`,
+`MeanOffsetCorrector`, `AffineCorrector`, and `MapCorrector` on **3 fixed held-out suites** (50
+episodes each, `seed = 10_000..10_049`, 80 taps per episode, disjoint from training RNG streams):
 
 1. **`standard_sim`**: Exact `bench_sim.SimTablet(seed=s)` with a bump at tap 40.
 2. **`nonlinear_backlash`**: Strong nonlinear arm field (`1.4 mm`) + `0.5 mm` directional backlash
@@ -69,9 +80,12 @@ pure-NumPy `NeuralCorrector` head-to-head against `NoCorrection`, `MeanOffsetCor
    touches. The corrupted touch is passed to `corrector.update(command, touch)` while error is
    scored at the physical stylus landing so outlier rejection is measured cleanly.
 
-Per-suite metrics (`mean_mm`, `start`, `pre_bump`, `post_bump_peak`, `taps_to_1mm`, `final`) are
-flushed to `<out>/eval_log.csv` on every evaluation, and `<out>/best.pt`, `<out>/best.npz`, and
-`<out>/best_summary.json` are updated whenever the 3-suite composite mean error improves.
+On every evaluation, `<out>/eval_log.csv` logs `step`, `elapsed_s`, `train_loss`, `lr`,
+`composite_mean_mm`, per-suite neural `mean_mm`, `final_mm`, and `taps_to_1mm`, and `is_best`.
+Whenever the 3-suite composite mean error improves, the trainer stages and commits `<out>/best.pt`,
+portable pure-NumPy weights `<out>/best.npz`, and `<out>/best_summary.json` together. See
+`<out>/best_summary.json` for the full best-checkpoint breakdown (`start`, `pre_bump`,
+`post_bump_peak`, `recovered_frac`, and all 4 classical baselines).
 
 ## Running All-Night Training on `sim-l4`
 
@@ -110,28 +124,48 @@ Outputs are written under `results/neural_corrector/` (gitignored):
 - `best_summary.json`: best head-to-head comparison against all 4 classical baselines.
 
 **Never commit `.pt` or `.npz` checkpoints to git** (`REVIEW.md` rule 2). Share trained weights
-via the Hugging Face Hub (opt-in only, using credentials from `hf auth login`):
+via the Hugging Face Hub (opt-in only, using credentials from `HF_TOKEN` or `hf auth login`).
+Replace `your-org/your-model` with your Hugging Face model repository ID; upload runs as one
+atomic commit after training finishes cleanly and is skipped if training is interrupted with Ctrl+C:
 
 ```bash
 python scripts/train_neural_corrector.py \
   --hours 14.0 --out results/neural_corrector \
-  --hf-repo <org>/<model-repo> --push-hf
+  --hf-repo your-org/your-model --push-hf
 ```
 
 ## Loading Trained Weights on the Demo Laptop
 
 Drop `best.npz` (or `best.pt`) straight into any `bench.run_trial` loop — no GPU or PyTorch
-required for `.npz`:
+required for `.npz`. Note that `tap_fn` is a caller-supplied callback and `bench.run_trial` does
+not enforce workspace bounds: any hardware `tap_fn` must check workspace/joint limits before
+sending commands and disable torque or return the arm to rest on Ctrl+C or an exception
+(`REVIEW.md` rule 3).
 
 ```python
 from benelux_hack.bench import run_trial
 from benelux_hack.neural_corrector import NeuralCorrector
 
-# Fast pure-NumPy backend (< 1 ms per tap on CPU, no torch import)
+# Fast pure-NumPy backend (< 1 ms typical on laptop CPU, no torch import)
 corrector = NeuralCorrector.from_npz("results/neural_corrector/best.npz")
 
 # Or load the PyTorch checkpoint directly (CPU or CUDA)
 # corrector = NeuralCorrector.from_pt("results/neural_corrector/best.pt", device="cpu")
 
+# tap_fn is caller-supplied; run_trial does not check workspace bounds.
+# A hardware tap_fn must validate command bounds and stop safely on Ctrl+C or error.
 error_mm = run_trial(trial_id=0, target=(220.0, 0.0), corrector=corrector, tap=tap_fn)
 ```
+
+## Pure-NumPy CPU Latency Benchmark
+
+Single-tap wall-clock latency is measured outside `pytest` so shared CI runners do not flake on
+CPU scheduling or BLAS thread contention. Run the standalone benchmark on the target demo machine
+with single-threaded BLAS configured explicitly:
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  PYTHONPATH=src python -m benelux_hack.neural_corrector --runs 200 --max-median-ms 5.0
+```
+
+Pass `--npz results/neural_corrector/best.npz` to benchmark a trained export directly.

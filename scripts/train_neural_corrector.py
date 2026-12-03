@@ -69,6 +69,7 @@ from benelux_hack.neural_corrector import (  # noqa: E402
     build_query_row,
     export_weights_npz,
     load_empirical_config,
+    load_weights_npz,
 )
 
 # Held-out evaluation constants (disjoint from training RNG streams).
@@ -703,6 +704,28 @@ def format_comparison_table(
 # -- Checkpointing & optional Hugging Face upload ---------------------------------------------
 
 
+def _build_checkpoint_payload(
+    *,
+    model: InContextCorrectorNet,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    elapsed_s: float,
+    best_score: float,
+    best_step: int | None = None,
+    centre_mm: Point = CENTRE_MM,
+) -> dict[str, Any]:
+    return {
+        "model_config": model.model_config(),
+        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer_state_dict": optimizer.state_dict(),
+        "step": int(step),
+        "elapsed_s": float(elapsed_s),
+        "best_score": float(best_score),
+        "best_step": None if best_step is None else int(best_step),
+        "centre_mm": [float(centre_mm[0]), float(centre_mm[1])],
+    }
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -711,38 +734,155 @@ def save_checkpoint(
     step: int,
     elapsed_s: float,
     best_score: float,
+    best_step: int | None = None,
     centre_mm: Point = CENTRE_MM,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model_config": model.model_config(),
-        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-        "optimizer_state_dict": optimizer.state_dict(),
-        "step": int(step),
-        "elapsed_s": float(elapsed_s),
-        "best_score": float(best_score),
-        "centre_mm": [float(centre_mm[0]), float(centre_mm[1])],
-    }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    tmp.replace(path)
+    payload = _build_checkpoint_payload(
+        model=model,
+        optimizer=optimizer,
+        step=step,
+        elapsed_s=elapsed_s,
+        best_score=best_score,
+        best_step=best_step,
+        centre_mm=centre_mm,
+    )
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        torch.save(payload, tmp)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _stage_and_commit_best_generation(
+    *,
+    best_pt_path: Path,
+    best_npz_path: Path,
+    summary_json_path: Path,
+    model: InContextCorrectorNet,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    elapsed_s: float,
+    score: float,
+    summary: dict[str, Any],
+    centre_mm: Point = CENTRE_MM,
+) -> None:
+    """Stage best.pt, best.npz, and best_summary.json to temp files before replacing any target."""
+    best_pt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pt = best_pt_path.with_name(best_pt_path.name + ".tmp")
+    tmp_npz = best_npz_path.with_name(best_npz_path.name + ".tmp")
+    tmp_summary = summary_json_path.with_name(summary_json_path.name + ".tmp")
+    try:
+        payload = _build_checkpoint_payload(
+            model=model,
+            optimizer=optimizer,
+            step=step,
+            elapsed_s=elapsed_s,
+            best_score=score,
+            best_step=step,
+            centre_mm=centre_mm,
+        )
+        torch.save(payload, tmp_pt)
+        export_weights_npz(model, tmp_npz, centre_mm=centre_mm)
+        tmp_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+        # Swap the completed files into place only once all three writes succeeded.
+        tmp_pt.replace(best_pt_path)
+        tmp_npz.replace(best_npz_path)
+        tmp_summary.replace(summary_json_path)
+    except BaseException:
+        for tmp in (tmp_pt, tmp_npz, tmp_summary):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _validate_best_generation(out_dir: Path, expected_best_step: int | None) -> bool:
+    """Return True if best.pt, best.npz, and best_summary.json exist, load, and agree on step."""
+    best_pt = out_dir / "best.pt"
+    best_npz = out_dir / "best.npz"
+    summary_json = out_dir / "best_summary.json"
+    if not all(p.is_file() and p.stat().st_size > 0 for p in (best_pt, best_npz, summary_json)):
+        return False
+    try:
+        summary = json.loads(summary_json.read_text(encoding="utf-8"))
+        summary_step = int(summary["step"])
+        pt_ckpt = torch.load(best_pt, map_location="cpu", weights_only=True)
+        pt_step = int(pt_ckpt["step"])
+        load_weights_npz(best_npz)
+    except Exception:
+        return False
+    if summary_step != pt_step:
+        return False
+    return expected_best_step is None or pt_step == expected_best_step
+
+
+def _reconcile_eval_log(eval_csv_path: Path, max_step: int) -> bool:
+    """Keep only eval_log.csv rows with step <= max_step so resumed logs stay aligned."""
+    if not eval_csv_path.is_file() or eval_csv_path.stat().st_size == 0:
+        return False
+    kept_rows: list[list[str]] = []
+    with eval_csv_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames != list(EVAL_LOG_COLUMNS):
+            return False
+        for row in reader:
+            raw_step = row.get("step")
+            if raw_step is None or any(row.get(col) is None for col in EVAL_LOG_COLUMNS):
+                continue
+            try:
+                row_step = int(raw_step)
+            except ValueError:
+                continue
+            if row_step <= max_step:
+                kept_rows.append([str(row[col]) for col in EVAL_LOG_COLUMNS])
+    tmp = eval_csv_path.with_name(eval_csv_path.name + ".tmp")
+    try:
+        with tmp.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(EVAL_LOG_COLUMNS)
+            writer.writerows(kept_rows)
+        tmp.replace(eval_csv_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def push_artifacts_to_hf(out_dir: Path, repo_id: str) -> None:
-    """Upload trained model checkpoints and summary to Hugging Face Hub (opt-in only)."""
-    from huggingface_hub import HfApi
+    """Upload a verified best generation to Hugging Face Hub in one atomic commit (opt-in)."""
+    required = ("best.npz", "best.pt", "best_summary.json")
+    missing = [name for name in required if not (out_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"cannot upload to {repo_id}: missing required artifact(s) {missing} in {out_dir}"
+        )
+    if not _validate_best_generation(out_dir, expected_best_step=None):
+        raise ValueError(
+            f"cannot upload to {repo_id}: best.pt, best.npz, and best_summary.json in {out_dir} "
+            "are corrupted or disagree on step"
+        )
+    summary = json.loads((out_dir / "best_summary.json").read_text(encoding="utf-8"))
+    best_step = int(summary["step"])
 
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    files_to_upload = list(required)
+    if (out_dir / "eval_log.csv").is_file():
+        files_to_upload.append("eval_log.csv")
+    operations = [
+        CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(out_dir / name))
+        for name in files_to_upload
+    ]
     api = HfApi()
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-    for filename in ("best.npz", "best.pt", "best_summary.json", "eval_log.csv"):
-        file_path = out_dir / filename
-        if file_path.exists():
-            api.upload_file(
-                path_or_fileobj=str(file_path),
-                path_in_repo=filename,
-                repo_id=repo_id,
-                repo_type="model",
-            )
+    api.create_commit(
+        repo_id=repo_id,
+        repo_type="model",
+        operations=operations,
+        commit_message=f"Upload neural corrector best generation (step {best_step})",
+    )
 
 
 # -- Training loop ----------------------------------------------------------------------------
@@ -839,9 +979,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def train(args: argparse.Namespace) -> dict[str, Any]:
-    if args.hours <= 0 and args.max_steps is None:
+def _validate_train_args(args: argparse.Namespace) -> None:
+    if not math.isfinite(args.hours) or args.hours < 0.0:
+        raise ValueError(f"--hours must be finite and >= 0, got {args.hours!r}")
+    if args.max_steps is None and args.hours <= 0.0:
         raise ValueError("either --hours > 0 or --max-steps must be specified")
+    if args.max_steps is not None and args.max_steps < 1:
+        raise ValueError(f"--max-steps must be >= 1, got {args.max_steps!r}")
+    if args.batch_size < 1:
+        raise ValueError(f"--batch-size must be >= 1, got {args.batch_size!r}")
+    if args.episode_steps < 1:
+        raise ValueError(f"--episode-steps must be >= 1, got {args.episode_steps!r}")
+    if args.eval_every < 1:
+        raise ValueError(f"--eval-every must be >= 1, got {args.eval_every!r}")
+    if args.eval_episodes < 1:
+        raise ValueError(f"--eval-episodes must be >= 1, got {args.eval_episodes!r}")
+    if args.threads < 0:
+        raise ValueError(f"--threads must be >= 0, got {args.threads!r}")
+    if not math.isfinite(args.lr) or args.lr <= 0.0:
+        raise ValueError(f"--lr must be finite and > 0, got {args.lr!r}")
+    if not math.isfinite(args.empirical_mix) or not (0.0 <= args.empirical_mix <= 1.0):
+        raise ValueError(f"--empirical-mix must be in [0, 1], got {args.empirical_mix!r}")
+    if args.push_hf and not args.hf_repo:
+        raise ValueError("--push-hf requires --hf-repo")
+
+
+def train(args: argparse.Namespace) -> dict[str, Any]:
+    _validate_train_args(args)
     if args.threads > 0:
         torch.set_num_threads(args.threads)
         try:
@@ -851,6 +1015,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -878,18 +1044,44 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     step = 0
     prior_elapsed_s = 0.0
     best_score = float("inf")
+    best_step: int | None = None
+    resumed = False
     if args.resume and latest_path.exists():
         ckpt = torch.load(latest_path, map_location=device, weights_only=True)
+        saved_cfg = ckpt.get("model_config")
+        expected_cfg = model.model_config()
+        if (
+            not isinstance(saved_cfg, dict)
+            or any(isinstance(v, bool) for v in saved_cfg.values())
+            or saved_cfg != expected_cfg
+        ):
+            raise ValueError(
+                f"checkpoint {latest_path} model_config {saved_cfg!r} does not match "
+                f"requested architecture {expected_cfg!r}"
+            )
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         step = int(ckpt["step"])
         prior_elapsed_s = float(ckpt.get("elapsed_s", 0.0))
         best_score = float(ckpt.get("best_score", float("inf")))
+        raw_best_step = ckpt.get("best_step")
+        best_step = None if raw_best_step is None else int(raw_best_step)
+        resumed = True
+        if math.isfinite(best_score) and not _validate_best_generation(out_dir, best_step):
+            print(
+                f"Warning: best artifacts in {out_dir} are missing or out of sync; "
+                "resetting best_score so the next evaluation repairs them.",
+                flush=True,
+            )
+            best_score = float("inf")
+            best_step = None
         print(
             f"Resumed from {latest_path} at step {step} "
             f"(prior elapsed {prior_elapsed_s / 60:.1f} min, best {best_score:.3f} mm)",
             flush=True,
         )
+    elif args.resume:
+        print(f"No checkpoint found at {latest_path}; starting fresh training run.", flush=True)
 
     empirical: SimConfig | None = None
     if args.trials_csv is not None:
@@ -915,10 +1107,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
 
-    csv_exists = eval_csv_path.exists() and eval_csv_path.stat().st_size > 0
-    csv_file = eval_csv_path.open("a" if (args.resume and csv_exists) else "w", newline="")
+    # Append to eval_log.csv only when a checkpoint was actually restored, pruning any rows
+    # ahead of the restored step so the log and latest.pt always stay aligned.
+    append_csv = resumed and _reconcile_eval_log(eval_csv_path, step)
+    csv_file = eval_csv_path.open("a" if append_csv else "w", newline="", encoding="utf-8")
     csv_writer = csv.writer(csv_file)
-    if not (args.resume and csv_exists):
+    if not append_csv:
         csv_writer.writerow(EVAL_LOG_COLUMNS)
         csv_file.flush()
 
@@ -931,29 +1125,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     warmup_steps = min(200, max(1, (args.max_steps or 10_000) // 20))
     loss_history: list[float] = []
     last_summary: dict[str, Any] = {}
+    start_step = step
+    last_eval_step = step
 
     def run_eval(cur_step: int, cur_elapsed: float, avg_loss: float, cur_lr: float) -> None:
-        nonlocal best_score, last_summary
+        nonlocal best_score, best_step, last_summary, last_eval_step
         model.eval()
         neural_res = evaluate_neural_batched(model, eval_seeds, device)
         score = composite_score(neural_res)
         is_best = score < best_score
         if is_best:
-            best_score = score
-            save_checkpoint(
-                best_pt_path,
-                model=model,
-                optimizer=optimizer,
-                step=cur_step,
-                elapsed_s=cur_elapsed,
-                best_score=best_score,
-            )
-            export_weights_npz(model, best_npz_path, centre_mm=CENTRE_MM)
-            last_summary = {
+            candidate_summary = {
                 "step": cur_step,
                 "elapsed_s": round(cur_elapsed, 2),
                 "train_loss": round(avg_loss, 5),
-                "best_composite_mean_mm": round(best_score, 4),
+                "best_composite_mean_mm": round(score, 4),
                 "eval_episodes_per_suite": len(eval_seeds),
                 "eval_seed_range": [eval_seeds[0], eval_seeds[-1]],
                 "model_config": model.model_config(),
@@ -970,22 +1156,28 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     for suite in SUITES
                 },
             }
-            summary_json_path.write_text(
-                json.dumps(last_summary, indent=2) + "\n", encoding="utf-8"
+            _stage_and_commit_best_generation(
+                best_pt_path=best_pt_path,
+                best_npz_path=best_npz_path,
+                summary_json_path=summary_json_path,
+                model=model,
+                optimizer=optimizer,
+                step=cur_step,
+                elapsed_s=cur_elapsed,
+                score=score,
+                summary=candidate_summary,
+                centre_mm=CENTRE_MM,
             )
-
-        save_checkpoint(
-            latest_path,
-            model=model,
-            optimizer=optimizer,
-            step=cur_step,
-            elapsed_s=cur_elapsed,
-            best_score=best_score,
-        )
+            # Only publish the new best_score after all three best artifacts are committed.
+            best_score = score
+            best_step = cur_step
+            last_summary = candidate_summary
 
         def fmt_opt(val: float | None) -> str:
             return "" if val is None else f"{val:.2f}"
 
+        # Flush the CSV row BEFORE replacing latest.pt; on resume, any row ahead of latest.pt
+        # is pruned, so rows are never permanently lost or duplicated across restarts.
         csv_writer.writerow(
             [
                 cur_step,
@@ -1007,6 +1199,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         )
         csv_file.flush()
 
+        save_checkpoint(
+            latest_path,
+            model=model,
+            optimizer=optimizer,
+            step=cur_step,
+            elapsed_s=cur_elapsed,
+            best_score=best_score,
+            best_step=best_step,
+        )
+        last_eval_step = cur_step
+
         tag = " *NEW BEST*" if is_best else ""
         print(
             f"\n[step {cur_step} | {cur_elapsed / 60:.1f} min | loss {avg_loss:.4f} | "
@@ -1018,6 +1221,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     rolling_losses: list[float] = []
     cur_lr = args.lr
+    in_optimizer_step = False
+    interrupted = False
     try:
         model.train()
         while True:
@@ -1028,13 +1233,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if args.max_steps is None and total_elapsed >= budget_s:
                 break
 
-            step += 1
+            next_step = step + 1
             progress = (
-                step / args.max_steps
+                next_step / args.max_steps
                 if args.max_steps is not None
                 else min(1.0, total_elapsed / max(1.0, budget_s))
             )
-            cur_lr = _lr_for_progress(args.lr, progress, step, warmup_steps)
+            cur_lr = _lr_for_progress(args.lr, progress, next_step, warmup_steps)
             for group in optimizer.param_groups:
                 group["lr"] = cur_lr
 
@@ -1053,9 +1258,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     loss, _, _ = _compute_loss(model, batch, pos_weight)
             else:
                 loss, _, _ = _compute_loss(model, batch, pos_weight)
+            if not bool(torch.isfinite(loss)):
+                raise FloatingPointError(
+                    f"non-finite training loss at step {next_step}: {loss.detach().item()!r}"
+                )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if not bool(torch.isfinite(grad_norm)):
+                optimizer.zero_grad(set_to_none=True)
+                raise FloatingPointError(
+                    f"non-finite gradient norm at step {next_step}: {float(grad_norm)!r}"
+                )
+
+            # Only commit `step` once optimizer.step() completes cleanly.
+            in_optimizer_step = True
             optimizer.step()
+            step = next_step
+            in_optimizer_step = False
 
             loss_val = float(loss.detach().item())
             loss_history.append(loss_val)
@@ -1066,33 +1285,51 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 rolling_losses.clear()
                 run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
 
-        # Final evaluation if we did steps since the last checkpoint.
-        if step > 0 and (step % args.eval_every != 0 or not best_npz_path.exists()):
+        # Final evaluation only if new steps completed since startup and not just evaluated.
+        if step > start_step and (step != last_eval_step or not best_npz_path.exists()):
             avg_loss = statistics.fmean(rolling_losses) if rolling_losses else loss_history[-1]
             run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
     except KeyboardInterrupt:
-        print("\nInterrupted; saving latest checkpoint before exit...", flush=True)
-        save_checkpoint(
-            latest_path,
-            model=model,
-            optimizer=optimizer,
-            step=step,
-            elapsed_s=prior_elapsed_s + (time.monotonic() - run_start),
-            best_score=best_score,
-        )
+        interrupted = True
+        if in_optimizer_step:
+            print(
+                "\nInterrupted during optimizer update; retaining last consistent checkpoint.",
+                flush=True,
+            )
+        elif step > start_step:
+            print(
+                f"\nInterrupted at step {step}; saving latest checkpoint before exit...",
+                flush=True,
+            )
+            save_checkpoint(
+                latest_path,
+                model=model,
+                optimizer=optimizer,
+                step=step,
+                elapsed_s=prior_elapsed_s + (time.monotonic() - run_start),
+                best_score=best_score,
+                best_step=best_step,
+            )
+        else:
+            print(
+                "\nInterrupted before completing a new step; retaining existing state.",
+                flush=True,
+            )
     finally:
         csv_file.close()
 
     if args.hf_repo:
-        if args.push_hf:
+        if interrupted:
+            print("Skipping Hugging Face upload because training was interrupted.", flush=True)
+        elif args.push_hf:
             print(f"Uploading best artifacts to Hugging Face repo {args.hf_repo}...", flush=True)
             push_artifacts_to_hf(out_dir, args.hf_repo)
             print(f"Uploaded: https://huggingface.co/{args.hf_repo}", flush=True)
         else:
             print(
                 f"To publish weights to HF Hub (never git!), run:\n"
-                f"  huggingface-cli upload {args.hf_repo} {best_npz_path} best.npz\n"
-                f"  huggingface-cli upload {args.hf_repo} {summary_json_path} best_summary.json",
+                f"  hf upload {args.hf_repo} {best_npz_path} best.npz\n"
+                f"  hf upload {args.hf_repo} {summary_json_path} best_summary.json",
                 flush=True,
             )
 
@@ -1102,13 +1339,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "best_score": best_score,
         "summary": last_summary,
         "out_dir": str(out_dir),
+        "interrupted": interrupted,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    train(args)
-    return 0
+    result = train(args)
+    return 130 if result.get("interrupted") else 0
 
 
 if __name__ == "__main__":
