@@ -108,6 +108,10 @@ def rotate_norm_point(
 # -- the app client --------------------------------------------------------------------------
 
 
+class TouchTimeout(TimeoutError):
+    """No touch arrived for a trial in time (the tap itself finished): safe to retry."""
+
+
 class AppError(RuntimeError):
     """The app could not be reached or answered something unexpected."""
 
@@ -213,7 +217,7 @@ class AppClient:
             if len(rows) > skip:
                 return (float(rows[skip]["touch_x"]), float(rows[skip]["touch_y"]))
             if self.clock() > deadline:
-                raise TimeoutError(
+                raise TouchTimeout(
                     f"no tap for trial {trial_id} after {timeout:.0f} s. Is the page open on the "
                     "tablet, with 'finger mode' off, and did the stylus touch the screen?"
                 )
@@ -286,6 +290,11 @@ class VLMTargetResolver:
     prediction by `trial.angle` / `trial.aspect` using `rotate_norm_point`, and falls back to
     `trial.target` on any error (VLM, network, image, out-of-screen point) so a live demo keeps
     going; the reason is kept in `last_resolution.fallback_reason`. Ctrl+C is not caught.
+
+    With `require_aspect` (the real tablet), a trial whose screen shape the page has not reported
+    yet (`aspect` null) also falls back: the picture's fit on the real viewport is unknown, so a
+    VLM point could land elsewhere. Without it (headless sim) the 16:10 photo shape is assumed,
+    like the app does.
     """
 
     def __init__(
@@ -296,8 +305,10 @@ class VLMTargetResolver:
         static_dir: Path | None = None,
         cache: bool = True,
         http_timeout_s: float = 5.0,
+        require_aspect: bool = False,
     ) -> None:
         self.vlm_client = vlm_client
+        self.require_aspect = require_aspect
         self.app_url = app_url.rstrip("/") if app_url else None
         self.static_dir = (static_dir or APP_STATIC_DIR).resolve()
         self.cache = cache
@@ -356,19 +367,24 @@ class VLMTargetResolver:
 
         cache_key = (trial.object or "", trial.image)
         try:
+            if self.require_aspect and trial.aspect is None:
+                raise ValueError(
+                    "the tablet page has not reported its screen shape yet (aspect unknown)"
+                )
             if self.cache and cache_key in self._cache:
                 pred = self._cache[cache_key]
                 was_cached = True
+                self.cache_hits += 1
             else:
                 raw_bytes, raw_mime = self._load_image(trial.image)
                 img_bytes, img_mime = prepare_image_bytes(raw_bytes, raw_mime)
+                was_cached = False
+                self.queries += 1  # a request sent, even if it then fails
                 pred = self.vlm_client.predict_image_bytes(
                     img_bytes,
                     object_name=trial.object or "object",
                     mime=img_mime,
                 )
-                was_cached = False
-                self.queries += 1
                 self.latencies_ms.append(pred.latency_ms)
                 if self.cache:
                     self._cache[cache_key] = pred
@@ -389,8 +405,6 @@ class VLMTargetResolver:
             return res
 
         self.vlm_used += 1
-        if was_cached:
-            self.cache_hits += 1
 
         res = VLMResolution(
             target=rotated,
@@ -445,7 +459,8 @@ def run_app_trial_with_retries(
 ) -> tuple[Trial, float, int]:
     """Run one app trial, retrying transient failures on a fresh `/api/next` trial.
 
-    A `TimeoutError` (no touch arrived; the tap itself finished and lifted) is retried. A
+    A `TouchTimeout` (no touch arrived; the tap itself finished and lifted) is retried; any other
+    `TimeoutError` (e.g. writing the log) ends the run, so a finished tap is never repeated. A
     `DobotError` (e.g. a move that timed out) is retried only when `recover` is given: it must
     leave the arm at rest at hover height, and if it raises, that error ends the run. Safety
     violations (`WorkspaceError`) and `KeyboardInterrupt` are never retried.
@@ -471,7 +486,7 @@ def run_app_trial_with_retries(
             return trial, error, attempt
         except WorkspaceError:
             raise
-        except (TimeoutError, DobotError) as error:
+        except (TouchTimeout, DobotError) as error:
             if attempt >= max_retries or (isinstance(error, DobotError) and recover is None):
                 raise
             attempt += 1

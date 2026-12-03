@@ -1,7 +1,9 @@
 """VLM grab-point targets, transient tap retries and --level-file wiring for the tap bench."""
 
 import importlib.util
+import itertools
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +18,7 @@ from benelux_hack.bench_app import (
     PHOTO_ASPECT,
     AppClient,
     SimTapper,
+    TouchTimeout,
     Trial,
     VLMTargetResolver,
     norm_to_mm,
@@ -24,7 +27,12 @@ from benelux_hack.bench_app import (
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame
 from benelux_hack.dobot import DobotError, WorkspaceError
-from benelux_hack.vlm_grab import GrabPrediction, VLMError, VLMGrabClient
+from benelux_hack.vlm_grab import (
+    GrabPrediction,
+    VLMError,
+    VLMGrabClient,
+    prepare_image_bytes,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 SERVER = REPO / "app" / "server.py"
@@ -54,7 +62,8 @@ class ImageApp(FakeApp):
 
 
 def _client_for(app) -> AppClient:
-    client = AppClient("http://fake", sleep=lambda s: None)
+    ticks = itertools.count()  # fake clock: 1 s per read, so a touch wait expires at once
+    client = AppClient("http://fake", sleep=lambda s: None, clock=lambda: float(next(ticks)))
     client._call = app.handle
     return client
 
@@ -176,6 +185,30 @@ def test_resolver_falls_back_to_the_app_target(vlm, trial, reason):
     assert resolver.fallbacks == 1 and resolver.vlm_used == 0
 
 
+def test_resolver_on_the_tablet_needs_the_screen_shape_but_sim_assumes_16_10():
+    vlm = FakeVLM(point=(0.6, 0.4))
+    tablet = VLMTargetResolver(vlm, static_dir=STATIC, require_aspect=True)
+    res = tablet.resolve(_trial(aspect=None))
+    assert not res.used_vlm and "screen shape" in res.fallback_reason and vlm.calls == []
+    assert tablet.resolve(_trial(aspect=1.44)).used_vlm
+
+    sim = VLMTargetResolver(vlm, static_dir=STATIC)
+    res = sim.resolve(_trial(aspect=None, angle=0.0))
+    assert res.used_vlm and res.target == rotate_norm_point((0.6, 0.4), 0.0, PHOTO_ASPECT)
+
+
+def test_resolver_counts_requests_and_cache_hits_even_when_the_trial_falls_back():
+    failing = VLMTargetResolver(FakeVLM(error=TimeoutError("timed out")), static_dir=STATIC)
+    failing.resolve(_trial())
+    assert (failing.queries, failing.latencies_ms, failing.fallbacks) == (1, [], 1)
+
+    # Cached, but this trial's rotation pushes it off screen: a cache hit and a fallback.
+    resolver = VLMTargetResolver(FakeVLM(point=(0.98, 0.02)), static_dir=STATIC)
+    assert resolver.resolve(_trial(angle=0.0)).used_vlm
+    assert not resolver.resolve(_trial(trial_id=2, angle=45.0, aspect=0.7)).used_vlm
+    assert (resolver.queries, resolver.cache_hits, resolver.fallbacks) == (1, 1, 1)
+
+
 def test_resolver_does_not_swallow_ctrl_c():
     resolver = VLMTargetResolver(FakeVLM(error=KeyboardInterrupt()), static_dir=STATIC)
     with pytest.raises(KeyboardInterrupt):
@@ -246,8 +279,11 @@ def test_real_vlm_client_timeout_falls_back_quickly():
 # -- transient retries -----------------------------------------------------------------------
 
 
+LOST = object()  # a tap that finishes but the screen never registers
+
+
 class FlakyTapper:
-    """Raises the given errors on the first taps, then taps like the sim tablet."""
+    """Fails the first taps (an exception, or LOST: no touch posted), then taps like the sim."""
 
     def __init__(self, client, errors):
         self.inner = SimTapper(client, SimTablet(nonlinearity_mm=0.0, noise_mm=0.0))
@@ -257,7 +293,10 @@ class FlakyTapper:
     def tap(self, trial_id, command_mm):
         self.taps += 1
         if self.errors:
-            raise self.errors.pop(0)
+            error = self.errors.pop(0)
+            if error is LOST:
+                return  # wait_for_tap then times out for this trial
+            raise error
         self.inner.tap(trial_id, command_mm)
 
 
@@ -271,7 +310,7 @@ def _retry(client, tapper, **kw):
 def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
     app = FakeApp()
     client = _client_for(app)
-    tapper = FlakyTapper(client, [TimeoutError("no touch")])
+    tapper = FlakyTapper(client, [LOST])
     seen = []
     with TrialLog(tmp_path / "trials.csv") as log:
         trial, error, retries = _retry(
@@ -279,19 +318,38 @@ def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
         )
     assert retries == 1 and trial.trial_id == 2  # the timed-out trial 1 is abandoned
     assert error < 5.0
-    assert seen[0][:2] == (1, 2) and isinstance(seen[0][2], TimeoutError)
+    assert seen[0][:2] == (1, 2) and isinstance(seen[0][2], TouchTimeout)
+    assert "no tap for trial 1" in str(seen[0][2])
     rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
     assert len(rows) == 2  # header + the one trial that finished
 
 
 def test_retry_is_off_by_default_and_gives_up_after_the_limit():
     client = _client_for(FakeApp())
-    with pytest.raises(TimeoutError):
-        _retry(client, FlakyTapper(client, [TimeoutError("lost")]))
-    tapper = FlakyTapper(client, [TimeoutError("1"), TimeoutError("2"), TimeoutError("3")])
-    with pytest.raises(TimeoutError, match="3"):
+    with pytest.raises(TouchTimeout):
+        _retry(client, FlakyTapper(client, [LOST]))
+    tapper = FlakyTapper(client, [LOST, LOST, LOST])
+    with pytest.raises(TouchTimeout):
         _retry(client, tapper, max_retries=2)
     assert tapper.taps == 3
+
+
+def test_retry_does_not_repeat_a_finished_tap_on_other_timeouts(tmp_path):
+    """Only a missing touch is retried: a timeout writing the log must not tap again."""
+
+    class SlowLog:
+        def write(self, *args):
+            raise TimeoutError("results share timed out")
+
+    client = _client_for(FakeApp())
+    tapper = FlakyTapper(client, [])
+    with pytest.raises(TimeoutError, match="results share"):
+        _retry(client, tapper, log=SlowLog(), max_retries=3)
+    assert tapper.taps == 1
+    tapper = FlakyTapper(client, [TimeoutError("plain timeout from the arm service")])
+    with pytest.raises(TimeoutError):
+        _retry(client, tapper, max_retries=3)
+    assert tapper.taps == 1
 
 
 @pytest.mark.parametrize(
@@ -372,10 +430,20 @@ def test_cli_sim_with_mock_vlm_end_to_end(tmp_path, monkeypatch, capsys, mock_vl
     assert "VLM fallback" not in out
     rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
     assert len(rows) == 13
-    # The logged target is the VLM point turned like the picture, not the app's own grab point.
-    first = dict(zip(rows[0].split(","), rows[1].split(","), strict=True))
-    logged = (float(first["target_x_mm"]), float(first["target_y_mm"]))
-    assert logged != pytest.approx(norm_to_mm(nominal_frame(), GRABS[1]), abs=0.5)
+    # The logged target is the mock VLM's point for the mug, turned like the picture (20 deg on
+    # a 1.44 screen): not the app's grab point, and not the unrotated VLM point.
+    image, mime = prepare_image_bytes((STATIC / "images" / "mug.svg").read_bytes(), "image/svg+xml")
+    pred = VLMGrabClient(url=mock_vlm_url).predict_image_bytes(image, "mug", mime=mime)
+    frame = nominal_frame()
+    expected = norm_to_mm(frame, rotate_norm_point((pred.x, pred.y), 20.0, 1.44))
+    unrotated = norm_to_mm(frame, (pred.x, pred.y))
+    assert math.dist(expected, unrotated) > 5.0  # the check below can tell them apart
+    assert math.dist(expected, norm_to_mm(frame, GRABS[1])) > 5.0
+    for row in rows[1:]:
+        logged = dict(zip(rows[0].split(","), row.split(","), strict=True))
+        assert (float(logged["target_x_mm"]), float(logged["target_y_mm"])) == pytest.approx(
+            expected, abs=2e-3
+        )
 
 
 def test_cli_vlm_unreachable_falls_back_to_app_targets(tmp_path, monkeypatch, capsys):
@@ -390,7 +458,7 @@ def test_cli_vlm_unreachable_falls_back_to_app_targets(tmp_path, monkeypatch, ca
     out = capsys.readouterr().out
     assert "unreachable" in out
     assert out.count("VLM fallback") == 3
-    assert "VLM targets: 0/3 used (0 queries, 0 cached, 3 fallbacks)" in out
+    assert "VLM targets: 0/3 used (3 queries, 0 cached, 3 fallbacks)" in out  # 3 sent, all failed
 
 
 @pytest.mark.parametrize(

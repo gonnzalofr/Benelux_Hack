@@ -167,6 +167,14 @@ class TabletSetup:
         _, b, c = self.plane
         return math.degrees(math.atan(math.hypot(b, c)))
 
+    @property
+    def slope_factor(self) -> float:
+        """Max depth below the plane per mm of distance from a point on it: sqrt(1 + b^2 + c^2)."""
+        if self.plane is None:
+            return 1.0
+        _, b, c = self.plane
+        return math.sqrt(1.0 + b * b + c * c)
+
     def surface_z_at(self, x: float, y: float) -> float:
         """Tablet surface z (mm) at `(x, y)`, validating against `TABLET_Z_RANGE`."""
         if (
@@ -481,6 +489,8 @@ class DobotArm:
         The port stays open, so a caller may try again (`run_tap_bench.py --tap-retries`). Raises
         DobotError if the arm does not settle or cannot lift: then stop, do not retry.
         """
+        if self.tablet is None:
+            raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
         device = self._connected()
         device.halt()
         self._wait_until_still(self.move_timeout_s, "arm did not come to rest", self.settle_s)
@@ -529,12 +539,15 @@ class DobotArm:
         """The current pose, if it is inside the workspace (else a move could cut through it).
 
         The box is strict. Only the z floor allows the arrival tolerance: a tap presses to exactly
-        the floor, and the arm may report a hair below it before the lift.
+        the floor, and the arm may report a hair below it before the lift. On a tilted plane a pose
+        within `tolerance_mm` of the press point can sit up to `tolerance_mm * slope_factor` below
+        the floor at its own (x, y), so the allowance scales with the slope (at most +0.4 %).
         """
         start = self.pose()
         try:
             floor = self.z_floor_at(start.x, start.y)
-            self.workspace.check(start.x, start.y, start.z, floor - self.tolerance_mm)
+            slope = self.tablet.slope_factor if self.tablet else 1.0
+            self.workspace.check(start.x, start.y, start.z, floor - self.tolerance_mm * slope)
         except WorkspaceError as error:
             raise DobotError(
                 f"start pose {_fmt(start)} is outside the workspace ({error}). Home the arm "

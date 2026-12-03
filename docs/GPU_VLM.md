@@ -60,8 +60,10 @@ python scripts/vlm_server.py --backend hf_auto --model <org/model-name>
 > **Note:** GPU backends decode images with Pillow and require raster formats (`.jpg`, `.png`,
 > `.webp`). The client (`VLMGrabClient.predict_file`, `run_tap_bench.py --vlm`) rasterises `.svg`
 > pictures such as `app/static/images/*.svg` to an 800 x 500 PNG first, with `cairosvg` if it is
-> installed, else a small built-in Pillow renderer (basic shapes and paths). Without either, the
-> raw SVG is sent, which only `--backend mock` accepts.
+> installed, else a small built-in Pillow renderer (basic shapes and paths). Neither comes with
+> the editable install, so on the **laptop** run `python -m pip install pillow` before sending SVGs
+> to a GPU backend. Without either (or for an SVG the renderer cannot draw faithfully) the raw SVG
+> is sent, which only `--backend mock` accepts; raster pictures need nothing extra.
 
 ## 2. Secure SSH Tunnel from the Laptop
 

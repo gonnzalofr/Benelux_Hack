@@ -465,6 +465,26 @@ def test_recover_fails_if_the_arm_does_not_settle():
         arm.recover()
 
 
+def test_recover_without_a_tablet_height_is_not_retryable():
+    with make_arm(FakeDevice(), tablet=None) as arm, pytest.raises(DobotError, match="TABLET_Z"):
+        arm.recover()
+
+
+def test_start_pose_floor_allows_the_arrival_tolerance_along_a_tilted_plane():
+    # Tap at (220, 0, -51). The arm reports (220.08, 0, -51.996): 0.9992 mm away, so it arrived,
+    # but 1.0024 mm below the floor at its own x. The next move must not refuse that pose.
+    tilted = TabletSetup(surface_z=-50.0, plane=(-67.6, 0.08, 0.0), centre_mm=(220.0, 0.0))
+    assert tilted.tap_z_at(220.0, 0.0) == pytest.approx(-51.0)
+    device = FakeDevice()
+    with make_arm(device, tablet=tilted) as arm:
+        device.position = [220.08, 0.0, -51.996, 0.0]
+        arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+        # A pose clearly deeper than the slope allows is still refused.
+        device.position = [220.08, 0.0, -52.2, 0.0]
+        with pytest.raises(DobotError, match="start pose"):
+            arm.move_to(220.0, 0.0, tilted.hover_z_at(220.0, 0.0))
+
+
 def test_tablet_setup_from_level_file_matches_tablet_probe_output(tmp_path, monkeypatch):
     from benelux_hack.tablet_probe import Contact, ProbeSettings, level, save
 

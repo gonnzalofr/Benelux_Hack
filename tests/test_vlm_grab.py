@@ -1,5 +1,6 @@
 import http.client
 import importlib.util
+import io
 import json
 import sys
 import threading
@@ -714,3 +715,41 @@ def test_client_predict_file_accepts_repo_svg(mock_vlm_server):
     pred = client.predict_file(mug_svg, object_name="mug")
     assert pred.label == "mug"
     assert 0.2 <= pred.x <= 0.8 and 0.2 <= pred.y <= 0.8
+
+
+def _rendered(svg: bytes):
+    from PIL import Image
+
+    png = rasterize_svg_to_png(svg, width=100, height=100)
+    return None if png is None else Image.open(io.BytesIO(png)).convert("RGB")
+
+
+def test_pillow_renderer_follows_svg_defaults_and_refuses_what_it_cannot_draw(monkeypatch):
+    pytest.importorskip("PIL")
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_cairosvg(name, *args, **kwargs):  # test the Pillow renderer even if cairosvg exists
+        if name == "cairosvg":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cairosvg)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # No fill attribute: SVG paints black (the background is #111111, so it is a visible change).
+    img = _rendered(head + b'<rect x="0" y="0" width="100" height="100"/></svg>')
+    assert img.getpixel((50, 50)) == (0, 0, 0)
+    img = _rendered(head + b'<rect x="0" y="0" width="100" height="100" fill="none"/></svg>')
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+
+    # Unsupported (S) or malformed path data: no PNG with a different shape, keep the raw SVG.
+    for d in (b"M 10 10 L 90 10 S 90 90 10 90 Z", b"M 10 10 L 90", b"M 10 10 Z 5 5"):
+        svg = head + b'<path fill="#fff" d="' + d + b'"/></svg>'
+        assert rasterize_svg_to_png(svg) is None
+        assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+
+    # A stroke width that overflows once scaled also keeps the passthrough.
+    svg = head + b'<rect width="50" height="50" stroke="#fff" stroke-width="1e308"/></svg>'
+    assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")

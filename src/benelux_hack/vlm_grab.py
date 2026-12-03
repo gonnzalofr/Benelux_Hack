@@ -59,7 +59,10 @@ _ROTATE_RE = re.compile(
 )
 _URL_REF_RE = re.compile(r"url\(\s*#([^)\s]+)\s*\)")
 _NUM_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
-_PATH_TOKEN_RE = re.compile(r"[MmLlHhVvQqCcAaZz]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+# Every command letter is a token, so an unsupported one (S, T, ...) is seen and rejected instead of
+# its numbers being read as more line points.
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_SUPPORTED_PATH_COMMANDS = frozenset("MmLlHhVvQqCcAaZz")
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _PAIR_RE = re.compile(
@@ -221,7 +224,11 @@ def _collect_svg_gradients(root: ET.Element) -> dict[str, str]:
 
 
 def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
-    """Parse basic SVG path commands (M/L/H/V/A/Z) into polygonal subpaths."""
+    """Parse basic SVG path commands (M/L/H/V/Q/C/A/Z) into polygonal subpaths.
+
+    Raises ValueError on an unsupported command or malformed data, so the caller does not render
+    a shape that differs from the picture (arcs are approximated by their end point).
+    """
     tokens = _PATH_TOKEN_RE.findall(d)
     subpaths: list[list[tuple[float, float]]] = []
     current: list[tuple[float, float]] = []
@@ -231,6 +238,8 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
     while idx < len(tokens):
         tok = tokens[idx]
         if tok.isalpha():
+            if tok not in _SUPPORTED_PATH_COMMANDS:
+                raise ValueError(f"unsupported SVG path command {tok!r}")
             cmd = tok
             idx += 1
             if cmd in ("Z", "z"):
@@ -240,7 +249,7 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
                 cx, cy = sx, sy
             continue
         if not cmd:
-            break
+            raise ValueError("SVG path data must start with a command")
         try:
             if cmd in ("M", "m"):
                 nx, ny = float(tokens[idx]), float(tokens[idx + 1])
@@ -312,10 +321,10 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
                     nx, ny = cx + nx, cy + ny
                 cx, cy = nx, ny
                 current.append((cx, cy))
-            else:
-                break
-        except (IndexError, ValueError):
-            break
+            else:  # numbers after Z with no new command
+                raise ValueError(f"SVG path numbers after {cmd!r} need a command first")
+        except (IndexError, ValueError) as error:
+            raise ValueError(f"malformed SVG path data near token {idx}") from error
     if current:
         subpaths.append(current)
     return subpaths
@@ -472,7 +481,7 @@ def _rasterize_svg_with_pil(
                     except ValueError:
                         continue
 
-    walk(root, [], None, None, 1.0)
+    walk(root, [], "#000000", None, 1.0)  # SVG defaults: black fill, no stroke
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()
@@ -511,7 +520,10 @@ def rasterize_svg_to_png(
                 return rendered
         except Exception:
             pass
-    return _rasterize_svg_with_pil(svg_bytes, width, height, background)
+    try:
+        return _rasterize_svg_with_pil(svg_bytes, width, height, background)
+    except Exception:  # e.g. an overflowing stroke width: keep the raw-SVG passthrough
+        return None
 
 
 def prepare_image_bytes(image_bytes: bytes, mime: str) -> tuple[bytes, str]:

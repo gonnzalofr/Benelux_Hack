@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=0,
         help=(
-            "retries per trial, each on a fresh trial: a lost touch (TimeoutError), or a "
+            "retries per trial, each on a fresh trial: a lost touch (no touch in time), or a "
             "DobotError on the local arm after it halts and lifts (default: 0; a workspace "
             "error or Ctrl+C is never retried)"
         ),
@@ -429,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
             vlm_client,
             app_url=client.url,
             cache=not args.vlm_no_cache,
+            require_aspect=args.tapper == "dobot",
         )
         try:
             health = vlm_client.health()
