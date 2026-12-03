@@ -33,8 +33,10 @@ Options:
 
 ### What you see and what you can do
 
-- **Top-down stage:** Dobot Magician base at `(0, 0)` with a 2-link planar arm smoothly animating to
-  each `(command_x, command_y)` and pulsing when clicking the flat tablet rectangle in mm.
+- **Top-down stage:** Dobot Magician base at `(0, 0)` with a schematic 2-link arm smoothly animating
+  to each `(command_x, command_y)` and pulsing when clicking the flat tablet rectangle in mm. The
+  arm is only a drawing: the real Magician's links move in a vertical plane, so from above it is a
+  straight line from the base. The command, touch and workspace numbers are the real ones.
 - **Workspace & bounds:** dashed Dobot workspace box (`x in [150, 300]`, `y in [-150, 150]`,
   `reach <= 310 mm`) and a subtle dashed outline showing the physical tablet's shifted/rotated pose.
 - **Targets & landings:** green target ring, red click landing dots (with recent trail), error line
@@ -67,7 +69,7 @@ from benelux_hack.bench import AffineCorrector
 from benelux_hack.bench_fit import fit_sim_tablet, recommend_jump_mm, tap_in_bounds
 
 cfg, tablet = fit_sim_tablet("results/trials.csv", seed=0)
-print(cfg)  # offset_mm, rotation_deg, scale, noise_mm, residual_rms_mm, n_trials
+print(cfg)  # offset_mm, rotation_deg, scale, noise_mm, residual_rms_mm, n_trials, bumps
 
 jump_mm = recommend_jump_mm(cfg.noise_mm)
 corrector = AffineCorrector(centre=(220.0, 0.0), jump_mm=jump_mm)
@@ -77,9 +79,12 @@ touch_px = tap_in_bounds(tablet, (220.0, 0.0))
 ```
 
 - `load_trial_pairs(csv_path)` reads valid `(command_mm, touch_mm)` pairs from a `trials.csv` log.
-- `fit_sim_config(pairs)` fits `Affine.fit(commands, touches)` and projects the linear part to the
-  closest similarity transform (`offset_mm`, `rotation_deg`, `scale`) plus empirical `noise_mm`
-  (per-axis 1-sigma) and `residual_rms_mm`.
+- `fit_sim_config(pairs, jump_mm=2.0)` first splits the log at bumps (`find_bumps`: two taps in a
+  row more than `jump_mm` off the current pose, as `AffineCorrector` does), so a run with a bump in
+  it is not fitted as one blended pose. The pose (`offset_mm`, `rotation_deg`, `scale`, about the
+  `SimTablet` centre `(220, 0)`) comes from the taps after the last bump, i.e. where the tablet is
+  now (`pose_trials` of them); `noise_mm` (per-axis 1-sigma) pools the scatter within each stretch,
+  so a bump does not inflate it. `bumps` lists the tap indices where a new pose started.
 - `recommend_jump_mm(noise_mm)` returns `max(2.0, round(6.5 * noise_mm, 1))` so noisy hardware runs
   do not trigger false bump resets in `AffineCorrector`.
 - `tap_in_bounds(tablet, command_mm)` returns `None` when `command_mm` leaves Dobot's default

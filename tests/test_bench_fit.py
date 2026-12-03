@@ -306,3 +306,42 @@ def test_sim_view_default_port_reads_env(monkeypatch):
     monkeypatch.setenv("SIM_VIEW_PORT", "not-a-port")
     with pytest.raises(ValueError, match="SIM_VIEW_PORT"):
         view.default_port()
+
+
+def test_fit_uses_the_pose_after_a_bump_and_noise_from_within_each_pose():
+    # The Codex review case: 120 taps, 0.45 mm noise, the tablet knocked 5 mm / 1.5 deg at tap 60.
+    tablet = SimTablet(
+        seed=4, offset_mm=(4.5, -2.5), rotation_deg=2.2, scale=1.015,
+        nonlinearity_mm=0.0, noise_mm=0.45,
+    )  # fmt: skip
+    frame = nominal_frame()
+    w, h = frame.size_px
+    rng = random.Random(8)
+    pairs = []
+    for i in range(120):
+        if i == 60:
+            tablet.offset = (4.893, -7.485)
+            tablet.rotation = math.radians(0.7)
+        command = frame.to_mm((rng.uniform(120, w - 120), rng.uniform(120, h - 120)))
+        pairs.append((command, frame.to_mm(tablet.tap(command))))
+
+    cfg = fit_sim_config(pairs)
+    assert cfg.bumps == (60,)
+    assert cfg.pose_trials == 60
+    assert cfg.offset_mm == pytest.approx((4.893, -7.485), abs=0.3)
+    assert cfg.rotation_deg == pytest.approx(0.7, abs=0.3)
+    assert cfg.scale == pytest.approx(1.015, abs=0.005)
+    assert cfg.noise_mm == pytest.approx(0.45, abs=0.1)  # not inflated by the bump
+    assert recommend_jump_mm(cfg.noise_mm) < 4.0
+
+
+def test_one_noisy_tap_does_not_split_the_log():
+    tablet = SimTablet(seed=1, nonlinearity_mm=0.0, noise_mm=0.3)
+    frame = nominal_frame()
+    pairs = [
+        (c, frame.to_mm(tablet.tap(c)))
+        for c in (frame.to_mm((x, 300.0 + (x * 7) % 600)) for x in range(200, 1800, 50))
+    ]
+    command, touch = pairs[15]
+    pairs[15] = (command, (touch[0] + 5.0, touch[1]))  # a single outlier
+    assert fit_sim_config(pairs).bumps == ()

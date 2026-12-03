@@ -52,6 +52,9 @@ TARGET_MARGIN_PX = 100
 ROLLING_WINDOW = 10
 MAX_HISTORY = 300
 MAX_BODY_BYTES = 65_536
+# The arm in the view is a schematic 2-link drawing, not Dobot geometry: the real Magician's links
+# move in a vertical plane that turns with the base (135 and 147 mm plus the end-effector offset),
+# so from above it is a straight line from the base. These lengths just reach the whole workspace.
 ARM_L1_MM = 175.0
 ARM_L2_MM = 165.0
 
@@ -1243,7 +1246,7 @@ PAGE_HTML = """\
       }
     }
 
-    // 2-link planar Dobot Magician arm
+    // Schematic 2-link arm (not Dobot geometry, see ARM_L1_MM in sim_bench_view.py)
     const ik = solve2LinkIK(anim.armNow, state.arm.l1_mm, state.arm.l2_mm);
     const [ex, ey] = mmToCanvas(ik.elbow, view);
     const [tx, ty] = mmToCanvas(ik.tip, view);
