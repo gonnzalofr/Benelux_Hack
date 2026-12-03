@@ -271,7 +271,14 @@ function recovery(i, roll, end) {
 function updateStats(isNew) {
   const n = errors.length;
   $("taps").textContent = n;
-  if (!n) return;
+  if (!n) { // a new run restarted the log: clear the old run's numbers
+    for (const id of ["last", "raw", "recent", "hits"]) $(id).textContent = "–";
+    $("better").firstChild.textContent = "–";
+    $("rawBar").style.width = $("recentBar").style.width = "0";
+    $("chip").className = "chip";
+    $("chipText").textContent = "Waiting for the first tap";
+    return;
+  }
   const last = errors[n - 1];
   $("last").textContent = fmt(last);
   if (isNew) { // replay the small "fresh" animation on every new tap
@@ -337,6 +344,7 @@ function draw() {
   const roll = rolling(errors, marks);
 
   // Bumps: a red hairline, and a flag saying how many taps the arm took to get back under 1 mm.
+  const rows = []; // right edge of the last flag in each row
   marks.forEach((i, k) => {
     g.strokeStyle = css("--bad"); g.lineWidth = 1.5;
     g.beginPath(); g.moveTo(X(i), pad.t - 4); g.lineTo(X(i), h - pad.b); g.stroke();
@@ -346,12 +354,21 @@ function draw() {
     const dot = document.createElement("i");
     const note = document.createElement("em");
     if (back === null) note.textContent = "recovering…";
-    else { note.textContent = `back under ${TARGET_MM} mm in ${back} taps`; note.className = "ok"; }
+    else {
+      note.textContent = `back under ${TARGET_MM} mm in ${back} tap${back === 1 ? "" : "s"}`;
+      note.className = "ok";
+    }
     flag.append(dot, "Bump", note);
     $("flags").append(flag);
-    const right = X(i) > w * 0.62; // near the right edge: hang the flag to the left of the line
-    flag.style.left = right ? "" : `${X(i) - 6}px`;
-    flag.style.right = right ? `${w - X(i) - 6}px` : "";
+    // Start the flag at the line, or end it there when it would run off the right edge. Bumps
+    // close together get their flags on separate rows instead of on top of each other.
+    const width = flag.offsetWidth;
+    const left = X(i) - 6 + width > w - 4 ? X(i) + 6 - width : X(i) - 6;
+    let row = rows.findIndex((end) => left > end + 8);
+    if (row < 0) row = rows.length;
+    rows[row] = left + width;
+    flag.style.left = `${left}px`;
+    flag.style.top = `${6 + row * (flag.offsetHeight + 6)}px`;
   });
 
   // Every tap as a dot.
@@ -408,15 +425,17 @@ function draw() {
   tip.style.top = `${Math.max(pad.t, Math.min(Y(errors[hover]) - tip.offsetHeight / 2, h - pad.b - tip.offsetHeight))}px`;
 }
 
-// Hover (mouse or touch): snap to the nearest tap.
-$("plot").addEventListener("pointermove", (ev) => {
+// Hover (mouse) or tap and drag (touch): snap to the nearest tap.
+function onPointer(ev) {
   if (!errors.length || !layout) return;
   const { l, r, n, w } = layout;
   const x = ev.clientX - ev.currentTarget.getBoundingClientRect().left;
   const i = Math.round(((x - l) / (w - l - r)) * Math.max(n - 1, 1));
   const next = Math.max(0, Math.min(errors.length - 1, i));
   if (next !== hover) { hover = next; draw(); }
-});
+}
+$("plot").addEventListener("pointermove", onPointer);
+$("plot").addEventListener("pointerdown", onPointer);
 $("plot").addEventListener("pointerleave", () => { hover = null; draw(); });
 
 function setStatus(text, state) {
