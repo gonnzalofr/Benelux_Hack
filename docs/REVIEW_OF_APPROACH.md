@@ -17,16 +17,17 @@
 ## (b) 5 biggest risks for tomorrow's live demo (ranked)
 
 1. **Unverified physical tap loop on the real Dobot + iPad.** `bench_sim.nominal_frame()` assumes a
-   10.1" 218×136 mm tablet, while the iPad Pro (`danitrrga/vision-math:docs/CAMERAS.md`) is 12.9"
-   (~263×197 mm); `--calibrate` corners can miss the viewport or hit `dobot.Workspace` limits. Also,
-   `scripts/run_tap_bench.py` catches `AppError`/`TimeoutError` but not `DobotError`, so pydobot's
-   2/256 checksum timeout (`docs/DOBOT.md`) aborts a live run. *Mitigation:* run 30–50 real taps
-   today, verify stylus grounding and corner `z`, update `nominal_frame` to the real iPad, and
-   catch/retry transient `DobotError` or missed touches in `run_tap_bench.py`.
-2. **Stereo camera + ChArUco scope creep starving core integration.** Two C920s + ChArUco (`board.py`,
-   `vision.py` on WIP branches) + hand-eye registration into Dobot mm is a second system (autofocus
-   drift, glass glare, arm occlusion), none yet wired into `run_tap_bench.py`. *Mitigation:* freeze
-   Dobot + iPad + live-chart bump recovery as Demo v1 first; keep vision on a separate branch.
+   10.1" 218×136 mm screen, whereas our demo iPad (A16, 11", body 248.6×179.5×7 mm, 2360×1640 at
+   264 ppi) has a 227×158 mm screen (~22 mm taller); `--calibrate` corners can miss the viewport or
+   hit `dobot.Workspace` limits. Also, `scripts/run_tap_bench.py` catches `AppError`/`TimeoutError`
+   but not `DobotError`, so pydobot's 2/256 checksum timeout (`docs/DOBOT.md`) aborts a live run.
+   *Mitigation:* run 30–50 real taps today, verify stylus grounding and corner `z`, update
+   `nominal_frame` to 227×158 mm, and catch/retry transient `DobotError` or missed touches.
+2. **Stereo camera + ChArUco scope creep starving core integration.** Draft PR #32 (`docs/CAMERAS.md`,
+   `board.py`, `vision.py`, `cameras.py`, layout C) is untested on hardware and not yet wired into
+   `run_tap_bench.py` or registered into Dobot arm mm; glass glare, USB bandwidth, and arm occlusion
+   remain unverified. *Mitigation:* freeze Dobot + iPad + live-chart bump recovery as Demo v1 first;
+   keep PR #32 isolated so vision cannot break v1.
 3. **Untuned noise/bump thresholds and only 3 clustered targets.** `app/objects.json` has 3 central
    points (`image: null`), leaving most of `ResidualMap`'s 5×8 grid empty and poorly conditioning
    `AffineCorrector`. If real jitter exceeds ~0.6 mm, `AffineCorrector.jump_mm=2.0` (`bench.py`)
@@ -55,15 +56,15 @@
   barely fills and only saves ~0.1–0.2 mm in 600-tap sim runs, while adding coupling fragility if
   `jump_mm` misfires or error is backlash. Keep `MapCorrector` opt-in unless real Dobot data today
   shows >1 mm repeatable non-affine residual; also clamp `AffineCorrector.command()` step/determinant.
-- **Start with one fixed overhead C920 (`ray_plane`), not two 45° stereo cameras (`vision.py`,
-  `danitrrga/vision-math:docs/CAMERAS.md`).** Objects on a flat table/iPad have known height, where
-  single-camera `ray_plane` already hits ~0.15 mm synthetic RMS without stereo sync, dual-USB
-  bandwidth limits, or arm occlusion of one of two angled views. Lock C920 manual focus/exposure.
-- **Verify iPad ChArUco calibration physically (`danitrrga/camera-setup:src/benelux_hack/board.py`).**
-  Safari CSS/Retina scaling can silently invalidate `mm_per_px`; glossy iPad glass adds overhead
-  glare and ~0.5–1 mm refraction at 45°; and `z=0` is the pixel plane beneath the glass. Measure
-  displayed square size with a ruler, dim brightness / kill glare, and keep a printed matte ChArUco
-  board as a fallback.
+- **Start with one fixed overhead C920 (`ray_plane`), not layout C's two front 45° cameras (PR #32,
+  `docs/CAMERAS.md`, `vision.py`).** Objects on a flat table/iPad have known height, where
+  single-camera `ray_plane` already hits ~0.15 mm synthetic RMS without dual-USB bandwidth limits,
+  stereo sync, or the Dobot arm occluding angled views. (`cameras.py` rightly disables autofocus.)
+- **Verify iPad ChArUco calibration physically (PR #32: `board.py`, `scripts/board_server.py`).**
+  Even with a pixel-exact server page, Safari viewport/Retina zoom on the 11" iPad (2360×1640,
+  264 ppi) can silently break `mm_per_px`; glossy glass adds glare and ~0.5–1 mm refraction at 45°;
+  and `z=0` sits at the pixel plane below the glass. Verify square mm with a ruler, dim brightness
+  to cut glare, and keep a printed matte ChArUco board as fallback.
 
 ## (d) 3 highest-value things to do in the remaining ~2 hours today
 
