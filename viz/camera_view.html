@@ -18,124 +18,157 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--page); color: var(--text); font-family: var(--font);
     -webkit-font-smoothing: antialiased; }
-  main { max-width: 1800px; margin: 0 auto; padding: 14px max(16px, 1.6vw) 20px; display: grid;
-    gap: 12px; }
-  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  main { max-width: 1900px; margin: 0 auto; padding: 12px max(14px, 1.4vw) 18px; display: grid;
+    gap: 10px; }
+  button { font: inherit; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px;
     flex-wrap: wrap; }
   .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; }
   .logo { width: 20px; height: 20px; border-radius: 6px;
     background: linear-gradient(135deg, #a5abff, var(--accent) 55%, #4b52c8); }
   .brand b { font-weight: 600; } .brand span { color: var(--text-3); }
-  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
     border: 1px solid var(--border); background: rgba(255, 255, 255, .03); font-size: 13px;
-    color: var(--text-2); font-variant-numeric: tabular-nums; }
+    color: var(--text-2); font-variant-numeric: tabular-nums; margin: 2px 0; }
   .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
   .pill.good i { background: var(--good); } .pill.warn i { background: var(--warn); }
   .pill.bad i { background: var(--bad); }
-  .pill b { color: var(--text); font-weight: 600; }
+  .pill b { font-weight: 600; }
+  .btn { font-size: 12.5px; color: var(--text-2); background: var(--surface-2);
+    border: 1px solid var(--border-strong); border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+  .btn:hover:not(:disabled) { color: var(--text); border-color: rgba(255, 255, 255, .3); }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .btn.on { color: var(--text); border-color: var(--accent); background: rgba(124, 132, 246, .16); }
+  kbd { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); margin-left: 4px; }
 
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); gap: 12px;
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); gap: 10px;
     align-items: start; }
   @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
   .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
     min-width: 0; overflow: hidden; }
   .card h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-2); padding: 10px 12px 0; }
-  .cams { display: grid; gap: 12px; }
-  .tile { position: relative; }
+  .cams { display: grid; gap: 10px; }
   .tile .head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 9px 12px; font-size: 13px; }
+    padding: 8px 10px 8px 12px; font-size: 13px; flex-wrap: wrap; }
   .tile .name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
   .tile .swatch { width: 10px; height: 10px; border-radius: 3px; }
+  .tile .acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .frame { position: relative; background: #000; aspect-ratio: 16 / 9; }
   .frame img, .frame svg { position: absolute; inset: 0; width: 100%; height: 100%; }
   .frame img { object-fit: fill; }
   .frame .none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-3);
     font-size: 13px; }
-  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px;
+  .stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px;
     background: var(--border); border-top: 1px solid var(--border); }
-  .stats div { background: var(--surface); padding: 7px 10px; font-size: 11.5px; color: var(--text-3); }
-  .stats b { display: block; color: var(--text); font-size: 14px; font-weight: 600;
-    font-variant-numeric: tabular-nums; }
+  @media (max-width: 1400px) { .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .stats div { background: var(--surface); padding: 6px 9px; font-size: 11px; color: var(--text-3);
+    min-width: 0; }
+  .stats b { display: block; color: var(--text); font-size: 13.5px; font-weight: 600;
+    font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .stats .warn b { color: var(--warn); } .stats .bad b { color: var(--bad); }
   .stats .good b { color: var(--good); }
+  .why { padding: 6px 12px; font-size: 12px; color: var(--warn); border-top: 1px solid var(--border); }
+  .why:empty { display: none; }
   .tag { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
-    color: var(--text-2); }
+    color: var(--text-2); white-space: nowrap; }
   .tag.warn { color: var(--warn); border-color: rgba(232, 162, 58, .4); }
   .tag.bad { color: var(--bad); border-color: rgba(217, 67, 74, .45); }
   .tag.good { color: var(--good); border-color: rgba(64, 181, 127, .4); }
 
   .view3d { position: relative; }
-  #scene { display: block; width: 100%; height: min(72vh, 820px); min-height: 420px; cursor: grab;
+  #scene { display: block; width: 100%; height: min(70vh, 820px); min-height: 380px; cursor: grab;
     background: radial-gradient(900px 500px at 50% 0%, rgba(124, 132, 246, .10), transparent 70%); }
+  @media (max-height: 900px) { #scene { height: 56vh; } }
   #scene.drag { cursor: grabbing; }
   .controls { position: absolute; top: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px;
-    justify-content: flex-end; max-width: 70%; }
-  .controls button, .controls label { font: inherit; font-size: 12px; color: var(--text-2);
-    background: rgba(17, 18, 20, .85); border: 1px solid var(--border-strong); border-radius: 8px;
-    padding: 5px 9px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
-  .controls button:hover, .controls label:hover { color: var(--text); }
+    justify-content: flex-end; max-width: 78%; }
+  .controls .btn, .controls label { background: rgba(17, 18, 20, .88); }
+  .controls label { font-size: 12px; color: var(--text-2); border: 1px solid var(--border-strong);
+    border-radius: 8px; padding: 5px 9px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
   .controls input { margin: 0; accent-color: var(--accent); }
-  .hint { position: absolute; left: 12px; bottom: 10px; font-size: 11.5px; color: var(--text-3); }
-  .lower { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-  @media (max-width: 1000px) { .lower { grid-template-columns: 1fr; } }
-  .place { padding: 8px 12px 12px; display: grid; gap: 9px; font-size: 12.5px; color: var(--text-2); }
-  .place b { display: block; font-size: 20px; color: var(--text); font-weight: 600;
-    font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
-  .place .warn b { color: var(--warn); } .place .bad b { color: var(--bad); }
-  .scale { display: flex; align-items: center; gap: 0; margin-top: 2px; }
-  .scale span { flex: 1; height: 10px; } .scale span:first-child { border-radius: 3px 0 0 3px; }
-  .scale span:last-child { border-radius: 0 3px 3px 0; }
-  .scale-l { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); }
-  .log { max-height: 210px; overflow: auto; padding: 8px 12px 10px; font-size: 12.5px; }
+  .hint { position: absolute; left: 12px; bottom: 9px; font-size: 11.5px; color: var(--text-3); }
+  .armsrc { position: absolute; left: 12px; top: 10px; font-size: 11.5px; color: var(--text-3); }
+  .lower { display: grid; grid-template-columns: 1fr 1.7fr; gap: 10px; }
+  @media (max-width: 1250px) { .lower { grid-template-columns: 1fr; } }
+  .log { max-height: 230px; overflow: auto; padding: 8px 12px 10px; font-size: 12.5px; }
   .log div { padding: 3px 0; color: var(--text-2); display: flex; gap: 10px; }
   .log time { color: var(--text-3); font-family: var(--mono); font-size: 11.5px; flex: none; }
   .log .warn { color: var(--warn); } .log .bad { color: var(--bad); }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--text-3); font-weight: 500; }
+  td.warn { color: var(--warn); } td.good { color: var(--good); }
   .empty { padding: 12px; color: var(--text-3); font-size: 12.5px; }
+  .place { padding: 8px 12px 12px; display: grid; gap: 9px; font-size: 12.5px; color: var(--text-2); }
+  .place b { display: block; font-size: 19px; color: var(--text); font-weight: 600;
+    font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .place .warn b { color: var(--warn); } .place .bad b { color: var(--bad); }
+  .scale { display: flex; margin-top: 2px; } .scale span { flex: 1; height: 10px; }
+  .scale span:first-child { border-radius: 3px 0 0 3px; } .scale span:last-child { border-radius: 0 3px 3px 0; }
+  .scale-l { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); }
+  .known { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 10px 4px;
+    font-size: 12px; color: var(--text-2); }
+  .known input { width: 62px; font: inherit; font-size: 12px; color: var(--text); background: var(--surface-2);
+    border: 1px solid var(--border-strong); border-radius: 6px; padding: 3px 6px; }
+  .known input[type=checkbox] { width: auto; }
+  #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: var(--surface-2);
+    border: 1px solid var(--border-strong); border-radius: 10px; padding: 9px 14px; font-size: 13px;
+    display: none; max-width: 90vw; z-index: 5; }
+  body.demo .diag { display: none !important; }
+  body.demo .lower { grid-template-columns: 1fr; }
 </style>
 </head>
 <body>
 <main>
   <div class="topbar">
     <div class="brand"><div class="logo"></div><b>Camera field view</b><span>tap bench · live</span></div>
-    <div class="pills" id="pills"><span class="pill"><i></i>connecting…</span></div>
+    <div class="pills"><span id="pills"><span class="pill"><i></i>connecting…</span></span>
+      <button class="btn" id="snap" title="Save every camera's full-resolution frame and the scene">Snapshot<kbd>S</kbd></button>
+      <button class="btn" id="demo" title="Hide the diagnostics for the projector">Demo<kbd>D</kbd></button>
+    </div>
   </div>
   <div class="layout">
-    <div class="cams" id="cams"></div>
-    <div style="display:grid;gap:12px">
+    <div style="display:grid;gap:10px;align-content:start"><div class="cams" id="cams"></div>
+      <div class="card diag"><h2>Events</h2><div class="log" id="log"></div></div></div>
+    <div style="display:grid;gap:10px">
       <div class="card view3d">
         <canvas id="scene"></canvas>
+        <div class="armsrc" id="armsrc"></div>
         <div class="controls">
-          <button data-view="persp">3D</button><button data-view="top">Top</button>
-          <button data-view="front">From the arm</button><span id="camviews"></span>
-          <label><input type="checkbox" id="t-err" checked>error map</label>
-          <label><input type="checkbox" id="t-foot" checked>footprints</label>
+          <button class="btn" data-view="persp">3D<kbd>1</kbd></button><button class="btn" data-view="top">Top<kbd>2</kbd></button>
+          <button class="btn" data-view="front">From the arm<kbd>3</kbd></button><span id="camviews"></span>
+          <label class="diag"><input type="checkbox" id="t-err" checked>error map<kbd>E</kbd></label>
+          <label><input type="checkbox" id="t-foot" checked>footprints<kbd>F</kbd></label>
           <label><input type="checkbox" id="t-rays" checked>rays</label>
-          <label><input type="checkbox" id="t-trail" checked>trails</label>
+          <label class="diag"><input type="checkbox" id="t-trail">camera trails</label>
         </div>
-        <div class="hint">drag to orbit · shift-drag or right-drag to pan · wheel to zoom · screen frame in mm</div>
+        <div class="hint">drag to orbit · shift- or right-drag to pan · wheel to zoom · screen frame, mm</div>
       </div>
       <div class="lower">
-        <div class="card"><h2>Camera placement</h2><div class="place" id="place"></div></div>
-        <div class="card"><h2>Objects (markers 90–99)</h2><div id="objects"></div></div>
-        <div class="card"><h2>Events</h2><div class="log" id="log"></div></div>
+        <div class="card diag"><h2>Camera placement</h2><div class="place" id="place"></div></div>
+        <div class="card"><h2>Objects (markers 90–99)</h2>
+          <div class="known diag">
+            <label><input type="checkbox" id="k-on"> check against a known point</label>
+            x <input id="k-x" type="number" step="0.5"> y <input id="k-y" type="number" step="0.5">
+            h <input id="k-h" type="number" step="0.5" value="0">
+            <button class="btn" id="k-centre" title="The board corner nearest its centre, on the glass">board centre</button>
+          </div>
+          <div id="objects"></div></div>
       </div>
     </div>
   </div>
 </main>
+<div id="toast"></div>
 <script>
 "use strict";
 const CAM_COLORS = ["#7c84f6", "#3fb6c6", "#d58ad8", "#9bc25b"];
 const IPAD_BODY_MM = [248.6, 179.5];
-const ARM_FROM_CENTRE_MM = 220;   // Dobot base to the screen centre (nominal placement)
-const REACH_MM = 310;
 let S = null;                    // latest /api/scene
 const tiles = new Map();
+const knownSamples = new Map();  // marker id -> recent xyz, for the known-point check
 
-// ---------- polling ------------------------------------------------------------------------
+// ---------- polling, actions -----------------------------------------------------------------
 async function poll() {
   try {
     const res = await fetch("/api/scene", { cache: "no-store" });
@@ -146,56 +179,55 @@ async function poll() {
   }
   setTimeout(poll, 250);
 }
+async function post(path, body) {
+  try {
+    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const data = await res.json();
+    toast(data.ok ? null : data.message, data);
+    return data;
+  } catch (e) { toast(String(e), {}); return { ok: false }; }
+}
+let toastTimer = 0;
+function toast(error, data) {
+  const el = document.getElementById("toast");
+  el.style.color = error ? "var(--bad)" : "var(--text)";
+  el.textContent = error || (data.path ? `Saved: ${data.path}` + (data.spread_mm != null ? `  (${fmt(data.rms, 2)} px, spread ${fmt(data.spread_mm, 1)} mm)` : "") : "Done");
+  el.style.display = "block"; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.display = "none", 5000);
+}
+document.getElementById("snap").onclick = () => post("/api/snapshot");
+const demoBtn = document.getElementById("demo");
+demoBtn.onclick = () => { document.body.classList.toggle("demo"); demoBtn.classList.toggle("on"); draw(); };
 
 function fmt(v, d = 1) { return v == null || !isFinite(v) ? "–" : v.toFixed(d); }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function short(name) { return name.split(" (")[0]; }
 
 function poseState(c) {
   if (c.error) return ["bad", c.error];
   if (!c.pose) return ["bad", "no pose: show the board"];
   const p = c.pose;
-  if (p.source === "live") return p.age_s < 1.5 ? ["good", "live pose"] : ["warn", `held ${fmt(p.age_s, 0)} s`];
+  if (p.source === "locked") return ["good", "pose locked"];
+  if (p.source === "live") return p.moving ? ["warn", "moving"] : p.age_s < 1.5 ? ["good", "live pose"] : ["warn", `held ${fmt(p.age_s, 0)} s`];
   if (p.source === "held") return ["warn", `holding pose ${fmt(p.age_s, 0)} s`];
   return ["warn", "saved pose (not checked live)"];
 }
 
-function render() {
-  renderPills(); renderTiles(); renderPlacement(); renderObjects(); renderLog(); draw();
-}
-
-// Expected 3D error: one hue, brighter = larger error (sequential), binned so it reads at a glance.
-const ERR_BINS = [0.5, 1, 1.5, 2.5];
-const ERR_COLORS = ["rgba(240,140,90,.08)", "rgba(240,140,90,.20)", "rgba(240,140,90,.36)", "rgba(240,140,90,.55)", "rgba(240,140,90,.8)"];
-const errColor = v => ERR_COLORS[ERR_BINS.findIndex(b => v <= b) === -1 ? 4 : ERR_BINS.findIndex(b => v <= b)];
-
-function renderPlacement() {
-  const el = document.getElementById("place"), P = S.placement;
-  if (!P) { el.innerHTML = '<div>Needs two cameras with a pose. Show the board on the iPad and point both cameras at it.</div>'; return; }
-  const seen = P.screen_seen_by_two_pct;
-  const ang = P.ray_angles.map(a => {
-    const cls = a.deg < 15 ? "bad" : a.deg < 30 || a.deg > 120 ? "warn" : "";
-    return `<div class="${cls}">Angle between lines of sight, ${esc(a.cameras.join(" / "))}<b>${fmt(a.deg, 0)}°</b>good 30–120°, weak below 15°</div>`;
-  }).join("");
-  el.innerHTML = `
-    <div class="${seen < 95 ? "warn" : ""}">Screen seen by two cameras<b>${fmt(seen, 0)} %</b></div>
-    <div>Expected 3D error on the screen, ${S.placement.map.noise_px} px marker noise<b>${fmt(P.screen_error_median_mm, 2)} mm median · ${fmt(P.screen_error_worst_mm, 2)} worst</b>
-      geometry only: calibration error comes on top</div>
-    ${ang}
-    <div><div class="scale">${ERR_COLORS.map(c => `<span style="background:${c}"></span>`).join("")}</div>
-      <div class="scale-l"><span>0</span><span>0.5</span><span>1</span><span>1.5</span><span>2.5 mm</span><span>more</span></div></div>`;
-}
+function render() { renderPills(); renderTiles(); renderPlacement(); renderObjects(); renderLog(); draw(); }
 
 function renderPills() {
   const out = S.cameras.map((c, i) => {
     const [lvl, txt] = poseState(c);
-    return `<span class="pill ${lvl}"><i></i><b style="color:${CAM_COLORS[i % 4]}">${esc(c.name)}</b>${esc(txt)}</span>`;
+    return `<span class="pill ${lvl}"><i></i><b style="color:${CAM_COLORS[i % 4]}">${esc(short(c.name))}</b>${esc(txt)}</span>`;
   });
   const n = S.objects.length;
   out.push(`<span class="pill ${n ? "good" : ""}"><i></i>${n} object${n === 1 ? "" : "s"} located</span>`);
-  document.getElementById("pills").innerHTML = out.join("");
-  const views = S.cameras.map((c, i) => `<button data-view="cam${i}">${esc(c.name.split(" ")[0] === "sim" ? c.name.split(" ").slice(0, 2).join(" ") : c.name)}</button>`).join("");
+  document.getElementById("pills").innerHTML = out.join(" ");
   const cv = document.getElementById("camviews");
-  if (cv.dataset.n !== String(S.cameras.length)) { cv.innerHTML = views; cv.dataset.n = S.cameras.length; }
+  if (cv.dataset.n !== String(S.cameras.length)) {
+    cv.innerHTML = S.cameras.map((c, i) => `<button class="btn" data-view="cam${i}">through ${esc(short(c.name))}<kbd>${i + 4}</kbd></button>`).join(" ");
+    cv.dataset.n = S.cameras.length;
+  }
+  document.getElementById("armsrc").textContent = `Dobot: ${S.arm.source}`;
 }
 
 // ---------- camera tiles -------------------------------------------------------------------
@@ -206,13 +238,21 @@ function renderTiles() {
     if (!t) {
       const el = document.createElement("div");
       el.className = "card tile";
-      el.innerHTML = `<div class="head"><span class="name"><span class="swatch" style="background:${CAM_COLORS[i % 4]}"></span>${esc(c.name)}</span><span class="tags"></span></div>
+      el.innerHTML = `<div class="head"><span class="name"><span class="swatch" style="background:${CAM_COLORS[i % 4]}"></span>${esc(c.name)}</span>
+          <span class="acts"><span class="tags"></span>
+          <button class="btn lock diag" title="Keep this pose while the tablet shows the tap app or the arm is in the way">Lock pose</button>
+          <button class="btn save diag">Save as calibration pose</button></span></div>
         <div class="frame"><div class="none">waiting for frames…</div><img alt="" src="/cam/${i}.mjpg"><svg preserveAspectRatio="none"></svg></div>
-        <div class="stats"></div>`;
+        <div class="stats diag"></div><div class="why diag"></div>`;
       box.appendChild(el);
       const img = el.querySelector("img");
       img.onerror = () => setTimeout(() => { img.src = `/cam/${i}.mjpg?r=${Date.now()}`; }, 1500);
-      t = { el, svg: el.querySelector("svg"), stats: el.querySelector(".stats"), tags: el.querySelector(".tags") };
+      el.querySelector(".lock").onclick = () => post("/api/lock", { camera: c.name, locked: !S.cameras[i].locked });
+      el.querySelector(".save").onclick = () => {
+        if (confirm(`Write ${c.name}'s live pose (averaged over the last good frames) as its calibration pose? The old file is kept as .prev.json.`)) post("/api/save_pose", { camera: c.name });
+      };
+      t = { el, svg: el.querySelector("svg"), stats: el.querySelector(".stats"), tags: el.querySelector(".tags"),
+        why: el.querySelector(".why"), lock: el.querySelector(".lock"), save: el.querySelector(".save") };
       tiles.set(c.name, t);
     }
     const f = c.frame, p = c.pose, intr = c.intrinsics;
@@ -222,7 +262,7 @@ function renderTiles() {
     let g = "";
     if (p && p.overlay) {
       const o = p.overlay;
-      if (o.screen.length) g += `<polygon points="${o.screen.map(q => q.join(",")).join(" ")}" fill="rgba(124,132,246,.10)" stroke="#7c84f6" stroke-width="${sw * 1.4}" ${p.source === "live" ? "" : `stroke-dasharray="${sw * 8} ${sw * 6}"`}/>`;
+      if (o.screen.length) g += `<polygon points="${o.screen.map(q => q.join(",")).join(" ")}" fill="rgba(124,132,246,.10)" stroke="#7c84f6" stroke-width="${sw * 1.4}" ${p.source === "live" || p.source === "locked" ? "" : `stroke-dasharray="${sw * 8} ${sw * 6}"`}/>`;
       if (o.axes.length === 4) {
         const [a0, ax, ay, az] = o.axes;
         [[ax, "#ff6b6b", "x"], [ay, "#51cf66", "y"], [az, "#4dabf7", "up"]].forEach(([q, col, lab]) => {
@@ -240,8 +280,7 @@ function renderTiles() {
         let label = `#${id}`;
         if (rp) {
           const err = Math.hypot(rp[0] - u, rp[1] - v);
-          g += `<line x1="${u - r * 2.4}" y1="${rp[1]}" x2="${u + r * 2.4}" y2="${rp[1]}" stroke="#fff" stroke-width="${sw * 1.6}" transform="translate(${rp[0] - u},0)"/>`;
-          g += `<line x1="${rp[0]}" y1="${rp[1] - r * 2.4}" x2="${rp[0]}" y2="${rp[1] + r * 2.4}" stroke="#fff" stroke-width="${sw * 1.6}"/>`;
+          g += `<path d="M${rp[0] - r * 2.4},${rp[1]}h${r * 4.8}M${rp[0]},${rp[1] - r * 2.4}v${r * 4.8}" stroke="#fff" stroke-width="${sw * 1.6}"/>`;
           label += ` · 3D back-projects ${fmt(err)} px off`;
         }
         g += `<text x="${u + r * 4}" y="${v - r * 4}" fill="#fff" stroke="#000" stroke-width="${sw * 2.5}" paint-order="stroke" font-size="${r * 5.5}" font-weight="600">${label}</text>`;
@@ -252,30 +291,89 @@ function renderTiles() {
 
     const [lvl, txt] = poseState(c);
     t.tags.innerHTML = `<span class="tag ${lvl}">${esc(txt)}</span>` +
-      (intr.source === "guess" ? ' <span class="tag warn">lens guessed</span>' : "");
+      (intr.source === "guess" ? ' <span class="tag warn" title="No intrinsics file: a nominal C920 lens without distortion is assumed">lens guessed</span>' : "");
+    t.lock.textContent = c.locked ? "Unlock pose" : "Lock pose";
+    t.lock.classList.toggle("on", c.locked);
+    t.lock.disabled = !c.pose;
+    t.save.disabled = !(S.saving[c.name] && c.can_save);
+    t.save.title = !S.saving[c.name] ? "Virtual cameras are not saved"
+      : intr.source !== "calibrated" ? "Needs the lens first: camera_calibrate.py intrinsics"
+      : !c.can_save ? "Needs a few good views of the board: show it and hold still"
+      : "Average the last good views and write them as this camera's calibration pose";
+    const sharp = f ? f.sharpness : null, peak = f ? f.sharpness_peak : null;
     const cells = [
       ["fps", fmt(c.fps, 1), c.fps && c.fps < 4 ? "warn" : ""],
       ["board corners", f ? `${f.corner_count} / ${f.board_corners}` : "–", f && f.corner_count >= 12 ? "good" : "warn"],
-      ["pose error", p ? `${fmt(p.rms, 2)} px` : "–", p && p.rms > 1 ? "warn" : ""],
+      ["pose fit", p ? `${fmt(p.rms, 2)} px` : "–", p && p.rms > 1 ? "warn" : ""],
+      ["sharpness / best", sharp != null ? `${fmt(sharp, 0)} / ${fmt(peak, 0)}` : "–", sharp != null && peak > 0 && sharp < 0.7 * peak ? "warn" : ""],
+      ["vs saved pose", c.drift ? `${fmt(c.drift.mm, 1)} mm ${fmt(c.drift.deg, 1)}°` : "none saved", c.drift && (c.drift.mm > 3 || c.drift.deg > 0.5) ? "warn" : c.drift ? "good" : ""],
       ["camera at (mm)", p ? p.center.map(v => v.toFixed(0)).join(", ") : "–", ""],
     ];
-    t.stats.innerHTML = cells.map(([k, v, cls]) => `<div class="${cls}">${k}<b>${v}</b></div>`).join("");
-    if (f && f.pose_problem && f.corner_count > 0) t.stats.title = f.pose_problem;
+    t.stats.innerHTML = cells.map(([k, v, cls]) => `<div class="${cls}" title="${k}: ${v}">${k}<b>${v}</b></div>`).join("");
+    t.why.textContent = f && f.pose_problem && f.pose_problem !== "board not visible" ? f.pose_problem : "";
   });
 }
+
+// Expected 3D error: one hue, stronger = larger error (sequential), binned so it reads at a glance.
+const ERR_BINS = [0.5, 1, 1.5, 2.5];
+const ERR_COLORS = ["rgba(240,140,90,.08)", "rgba(240,140,90,.20)", "rgba(240,140,90,.36)", "rgba(240,140,90,.55)", "rgba(240,140,90,.8)"];
+const errColor = v => { const k = ERR_BINS.findIndex(b => v <= b); return ERR_COLORS[k === -1 ? 4 : k]; };
+
+function renderPlacement() {
+  const el = document.getElementById("place"), P = S.placement;
+  if (!P) { el.innerHTML = '<div>Needs two cameras with a pose. Show the board on the iPad and point both cameras at it.</div>'; return; }
+  const seen = P.screen_seen_by_two_pct;
+  const ang = P.ray_angles.map(a => {
+    const cls = a.deg < 15 ? "bad" : a.deg < 30 || a.deg > 120 ? "warn" : "";
+    return `<div class="${cls}">Angle between the lines of sight, ${esc(a.cameras.map(short).join(" / "))}<b>${fmt(a.deg, 0)}°</b>good 30–120°, weak below 15°</div>`;
+  }).join("");
+  el.innerHTML = `
+    <div class="${seen < 95 ? "warn" : ""}">Screen seen by two cameras<b>${fmt(seen, 0)} %</b></div>
+    <div>Expected 3D error on the screen, ${P.map.noise_px} px marker noise<b>${fmt(P.screen_error_median_mm, 2)} mm median · ${fmt(P.screen_error_worst_mm, 2)} worst</b>
+      geometry only: calibration error comes on top</div>
+    ${ang}
+    <div><div class="scale">${ERR_COLORS.map(c => `<span style="background:${c}"></span>`).join("")}</div>
+      <div class="scale-l"><span>0</span><span>0.5</span><span>1</span><span>1.5</span><span>2.5 mm</span><span>more</span></div></div>`;
+}
+
+function knownPoint() {
+  if (!document.getElementById("k-on").checked) return null;
+  const v = ["k-x", "k-y", "k-h"].map(id => parseFloat(document.getElementById(id).value));
+  return v.every(isFinite) ? [v[0], v[1], -v[2]] : null;
+}
+document.getElementById("k-centre").onclick = () => {
+  if (!S) return;
+  const c = S.board_corners_mm, mid = c.reduce((a, p) => [a[0] + p[0] / c.length, a[1] + p[1] / c.length], [0, 0]);
+  let best = c[0]; for (const p of c) if (Math.hypot(p[0] - mid[0], p[1] - mid[1]) < Math.hypot(best[0] - mid[0], best[1] - mid[1])) best = p;
+  document.getElementById("k-x").value = best[0].toFixed(1); document.getElementById("k-y").value = best[1].toFixed(1);
+  document.getElementById("k-h").value = 0; document.getElementById("k-on").checked = true; knownSamples.clear();
+};
+["k-x", "k-y", "k-h", "k-on"].forEach(id => document.getElementById(id).addEventListener("change", () => knownSamples.clear()));
 
 function renderObjects() {
   const el = document.getElementById("objects");
   if (!S.objects.length) { el.innerHTML = '<div class="empty">No marker 90–99 in view. Put a marked object on the tablet.</div>'; return; }
-  el.innerHTML = `<table><tr><th>id</th><th>x, y (mm)</th><th>height</th><th>how</th><th>agreement</th></tr>` +
-    S.objects.map(o => `<tr><td>#${o.id}</td><td>${fmt(o.xyz[0])}, ${fmt(o.xyz[1])}</td><td>${fmt(-o.xyz[2])} mm</td>
+  const K = knownPoint();
+  el.innerHTML = `<table><tr><th>id</th><th>screen x, y</th><th>arm x, y</th><th>height</th><th>how</th><th>cams agree</th><th>frame gap</th>${K ? "<th>vs known point</th>" : ""}</tr>` +
+    S.objects.map(o => {
+      let known = "";
+      if (K) {
+        const buf = knownSamples.get(o.id) || []; buf.push(o.xyz); if (buf.length > 20) buf.shift(); knownSamples.set(o.id, buf);
+        const mean = [0, 1, 2].map(k => buf.reduce((a, p) => a + p[k], 0) / buf.length);
+        const d = [0, 1, 2].map(k => mean[k] - K[k]), n = Math.hypot(...d);
+        const sd = Math.sqrt(buf.reduce((a, p) => a + (p[0] - mean[0]) ** 2 + (p[1] - mean[1]) ** 2 + (p[2] - mean[2]) ** 2, 0) / buf.length);
+        known = `<td class="${n > 3 ? "warn" : "good"}" title="mean of the last ${buf.length} positions; dx ${fmt(d[0])} dy ${fmt(d[1])} dz ${fmt(-d[2])} mm">${fmt(n, 1)} mm ±${fmt(sd, 1)}</td>`;
+      }
+      const worst = o.reproj_px.length ? Math.max(...o.reproj_px) : null;
+      return `<tr><td>#${o.id}</td><td>${fmt(o.xyz[0])}, ${fmt(o.xyz[1])}</td><td>${fmt(o.arm_xy[0])}, ${fmt(o.arm_xy[1])}</td><td>${fmt(-o.xyz[2])} mm</td>
       <td>${esc(o.method === "stereo" ? `stereo, ${o.cameras.length} cams` : o.method)}</td>
-      <td>${o.reproj_px.length ? fmt(Math.max(...o.reproj_px), 2) + " px" : "–"}</td></tr>`).join("") + "</table>";
+      <td class="${worst > 3 ? "warn" : ""}">${worst != null ? fmt(worst, 2) + " px" : "–"}</td>
+      <td class="${o.dt_ms > 150 ? "warn" : ""}">${o.cameras.length > 1 ? fmt(o.dt_ms, 0) + " ms" : "–"}</td>${known}</tr>`;
+    }).join("") + "</table>";
 }
 
 function renderLog() {
-  const el = document.getElementById("log");
-  el.innerHTML = S.events.slice().reverse().map(e => {
+  document.getElementById("log").innerHTML = S.events.slice().reverse().map(e => {
     const t = new Date(e.time * 1000).toLocaleTimeString([], { hour12: false });
     return `<div class="${e.level}"><time>${t}</time><span>${esc(e.text)}</span></div>`;
   }).join("");
@@ -299,10 +397,17 @@ function setView(name) {
   else if (name.startsWith("cam")) fromCam = +name.slice(3);
   draw();
 }
-document.querySelector(".controls").addEventListener("click", e => {
-  const b = e.target.closest("button"); if (b) setView(b.dataset.view);
-});
+document.querySelector(".controls").addEventListener("click", e => { const b = e.target.closest("button"); if (b) setView(b.dataset.view); });
 ["t-err", "t-foot", "t-rays", "t-trail"].forEach(id => document.getElementById(id).addEventListener("change", draw));
+const toggle = id => { const el = document.getElementById(id); el.checked = !el.checked; draw(); };
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "1") setView("persp"); else if (k === "2") setView("top"); else if (k === "3") setView("front");
+  else if (k >= "4" && k <= "9" && S && S.cameras[+k - 4]) setView(`cam${+k - 4}`);
+  else if (k === "s") post("/api/snapshot"); else if (k === "d") demoBtn.click();
+  else if (k === "e") toggle("t-err"); else if (k === "f") toggle("t-foot");
+});
 
 let drag = null;
 canvas.addEventListener("contextmenu", e => e.preventDefault());
@@ -311,12 +416,8 @@ canvas.addEventListener("pointerup", () => { drag = null; canvas.classList.remov
 canvas.addEventListener("pointermove", e => {
   if (!drag) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
-  if (drag.pan) {
-    const { r, u } = basis(); const k = view.dist / 900;
-    for (let i = 0; i < 3; i++) view.target[i] += (-dx * r[i] + dy * u[i]) * k;
-  } else {
-    view.yaw -= dx * 0.006; view.pitch = Math.max(-0.2, Math.min(1.55, view.pitch + dy * 0.005));
-  }
+  if (drag.pan) { const { r, u } = basis(); const k = view.dist / 900; for (let i = 0; i < 3; i++) view.target[i] += (-dx * r[i] + dy * u[i]) * k; }
+  else { view.yaw -= dx * 0.006; view.pitch = Math.max(-0.2, Math.min(1.55, view.pitch + dy * 0.005)); }
   draw();
 });
 canvas.addEventListener("wheel", e => { e.preventDefault(); view.dist = Math.max(250, Math.min(4000, view.dist * Math.exp(e.deltaY * 0.001))); draw(); }, { passive: false });
@@ -328,39 +429,41 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm = a => mul(a, 1 / Math.hypot(...a));
 
-let cam = null;  // current projection: {eye, r, u, f, F, cx, cy}
+let cam = null;  // current projection
 function basis() {
   if (fromCam >= 0 && S && S.cameras[fromCam] && S.cameras[fromCam].pose) {
-    const p = S.cameras[fromCam].pose, R = p.R;
-    // camera axes in the screen frame are the rows of R; image y is down
-    const r = W(R[0]), u = mul(W(R[1]), -1), f = W(R[2]);
-    const K = S.cameras[fromCam].intrinsics.K, size = S.cameras[fromCam].intrinsics.size;
-    return { eye: W(p.center), r, u, f, focal: K[0][0], size };
+    const c = S.cameras[fromCam], R = c.pose.R;
+    // the camera's axes in the screen frame are the rows of R; image y points down
+    return { eye: W(c.pose.center), r: W(R[0]), u: mul(W(R[1]), -1), f: W(R[2]), K: c.intrinsics.K, size: c.intrinsics.size };
   }
   const cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
   const eye = add(view.target, mul([cp * Math.cos(view.yaw), cp * Math.sin(view.yaw), sp], view.dist));
   const f = norm(sub(view.target, eye));
   let r = cross(f, [0, 0, 1]); if (Math.hypot(...r) < 1e-6) r = [1, 0, 0]; r = norm(r);
-  const u = cross(r, f);
-  return { eye, r, u, f };
+  return { eye, r, u: cross(r, f), f };
 }
-
 function toCam(P) { const v = sub(P, cam.eye); return [dot(v, cam.r), dot(v, cam.u), dot(v, cam.f)]; }
-function scr(c) { return [cam.cx + cam.F * c[0] / c[2], cam.cy - cam.F * c[1] / c[2]]; }
+function scr(c) { return [cam.cx + cam.Fx * c[0] / c[2], cam.cy - cam.Fy * c[1] / c[2]]; }
 const NEAR = 5;
 function line(A, B, style, width = 1, dash = null) {
   let a = toCam(A), b = toCam(B);
   if (a[2] < NEAR && b[2] < NEAR) return;
-  if (a[2] < NEAR) { const t = (NEAR - a[2]) / (b[2] - a[2]); a = add(a, mul(sub(b, a), t)); }
-  if (b[2] < NEAR) { const t = (NEAR - b[2]) / (a[2] - b[2]); b = add(b, mul(sub(a, b), t)); }
+  if (a[2] < NEAR) a = add(a, mul(sub(b, a), (NEAR - a[2]) / (b[2] - a[2])));
+  if (b[2] < NEAR) b = add(b, mul(sub(a, b), (NEAR - b[2]) / (a[2] - b[2])));
   const p = scr(a), q = scr(b);
   ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]);
   ctx.strokeStyle = style; ctx.lineWidth = width; ctx.setLineDash(dash || []); ctx.stroke(); ctx.setLineDash([]);
 }
+// Polygons are clipped against the near plane (Sutherland-Hodgman), so big footprints stay drawn.
 function poly(points, fill, stroke, width = 1, dash = null) {
-  const cs = points.map(toCam);
-  if (cs.some(c => c[2] < NEAR)) return;
-  ctx.beginPath(); cs.forEach((c, i) => { const p = scr(c); i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }); ctx.closePath();
+  const cs = points.map(toCam), out = [];
+  for (let i = 0; i < cs.length; i++) {
+    const a = cs[i], b = cs[(i + 1) % cs.length], ain = a[2] >= NEAR, bin = b[2] >= NEAR;
+    if (ain) out.push(a);
+    if (ain !== bin) out.push(add(a, mul(sub(b, a), (NEAR - a[2]) / (b[2] - a[2]))));
+  }
+  if (out.length < 3) return;
+  ctx.beginPath(); out.forEach((c, i) => { const p = scr(c); i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }); ctx.closePath();
   if (fill) { ctx.fillStyle = fill; ctx.fill(); }
   if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.setLineDash(dash || []); ctx.stroke(); ctx.setLineDash([]); }
 }
@@ -376,6 +479,7 @@ function label(P, text, color, dx = 8, dy = -8, size = 12) {
   ctx.fillStyle = color; ctx.fillText(text, p[0] + dx, p[1] + dy);
 }
 function hexA(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+const on = id => document.getElementById(id).checked && !(id === "t-err" && document.body.classList.contains("demo"));
 
 function draw() {
   const dpr = window.devicePixelRatio || 1, rect = canvas.getBoundingClientRect();
@@ -386,95 +490,95 @@ function draw() {
   ctx.clearRect(0, 0, rect.width, rect.height);
   if (!S) return;
   const b = basis();
-  let F = rect.height / (2 * Math.tan(view.fov * Math.PI / 360));
-  if (b.focal) F = b.focal * Math.min(rect.width / b.size[0], rect.height / b.size[1]);
-  cam = { ...b, F, cx: rect.width / 2, cy: rect.height / 2 };
+  if (b.K) {  // through a camera: its focal lengths and principal point, image fitted in the canvas
+    const k = Math.min(rect.width / b.size[0], rect.height / b.size[1]);
+    const ox = (rect.width - b.size[0] * k) / 2, oy = (rect.height - b.size[1] * k) / 2;
+    cam = { ...b, Fx: b.K[0][0] * k, Fy: b.K[1][1] * k, cx: ox + b.K[0][2] * k, cy: oy + b.K[1][2] * k };
+    ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.strokeRect(ox, oy, b.size[0] * k, b.size[1] * k);
+  } else {
+    const F = rect.height / (2 * Math.tan(view.fov * Math.PI / 360));
+    cam = { ...b, Fx: F, Fy: F, cx: rect.width / 2, cy: rect.height / 2 };
+  }
 
-  const [sw, sh] = S.screen_mm;
-  const base = [sw / 2, sh / 2 + ARM_FROM_CENTRE_MM, 0];   // screen frame (nominal placement)
-  // table grid around everything
+  const [sw, sh] = S.screen_mm, A = S.arm;
   const xs = [sw / 2 - 600, sw / 2 + 600], ys = [sh / 2 - 650, sh / 2 + 450];
   for (let x = Math.ceil(xs[0] / 50) * 50; x <= xs[1]; x += 50) line(W([x, ys[0], 0]), W([x, ys[1], 0]), x % 250 ? "rgba(255,255,255,.035)" : "rgba(255,255,255,.08)");
   for (let y = Math.ceil(ys[0] / 50) * 50; y <= ys[1]; y += 50) line(W([xs[0], y, 0]), W([xs[1], y, 0]), y % 250 ? "rgba(255,255,255,.035)" : "rgba(255,255,255,.08)");
 
-  // camera footprints on the table
-  if (document.getElementById("t-foot").checked) S.cameras.forEach((c, i) => {
+  if (on("t-foot")) S.cameras.forEach((c, i) => {
     if (!c.pose) return;
     const col = CAM_COLORS[i % 4];
     poly(c.pose.footprint.map(q => W([q[0], q[1], 0])), hexA(col, .07), hexA(col, .45), 1, [5, 4]);
   });
 
-  // Dobot: base, column and the 310 mm reach on the table (nominal: 220 mm from the screen centre)
-  const arc = [];
-  for (let a = -90; a <= 90; a += 3) { const t = a * Math.PI / 180; arc.push(W([base[0] + REACH_MM * Math.sin(t), base[1] - REACH_MM * Math.cos(t), 0])); }
-  for (let k = 1; k < arc.length; k++) line(arc[k - 1], arc[k], "rgba(255,255,255,.22)", 1, [6, 5]);
+  // Dobot: base, workspace box and 310 mm reach on the table (fitted frame or nominal)
+  for (let k = 1; k < A.reach.length; k++) line(W([...A.reach[k - 1], 0]), W([...A.reach[k], 0]), "rgba(255,255,255,.22)", 1, [6, 5]);
+  poly(A.box.map(q => W([q[0], q[1], 0])), null, "rgba(255,255,255,.18)", 1, [2, 4]);
+  const base = [...A.base, 0], fwd = sub([...A.forward, 0], base);
   const ring = []; for (let a = 0; a < 360; a += 15) { const t = a * Math.PI / 180; ring.push(W([base[0] + 45 * Math.cos(t), base[1] + 45 * Math.sin(t), 0])); }
   poly(ring, "rgba(255,255,255,.06)", "rgba(255,255,255,.35)", 1.2);
-  line(W(base), W([base[0], base[1], -150]), "rgba(255,255,255,.35)", 3);
-  line(W([base[0], base[1], -150]), W([base[0], base[1] - 120, -60]), "rgba(255,255,255,.25)", 2.5);
-  label(W([base[0], base[1], -150]), "Dobot (nominal spot)", "#8a8f98");
+  const top = [base[0], base[1], -150], elbow = add(top, [fwd[0], fwd[1], 80]);
+  line(W(base), W(top), "rgba(255,255,255,.35)", 3); line(W(top), W(elbow), "rgba(255,255,255,.25)", 2.5);
+  label(W(top), "Dobot", "#8a8f98");
 
-  // iPad body, screen, board corners
+  // iPad body, screen, expected-error map, board corners (green where a camera sees them now)
   const bx = (IPAD_BODY_MM[0] - sw) / 2, by = (IPAD_BODY_MM[1] - sh) / 2;
   poly([[-bx, -by, 0], [sw + bx, -by, 0], [sw + bx, sh + by, 0], [-bx, sh + by, 0]].map(W), "#1a1b1f", "rgba(255,255,255,.22)", 1.2);
   poly([[0, 0, 0], [sw, 0, 0], [sw, sh, 0], [0, sh, 0]].map(W), "rgba(124,132,246,.16)", "#7c84f6", 1.5);
-  // expected-error map, drawn just above the glass at the object height's grid
-  if (document.getElementById("t-err").checked && S.placement) {
-    const m = S.placement.map, hs = m.step_mm / 2;
+  if (on("t-err") && S.placement) {
+    const m = S.placement.map, hs = m.step_mm / 2, z = m.z;
     m.y.forEach((y, j) => m.x.forEach((x, i) => {
       const v = m.rms_mm[j * m.x.length + i];
-      if (v == null) return;
-      poly([[x - hs, y - hs, -0.3], [x + hs, y - hs, -0.3], [x + hs, y + hs, -0.3], [x - hs, y + hs, -0.3]].map(W), errColor(v));
+      if (v != null) poly([[x - hs, y - hs, z], [x + hs, y - hs, z], [x + hs, y + hs, z], [x - hs, y + hs, z]].map(W), errColor(v));
     }));
   }
-  const seen = new Set();
-  S.cameras.forEach(c => { if (c.frame && c.pose && c.pose.source === "live") c.frame.corners.length && seen.add(c.name); });
-  for (const p of S.board_corners_mm) dot3(W(p), 1.8, seen.size ? "rgba(64,181,127,.85)" : "rgba(255,255,255,.35)");
-  label(W([sw, sh, 0]), "iPad 11  (origin: screen top-left)", "#8a8f98", 6, 16, 11);
+  const seenIds = new Set();
+  S.cameras.forEach(c => { if (c.frame && c.frame.age_s < 1.5) c.frame.corner_ids.forEach(id => seenIds.add(id)); });
+  S.board_corners_mm.forEach((p, id) => dot3(W(p), 1.8, seenIds.has(id) ? "rgba(64,181,127,.9)" : "rgba(255,255,255,.3)"));
+  label(W([sw, sh, 0]), "iPad 11 (origin: screen top-left)", "#8a8f98", 6, 16, 11);
   line(W([0, 0, 0]), W([40, 0, 0]), "#ff6b6b", 2); line(W([0, 0, 0]), W([0, 40, 0]), "#51cf66", 2);
+  const K = knownPoint();
+  if (K) { dot3(W(K), 5, null, "#ffffff"); label(W(K), "known point", "#ffffff", 8, 14, 11); }
 
   // cameras: frustum, optical axis to the table, trail
   S.cameras.forEach((c, i) => {
     if (!c.pose) return;
-    const col = CAM_COLORS[i % 4], p = c.pose, R = p.R, K = c.intrinsics.K, [iw, ih] = c.intrinsics.size;
-    const C = p.center, dash = p.source === "live" ? null : [4, 4];
-    const ray = (u, v, s) => { const x = (u - K[0][2]) / K[0][0], y = (v - K[1][2]) / K[1][1];
-      const d = [R[0][0] * x + R[1][0] * y + R[2][0], R[0][1] * x + R[1][1] * y + R[2][1], R[0][2] * x + R[1][2] * y + R[2][2]];
-      return add(C, mul(d, s)); };
-    const s = 90, corners = [[0, 0], [iw, 0], [iw, ih], [0, ih]].map(([u, v]) => W(ray(u, v, s)));
-    const Cw = W(C);
+    const col = CAM_COLORS[i % 4], p = c.pose, R = p.R, Kc = c.intrinsics.K, [iw, ih] = c.intrinsics.size;
+    const C = p.center, dash = p.source === "live" || p.source === "locked" ? null : [4, 4];
+    const ray = (u, v, s) => { const x = (u - Kc[0][2]) / Kc[0][0], y = (v - Kc[1][2]) / Kc[1][1];
+      return add(C, mul([R[0][0] * x + R[1][0] * y + R[2][0], R[0][1] * x + R[1][1] * y + R[2][1], R[0][2] * x + R[1][2] * y + R[2][2]], s)); };
     if (i !== fromCam) {
+      const corners = [[0, 0], [iw, 0], [iw, ih], [0, ih]].map(([u, v]) => W(ray(u, v, 90))), Cw = W(C);
       corners.forEach(q => line(Cw, q, col, 1.4, dash));
       poly(corners, hexA(col, .18), col, 1.4, dash);
-      line(corners[0], corners[1], "#fff", 2.2);   // top edge of the image, so you can tell up
-      const axisEnd = (() => { const d = sub(ray(iw / 2, ih / 2, 1), C); const t = -C[2] / d[2]; return t > 0 ? add(C, mul(d, Math.min(t, 1500))) : add(C, mul(d, 400)); })();
-      line(Cw, W(axisEnd), hexA(col, .55), 1, [2, 5]);
+      line(corners[0], corners[1], "#fff", 2.2);   // the image's top edge, so you can tell up
+      const d = sub(ray(iw / 2, ih / 2, 1), C), t = -C[2] / d[2];
+      line(Cw, W(add(C, mul(d, t > 0 ? Math.min(t, 1500) : 400))), hexA(col, .55), 1, [2, 5]);
       dot3(Cw, 4.5, col, "#08090a");
-      label(Cw, `${c.name}${p.source === "live" ? "" : " (held)"}`, col, 9, -9, 12.5);
+      label(Cw, `${short(c.name)}${p.source === "live" ? "" : ` (${p.source})`}`, col, 9, -9, 12.5);
     }
-    if (document.getElementById("t-trail").checked && p.trail.length > 1)
+    if (on("t-trail") && p.trail.length > 1)
       for (let k = 1; k < p.trail.length; k++) line(W(p.trail[k - 1]), W(p.trail[k]), hexA(col, .35), 1.2);
   });
 
   // objects: rays from each camera that saw them, drop line, point, label
   for (const o of S.objects) {
     const P = W(o.xyz), foot = W([o.xyz[0], o.xyz[1], 0]);
-    if (document.getElementById("t-rays").checked) o.cameras.forEach((name) => {
-      const i = S.cameras.findIndex(c => c.name === name); const c = S.cameras[i];
+    if (on("t-rays")) o.cameras.forEach(name => {
+      const i = S.cameras.findIndex(c => c.name === name), c = S.cameras[i];
       if (!c || !c.pose || i === fromCam) return;
       const worst = o.reproj_px.length ? Math.max(...o.reproj_px) : 0;
       line(W(c.pose.center), P, worst > 3 ? "rgba(232,162,58,.8)" : "rgba(64,181,127,.75)", 1.4);
     });
-    if (document.getElementById("t-trail").checked && o.trail.length > 1)
-      for (let k = 1; k < o.trail.length; k++) line(W(o.trail[k - 1]), W(o.trail[k]), "rgba(232,162,58,.45)", 1.5);
+    if (o.trail.length > 1) for (let k = 1; k < o.trail.length; k++) line(W(o.trail[k - 1]), W(o.trail[k]), "rgba(232,162,58,.45)", 1.5);
     line(P, foot, "rgba(232,162,58,.8)", 1.2, [3, 3]);
     dot3(foot, 3, "rgba(232,162,58,.5)");
     dot3(P, 6.5, "#e8a23a", "#08090a");
-    label(P, `#${o.id}  ${o.xyz[0].toFixed(0)}, ${o.xyz[1].toFixed(0)}  h ${(-o.xyz[2]).toFixed(0)} mm`, "#f7f8f8", 10, -10, 12.5);
+    label(P, `#${o.id}  arm ${o.arm_xy[0].toFixed(0)}, ${o.arm_xy[1].toFixed(0)}  h ${(-o.xyz[2]).toFixed(0)} mm`, "#f7f8f8", 10, -10, 12.5);
   }
   if (!S.cameras.some(c => c.pose)) {
     ctx.fillStyle = "#8a8f98"; ctx.font = "14px Inter, Segoe UI, sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("No camera has a pose yet: show the ChArUco board on the iPad (board_server.py)", rect.width / 2, 28);
+    ctx.fillText("No camera has a pose yet: show the ChArUco board on the iPad (board_server.py)", rect.width / 2, 56);
     ctx.textAlign = "start";
   }
 }

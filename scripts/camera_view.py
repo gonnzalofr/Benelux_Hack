@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
 import sys
 import threading
 import time
@@ -40,12 +41,20 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config  # noqa: E402
-from benelux_hack.board import BoardSpec, ppi_to_mm_per_px, spec_from_record  # noqa: E402
+from benelux_hack.bench import TabletFrame  # noqa: E402
+from benelux_hack.board import (  # noqa: E402
+    BoardSpec,
+    check_tablet_frame_scale,
+    ppi_to_mm_per_px,
+    spec_from_record,
+)
 from benelux_hack.camera_scene import (  # noqa: E402
+    ArmFrame,
+    FrameDetector,
     Scene,
     load_json_or_none,
+    nominal_arm_frame,
     nominal_intrinsics,
-    process_frame,
     scaled_intrinsics,
 )
 from benelux_hack.cameras import camera_indices, camera_slug  # noqa: E402
@@ -64,6 +73,14 @@ IPAD_11_PX = (2360, 1640)
 
 
 # -- camera sources ------------------------------------------------------------------------------
+
+
+def display_name(cam) -> str:
+    """Short label: a C920's serial ("C920 E1EB123F"), else the spec as given."""
+    text = str(cam)
+    if "C920_" in text:
+        return "C920 " + text.split("C920_", 1)[1].split("-", 1)[0]
+    return f"webcam {cam}" if isinstance(cam, int) else text
 
 
 def open_source(cam, device: str | None):
@@ -179,15 +196,21 @@ def sim_cameras(spec: BoardSpec, size: tuple[int, int]) -> dict[str, SimCamera]:
 
 # -- workers and server --------------------------------------------------------------------------
 
+RECONNECT_S = 8.0  # a camera that delivers nothing for this long is closed and opened again
+
 
 class Hub:
-    """The scene plus the latest JPEG of every camera, behind one lock."""
+    """The scene, the latest frame and JPEG of every camera, and the result files."""
 
-    def __init__(self, scene: Scene) -> None:
+    def __init__(self, scene: Scene, results: Path, slugs: dict[str, str]) -> None:
         self.scene = scene
-        self.lock = threading.Lock()
-        self.cond = threading.Condition(self.lock)
+        self.results = results
+        self.slugs = slugs  # camera name -> file slug ("" for virtual cameras: never saved)
+        self.lock = threading.Lock()  # the scene
+        self.cond = threading.Condition()  # the frames and JPEGs
         self.jpegs: dict[str, tuple[int, bytes]] = {}
+        self.frames: dict[str, np.ndarray] = {}
+        self.viewers: dict[str, int] = {}
         self.names: list[str] = []
         self.stop = threading.Event()
 
@@ -195,9 +218,15 @@ class Hub:
         with self.lock:
             data = self.scene.to_dict()
         data["camera_order"] = self.names
+        data["saving"] = {n: bool(s) for n, s in self.slugs.items()}
         return json.dumps(data, allow_nan=False, default=_json_default).encode()
 
     def publish(self, name: str, frame: np.ndarray) -> None:
+        """Keep the frame for snapshots; encode a preview JPEG only while someone watches."""
+        with self.cond:
+            self.frames[name] = frame
+            if not self.viewers.get(name):
+                return
         scale = PREVIEW_WIDTH / frame.shape[1]
         small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])
@@ -206,6 +235,33 @@ class Hub:
                 seq = self.jpegs.get(name, (0, b""))[0] + 1
                 self.jpegs[name] = (seq, buf.tobytes())
                 self.cond.notify_all()
+
+    def save_pose(self, name: str) -> dict:
+        """Average the last good views into the camera's calibration pose file (old one kept)."""
+        slug = self.slugs.get(name)
+        if not slug:
+            raise ValueError("virtual cameras are not saved")
+        with self.lock:
+            pose, spread = self.scene.save_pose(name)
+        path = self.results / "cameras" / f"cam{slug}_pose.json"
+        if path.exists():
+            shutil.copy2(path, path.with_name(f"cam{slug}_pose.prev.json"))
+        pose.save(path)
+        return {"path": str(path), "rms": pose.rms, "spread_mm": spread, "n": pose.n_points}
+
+    def snapshot(self) -> dict:
+        """Every camera's last full-resolution frame and the scene, in one new folder."""
+        folder = self.results / "camera_view" / time.strftime("snap_%Y%m%d_%H%M%S")
+        folder.mkdir(parents=True, exist_ok=True)
+        with self.cond:
+            frames = dict(self.frames)
+        for k, name in enumerate(self.names):
+            if name in frames:
+                cv2.imwrite(str(folder / f"cam{k}.png"), frames[name])
+        (folder / "scene.json").write_bytes(self.scene_json())
+        with self.lock:
+            self.scene.log(f"snapshot saved: {folder}")
+        return {"path": str(folder)}
 
 
 def _json_default(value):
@@ -216,35 +272,58 @@ def _json_default(value):
     raise TypeError(f"not JSON serialisable: {type(value)}")
 
 
-def camera_worker(hub: Hub, name: str, cap) -> None:
+def camera_worker(hub: Hub, name: str, opener) -> None:
+    """Read, process and publish one camera until stopped; reopen it if it goes silent."""
     track = hub.scene.tracks[name]
-    while not hub.stop.is_set():
-        try:
-            ok, frame = cap.read()
-        except (Exception, SystemExit) as error:  # the wendy code raises SystemExit: keep going
-            ok, frame = False, None
+    detector = FrameDetector(hub.scene.spec)  # one per thread: OpenCV detectors are not shared
+    cap, last_ok = None, time.time()
+    try:
+        while not hub.stop.is_set():
+            if cap is None:
+                try:
+                    cap = opener()
+                    last_ok = time.time()
+                except (Exception, SystemExit) as error:  # the wendy code raises SystemExit
+                    with hub.lock:
+                        hub.scene.camera_error(name, f"did not open: {error}")
+                    hub.stop.wait(RECONNECT_S)
+                    continue
+            try:
+                ok, frame = cap.read()
+            except (Exception, SystemExit) as error:
+                ok, frame = False, None
+                with hub.lock:
+                    hub.scene.camera_error(name, f"read failed: {error}")
+            at = getattr(cap, "frame_time", 0.0) or time.time()  # when it reached the laptop
+            if not ok or frame is None:
+                if time.time() - last_ok > RECONNECT_S:
+                    with hub.lock:
+                        hub.scene.camera_error(name, "no frames: reconnecting")
+                    cap.release()
+                    cap = None
+                else:
+                    with hub.lock:
+                        hub.scene.camera_error(name, "no frame")
+                    hub.stop.wait(0.3)
+                continue
+            last_ok = time.time()
+            size = (frame.shape[1], frame.shape[0])
+            if tuple(track.intr.image_size) != size:
+                with hub.lock:
+                    old = track.intr.image_size
+                    track.intr = scaled_intrinsics(track.intr, size)
+                    hub.scene.log(
+                        f"{name}: frames are {size[0]}x{size[1]}, lens model scaled from "
+                        f"{old[0]}x{old[1]}",
+                        "warn",
+                    )
+            result = detector.process(frame, track.intr, at)
+            hub.publish(name, frame)
             with hub.lock:
-                hub.scene.camera_error(name, f"read failed: {error}")
-        if not ok or frame is None:
-            with hub.lock:
-                hub.scene.camera_error(name, "no frame")
-            time.sleep(0.3)
-            continue
-        size = (frame.shape[1], frame.shape[0])
-        if tuple(track.intr.image_size) != size:
-            with hub.lock:
-                old = track.intr.image_size
-                track.intr = scaled_intrinsics(track.intr, size)
-                hub.scene.log(
-                    f"{name}: frames are {size[0]}x{size[1]}, lens model scaled from "
-                    f"{old[0]}x{old[1]}",
-                    "warn",
-                )
-        result = process_frame(frame, track.intr, hub.scene.spec)
-        hub.publish(name, frame)
-        with hub.lock:
-            hub.scene.update(name, result)
-    cap.release()
+                hub.scene.update(name, result)
+    finally:
+        if cap is not None:
+            cap.release()
 
 
 def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingHTTPServer:
@@ -264,7 +343,7 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                 if path.endswith(".mjpg"):
                     self._stream(name)
                 else:
-                    with hub.lock:
+                    with hub.cond:
                         jpeg = hub.jpegs.get(name, (0, b""))[1]
                     if not jpeg:
                         self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "no frame yet")
@@ -273,8 +352,36 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
-        def _send(self, body: bytes, content_type: str) -> None:
-            self.send_response(HTTPStatus.OK)
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if path == "/api/snapshot":
+                    reply = hub.snapshot()
+                elif path in ("/api/lock", "/api/save_pose"):
+                    name = body.get("camera")
+                    if name not in hub.scene.tracks:
+                        raise ValueError(f"no camera {name!r}")
+                    if path == "/api/lock":
+                        with hub.lock:
+                            hub.scene.set_lock(name, bool(body.get("locked")))
+                        reply = {"locked": bool(body.get("locked"))}
+                    else:
+                        reply = hub.save_pose(name)
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                self._send(json.dumps({"ok": True, **reply}).encode(), "application/json")
+            except (ValueError, OSError) as error:
+                self._send(
+                    json.dumps({"ok": False, "message": str(error)}).encode(),
+                    "application/json",
+                    HTTPStatus.BAD_REQUEST,
+                )
+
+        def _send(self, body: bytes, content_type: str, status=HTTPStatus.OK) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -286,6 +393,8 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            with hub.cond:
+                hub.viewers[name] = hub.viewers.get(name, 0) + 1
             seen = 0
             try:
                 while not hub.stop.is_set():
@@ -303,6 +412,9 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     self.wfile.write(head.encode() + b"\r\n\r\n" + jpeg + b"\r\n")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
+            finally:
+                with hub.cond:
+                    hub.viewers[name] -= 1
 
         def log_message(self, format: str, *args: object) -> None:
             pass  # the page polls several times a second
@@ -324,6 +436,19 @@ def board_spec(results: Path) -> BoardSpec:
     return BoardSpec(IPAD_11_PX, ppi_to_mm_per_px(ppi))
 
 
+def arm_frame(spec: BoardSpec, results: Path) -> ArmFrame:
+    """Where the Dobot is: the 4-corner fit (results/tablet_frame.json) if it is there and its
+    scale matches the board, else the documented nominal placement."""
+    frame = load_json_or_none(TabletFrame.load, results / "tablet_frame.json")
+    if frame is not None:
+        try:
+            check_tablet_frame_scale(spec, frame)
+            return ArmFrame(spec, frame, "tablet_frame.json (4-corner fit)")
+        except ValueError as error:
+            print(f"warning: ignoring results/tablet_frame.json: {error}", file=sys.stderr)
+    return nominal_arm_frame(spec)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     source = parser.add_mutually_exclusive_group()
@@ -339,37 +464,35 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     spec = board_spec(args.results)
-    scene = Scene(spec, args.height)
-    hub = Hub(scene)
-    sources: dict[str, object] = {}
+    scene = Scene(spec, args.height, arm_frame(spec, args.results))
+    openers: dict[str, object] = {}
+    slugs: dict[str, str] = {}
     if args.sim:
         w, h = (int(v) for v in args.sim_size.lower().split("x"))
         for name, cam in sim_cameras(spec, (w, h)).items():
             scene.add_camera(name, cam.intr, "calibrated")  # the virtual lens is known exactly
-            sources[name] = cam
+            openers[name], slugs[name] = (lambda cam=cam: cam), ""
     else:
+        device = args.device or config.get("WENDY_DEVICE")
         for cam in camera_indices(args.cams):
             slug = camera_slug(cam)
             folder = args.results / "cameras"
             intr = load_json_or_none(Intrinsics.load, folder / f"cam{slug}_intrinsics.json")
             pose = load_json_or_none(CameraPose.load, folder / f"cam{slug}_pose.json")
-            name = f"cam {cam}"
+            name = display_name(cam)
             scene.add_camera(
                 name,
                 intr if intr is not None else nominal_intrinsics((1920, 1080)),
                 "calibrated" if intr is not None else "guess",
                 pose,
+                slug,
             )
-            print(f"Opening {name} ...")
-            try:
-                sources[name] = open_source(cam, args.device or config.get("WENDY_DEVICE"))
-            except (RuntimeError, OSError, SystemExit) as error:
-                scene.camera_error(name, f"did not open: {error}")
-                print(f"  {name}: {error}", file=sys.stderr)
+            openers[name], slugs[name] = (lambda cam=cam: open_source(cam, device)), slug
+    hub = Hub(scene, args.results, slugs)
     hub.names = list(scene.tracks)
     threads = [
-        threading.Thread(target=camera_worker, args=(hub, name, cap), daemon=True)
-        for name, cap in sources.items()
+        threading.Thread(target=camera_worker, args=(hub, name, opener), daemon=True)
+        for name, opener in openers.items()
     ]
     for thread in threads:
         thread.start()
@@ -377,8 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     server = make_server(args.host, args.port, hub)
     url = f"http://localhost:{server.server_address[1]}/"
     print(
-        f"Camera view: {url}  ({len(sources)} camera(s), board {spec.screen_px[0]}x"
-        f"{spec.screen_px[1]} px)  Ctrl+C to stop."
+        f"Camera view: {url}  ({len(openers)} camera(s), board {spec.screen_px[0]}x"
+        f"{spec.screen_px[1]} px, arm frame: {scene.arm.source})  Ctrl+C to stop."
     )
     if args.open:
         webbrowser.open(url)
@@ -392,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
             hub.cond.notify_all()
         server.server_close()
         for thread in threads:
-            thread.join(timeout=2.0)
+            thread.join(timeout=3.0)
     return 0
 
 
