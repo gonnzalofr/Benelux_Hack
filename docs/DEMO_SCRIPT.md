@@ -1,0 +1,242 @@
+# Friday demo script (Fri 4 Dec)
+
+Three parts: the morning bringup runbook (08:30–12:30), the 2-minute live demo for the judges,
+and the Build-in-Public posts. The setup details behind each step are in
+[SETUP_AND_CALIBRATION.md](SETUP_AND_CALIBRATION.md), [DOBOT.md](DOBOT.md) and
+[LIVE_CHART.md](LIVE_CHART.md).
+
+**Honesty rule for the whole day:** every number we say or post comes from Friday's hardware run,
+or is called a simulation number out loud. Today the only numbers we have are simulation numbers
+from an error model we chose ([REVIEW_OF_APPROACH.md](REVIEW_OF_APPROACH.md)).
+
+## Check first: what is merged
+
+Some steps use work that was still in open branches on Thursday evening. Before 08:30, run
+`git pull` and check this table. If a row is not merged, use its fallback.
+
+| Step uses | Branch / PR | If it is not merged |
+|---|---|---|
+| `scripts/demo_preflight.py` | `danitrrga/demo-preflight-polish` | `python scripts/doctor.py`, then `python scripts/dobot_check.py` (reads the pose; nothing moves) |
+| iPad red-dot centre mode | `danitrrga/ipad-centre-dot` | Guide the stylus over the middle of the glass by eye |
+| `tablet_probe.py --save-anchor` / `--anchor-file`, `DOBOT_Z_MIN` | `danitrrga/tablet-probe-anchor-zmin` | `tablet_probe.py --start-z <z>` probes around `(220, 0)`; only safe if the iPad sits there and the glass is above `-80` mm |
+| `run_tap_bench.py --vlm`, `--tap-retries`, `--level-file` | `danitrrga/demo-vlm-resilience` | Leave those flags out: no VLM, no retry, flat tablet height from `.env` |
+| `NeuralCorrector` (sim ablation only) | PR #52 | Don't mention it |
+
+## Bringup runbook, 08:30–12:30
+
+PowerShell in the repo folder with the venv active. A hand stays near the **power switch at the
+back of the Dobot's base** whenever a command has `--yes`. Ctrl+C halts and lifts the stylus.
+
+| Time | Step | Done when |
+|---|---|---|
+| 08:30 | 1. Preflight, homing, app, chart | Preflight passes, iPad in kiosk, chart open |
+| 08:45 | 2. Centre anchor and 5-point bed levelling | `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, one good tap |
+| 09:30 | 3. 40-tap calibration run and noise fit | Noise σ and the bump threshold `J` written down |
+| 10:00 | 4. Live bump test, twice | Rolling mean back under 1 mm after a bump, both times |
+| 10:45 | 5. Optional: VLM and Jetson cameras | Only if steps 1–4 are solid |
+| 11:15 | 6. Publish, video, post | Dataset on the Hub, post live, link in the submission |
+| 11:45 | 7. Rehearse the 2-minute demo twice, freeze the code | Two clean rehearsals |
+
+### 1. Preflight, homing, app, chart (08:30)
+
+```powershell
+python scripts/demo_preflight.py                 # read-only checks (fallback: see table above)
+python scripts/dobot_check.py --home --yes       # iPad out of the way: homing sweeps the arm
+python app/server.py                             # terminal 1, leave running
+python scripts/live_chart.py --open              # terminal 2, http://127.0.0.1:8050/
+```
+
+On the iPad: open `http://LAPTOP-IP:5000/`, tap once by hand for full screen (that tap must come
+before the robot's first one), then turn on Guided Access, Auto-Lock Never and the rotation lock.
+Use a phone hotspot if `WLAN-PUB` drops. `python scripts/ipad_screen.py` prints what the iPad shows.
+
+### 2. Centre anchor and 5-point bed levelling (08:45)
+
+1. Put the iPad in red-dot centre mode (one red dot at the screen centre).
+2. Hold the unlock button, guide the stylus just above the dot (not touching), release, and save
+   the anchor. Read-only, nothing moves:
+
+   ```powershell
+   python scripts/tablet_probe.py --save-anchor
+   ```
+
+3. If it prints a `DOBOT_Z_MIN` hint (our iPad sat near `z = -100` mm, below the `-80` mm default
+   floor), set it in `.env`, for example `DOBOT_Z_MIN=-115` (allowed `-140` to `-20`).
+4. Check the plan, then probe the 5 points (centre and centre ±50 mm) with a short travel:
+
+   ```powershell
+   python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; nothing moves
+   python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes    # hand on the power switch
+   ```
+
+5. Copy the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` into `.env`, put the app back and check
+   one tap at the probed centre:
+
+   ```powershell
+   python scripts/ipad_screen.py app
+   python scripts/dobot_check.py --tap <cx> <cy> --yes   # stops 3 mm above the glass, asks first
+   ```
+
+### 3. 40-tap calibration run and noise fit (09:30)
+
+```powershell
+python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --yes
+```
+
+Once `danitrrga/demo-vlm-resilience` is merged, add `--level-file results/tablet_level.json
+--tap-retries 1` (tilted glass plane, one retry on a missed touch). Use `affine`, not the CLI's
+default `map`: 40 taps barely fill the residual map.
+
+Fit the real touch noise and the bump threshold from that run:
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+python -c "from benelux_hack.bench_fit import fit_sim_config, load_trial_pairs; print(fit_sim_config(load_trial_pairs('results/trials.csv')).to_dict())"
+```
+
+Write down `noise_mm` (σ) and `recommended_jump_mm` (call it `J`: `max(2.0, 6.5 σ)`), plus the
+chart's **Uncorrected** and **Corrected** numbers (last 20 taps). Those two are
+`[REAL_BEFORE_MM]` and `[REAL_AFTER_MM]` for the posts.
+
+### 4. Live bump test, twice (10:00)
+
+Reload the chart with the fitted threshold, `http://127.0.0.1:8050/?bump=J`, then:
+
+```powershell
+python scripts/run_tap_bench.py --tapper dobot --trials 200 --calibrate --corrector affine --jump-mm J --delay 0.5 --yes
+```
+
+- Wait for **at least 15 taps** before bumping: the chart marks no bump before tap 10 or within
+  10 taps of the last one (`BUMP_GAP = 10`), and the rolling mean needs 5 taps.
+- Nudge the iPad 3–5 mm **between taps**, while the stylus is up. Keep it under 10 mm: the
+  corrector clamps corrections at 15 mm and ignores touches more than 25 mm off.
+- Pass: red bump line, then the rolling mean back under the green 1 mm line. The flag says after
+  how many taps: that is `[REAL_RECOVERY_TAPS]`.
+- If the chart marks bumps nobody made, raise `J` in both places (`--jump-mm` and `?bump=`).
+
+### 5. Optional: VLM and Jetson cameras (10:45)
+
+Only once steps 1–4 pass. Neither is needed for the demo.
+
+- **VLM grab points (Qwen2.5-VL-3B).** Needs an L4 VM that is up (the overnight `sim-l4` powers
+  off at 09:00). On the VM, then on the laptop ([GPU_VLM.md](GPU_VLM.md)):
+
+  ```bash
+  python scripts/vlm_server.py --backend qwen2_vl --model Qwen/Qwen2.5-VL-3B-Instruct
+  ```
+
+  ```powershell
+  gcloud compute ssh <VM> --zone <ZONE> --project <PROJECT_ID> -- -N -L 8090:127.0.0.1:8090
+  curl.exe http://127.0.0.1:8090/health
+  python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --jump-mm J --vlm --yes
+  ```
+
+  With `--vlm` the bench asks the model for each object's grab point and falls back to the app's
+  target on any error. `--backend mock` is plumbing only: never call its output AI.
+- **Jetson cameras.** The C920s run on the Jetson (WendyOS). Only one program streams them at a
+  time, so stop the viewer before `camera_calibrate.py` or `camera_latency.py`:
+
+  ```powershell
+  python scripts/camera_view.py --cams wendy:0,wendy:2 --device wendyos-hackathon-device-5.local --size 1280x720 --open
+  ```
+
+- **Dobot through the Jetson** ([DOBOT_ON_JETSON.md](DOBOT_ON_JETSON.md)) stays off for the demo
+  unless a full tap run through it passed this morning. The laptop-connected arm is the default.
+
+### 6. Publish, video, post (11:15)
+
+```powershell
+python scripts/push_results_hf.py                                                  # dry run
+python scripts/push_results_hf.py --space VitruvianHackathon/tap-bench-chart --yes # public
+```
+
+Record 30 s of a real bump and recovery (arm and chart in one shot). Fill the placeholders in the
+posts below from step 3 and step 4, post, and put the post link in the submission.
+
+### 7. Rehearse and freeze (11:45)
+
+Run the 2-minute script below twice with the real arm, timing each beat. Then no more merges.
+
+## The 2-minute live demo
+
+**Before the judges arrive:** start the step 4 command (`--trials 200`) a minute early so at
+least 15 taps are on the chart, the error has already dropped and bump marking is armed. Chart
+full screen (F11) on the big screen, iPad and arm in view.
+
+| Time | Say | Do / show |
+|---|---|---|
+| 0:00–0:25 **Hook** | "Robots lose accuracy: wear, a knocked mount, heat. Re-calibrating needs an expert and expensive tools. Our Dobot grades and fixes its own accuracy with an ordinary tablet, live." | Point at the arm tapping, then the iPad showing the object and its grab point. |
+| 0:25–0:55 **What the AI does** | "The touchscreen measures each tap's error in millimetres, so no human labels anything. After every tap, an online adaptive corrector, recursive least squares on an affine model, updates the arm's aim. A vision-language model, Qwen2.5-VL-3B on a cloud L4, can predict where to grab each object. We also trained a neural in-context corrector overnight on the GPU and compared it against the classic one: so far that comparison is in simulation only, so the arm runs the classic corrector." | Chart: the error dropping under the green 1 mm line. Skip the Qwen sentence if `--vlm` is off today, and the neural sentence if PR #52 isn't merged. |
+| 0:55–1:30 **Live bump** | "Please nudge the tablet, between taps. ... The error jumps, the corrector sees it, resets and re-learns. Back under 1 mm in N taps." | Judge nudges the iPad 3–5 mm. Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. |
+| 1:30–2:00 **Safety, engineering, build in public** | "Every move is checked against a workspace box and a z floor; Ctrl+C halts and lifts; corrections are clamped and stray touches ignored. The arm probes the glass height itself, like a 3D-printer bed level. Every run goes to a public Hugging Face dataset, and we posted the real numbers." | Show the HF dataset page or the post on a phone. |
+
+Words to avoid unless the hardware run proved them: "sub-millimetre", "2–3 taps",
+"production-ready". The animated figure in [pitch/](pitch/README.md) is a simulation and is
+labelled "sim".
+
+### Fallback ladder (go down one rung, keep talking)
+
+1. **One missed touch or arm timeout.** Rerun the step 4 command (`--tap-retries 1` once merged).
+   The chart keeps the earlier taps; talk over the history.
+2. **Arm fault or unsafe motion.** Power switch off. Show the morning's real run:
+   `python scripts/live_chart.py --csv results/<morning_run>.csv --open` (copy `trials.csv` after
+   step 4, because each new run overwrites it).
+3. **iPad or Wi-Fi gone.** Phone hotspot. If it stays down, run the simulator and **say it is the
+   simulator**: `python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100` with the
+   chart open.
+4. **Laptop gone.** The 30 s video from step 6, then `docs/pitch/tap-bench-architecture.html`
+   offline on any laptop (B bumps, Space taps).
+
+## Build in public: ready-to-post drafts
+
+**Don't post a draft until every `[REAL_…]` placeholder holds a number from Friday's hardware
+run** (step 3 and step 4, or the HF dataset card, which uses the same last-20-tap numbers as the
+chart). If no hardware run worked, post the simulation variant at the end instead.
+
+Mandatory tags, exactly: **northstar**, **imec NL and partners**, and the hashtag
+**#beneluxroboticshackhton** (that spelling, "hackhton", is the organisers' official tag). Replace
+`{northstar}` and `{imec NL and partners}` with real mentions through the platform's @ picker;
+don't paste a guessed handle.
+
+### X (fits in 280 characters with the numbers filled in)
+
+```text
+Our Dobot grades its own aim: it taps grab points on an iPad, the touchscreen measures every miss, and an online corrector re-aims after each tap.
+Real run: [REAL_BEFORE_MM] mm → [REAL_AFTER_MM] mm. Bump it, back in [REAL_RECOVERY_TAPS] taps.
+{northstar} {imec NL and partners} #beneluxroboticshackhton
+```
+
+### LinkedIn
+
+```text
+What if a robot could check and fix its own accuracy, without an expert or a motion-capture rig?
+
+At the Benelux Robotics Hackathon our team built a self-testing tap bench. A Dobot Magician taps
+the grab point of objects shown on an 11" iPad lying flat. The touchscreen measures where each tap
+really landed, in millimetres, so the robot gets its own error after every tap with no human
+labelling. An online adaptive corrector (recursive least squares) re-aims the arm after each tap.
+
+Today on the real hardware:
+• Uncorrected error: [REAL_BEFORE_MM] mm (mean of the last 20 taps)
+• With the online corrector: [REAL_AFTER_MM] mm
+• After a judge bumped the tablet: back under 1 mm in [REAL_RECOVERY_TAPS] taps
+
+What we learned: simulation gets the pipeline working, but only real taps tell you the truth.
+Touch noise, stylus grounding and glass height all had to be measured on the day, so the arm now
+probes the glass height itself, like a 3D-printer bed level, before it taps.
+
+Around it: two C920 cameras on a Jetson Orin Nano running WendyOS, an optional Qwen2.5-VL-3B
+vision-language model on a cloud L4 GPU that predicts where to grab each object, and every run
+published as an open dataset: [HF_DATASET_URL]
+
+Thanks to {northstar} and {imec NL and partners} for the hackathon.
+#beneluxroboticshackhton #robotics #physicalAI
+```
+
+### Simulation variant (only if no hardware run worked)
+
+```text
+Our Dobot tap bench learns its own aim: the touchscreen measures every miss and an online
+corrector re-aims after each tap. In simulation it recovers from a bump within a few taps; real
+taps on the arm are next. {northstar} {imec NL and partners} #beneluxroboticshackhton
+```

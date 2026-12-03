@@ -71,7 +71,15 @@ const LID_THICK = 3.4;
 const LID_Y0 = LAPTOP.y + 2.4; // hinge axis y = -29.6
 const LID_Z0 = LAPTOP_TOP + 1.4; // hinge axis z = 8.0
 
-// Cable lane height & radius (all 3 USB cables stay in z = 3.2 -> zero cusps)
+// Jetson Orin Nano (WendyOS): cased module between the right camera post and the laptop. It reads
+// both C920s (wendy:N) and can optionally host the Dobot service. All 3 ports face back (-y).
+const JETSON = { x: 47, y: -36, w: 16, d: 20, r: 1.6 }; // x: 47..63, y: -36..-16
+const JETSON_H = 6.6;
+const JETSON_PORTS = { camR: 51, camL: 56, link: 61 }; // port x on the back face
+const JETSON_PORT_END = JETSON.y - 2.5; // cable ends at the port collar tip
+const LINK_LANE_Y = -44; // Jetson -> laptop link runs behind both, into laptop USB port x = 76
+
+// Cable lane height & radius (all 4 USB cables stay in z = 3.2 -> zero cusps)
 const CABLE_Z = 3.2;
 const CABLE_R = 0.72;
 const CABLE_BEND = 5.5;
@@ -823,6 +831,44 @@ function buildLaptopStation() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Jetson Orin Nano (WendyOS): cased module, finned heatsink top, fan, status LED, 3 USB ports
+// ---------------------------------------------------------------------------
+function buildJetsonStation() {
+  const OWNER = "jetson.body";
+  const top = JETSON_H;
+  const seg = (a, b) => {
+    const [ax, ay] = at(a);
+    const [bx, by] = at(b);
+    return `M${ax.toFixed(1)},${ay.toFixed(1)}L${bx.toFixed(1)},${by.toFixed(1)}`;
+  };
+
+  // Heatsink fins run along x across the top, with the fan ring in the middle
+  const finPlan = k.insetPlan(JETSON, 2.2);
+  const fins = [];
+  for (let i = 1; i < 6; i++) {
+    const fy = finPlan.y + (finPlan.d * i) / 6;
+    fins.push(seg([finPlan.x, fy, top], [finPlan.x + finPlan.w, fy, top]));
+  }
+  const fan = L(k.planOutline({ x: JETSON.x + JETSON.w / 2 - 5, y: JETSON.y + JETSON.d / 2 - 5, w: 10, d: 10, r: 5 }, top, P, 6), {
+    tone: "mid",
+  });
+  const led = D([at([JETSON.x + JETSON.w - 2.0, JETSON.y + JETSON.d - 1.8, top])], { size: 0.6, tone: "hi" });
+  addSlab("jetson", JETSON, 0, top, { tone: "mid" }, {
+    steps: 4,
+    bevel: 0.5,
+    name: "jetson.body",
+    owner: OWNER,
+    extra: L(fins.join(""), { tone: "faint" }) + fan + `<g class="tb-led-green">${led}</g>`,
+  });
+
+  // USB ports on the back face at z = CABLE_Z: right C920, left C920, laptop link
+  Object.entries(JETSON_PORTS).forEach(([tag, px]) => {
+    const pf = G.frameAlong([px, JETSON.y, CABLE_Z], [0, -1, 0]);
+    addDisc("jetson", pf, 0, 2.5, 1.55, { tone: "mid" }, { name: `jetson.port.${tag}`, owner: OWNER });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 6. Routed USB Cables (kit/tube.mjs) + Bench Cable Clamps + Wi-Fi Telemetry Pulse
 // ---------------------------------------------------------------------------
 function buildCablesAndTelemetry() {
@@ -876,22 +922,30 @@ function buildCablesAndTelemetry() {
     { clamps: [-12, 62] },
   );
 
-  // Cable 2 (Left C920 USB): rear Left C920 collar port -> middle lane y = -67 -> Laptop USB port 2 (x = 88)
+  // Cable 2 (Left C920 USB): rear Left C920 collar port -> middle lane y = -67 -> Jetson back port
   addCable(
     "cable.camLeft",
     [
       [CAM_L[0], CAM_L[1] - 6.6, CABLE_Z],
       [CAM_L[0], -67, CABLE_Z],
-      [88, -67, CABLE_Z],
-      [88, LAPTOP.y - 2.5, CABLE_Z],
+      [JETSON_PORTS.camL, -67, CABLE_Z],
+      [JETSON_PORTS.camL, JETSON_PORT_END, CABLE_Z],
     ],
-    { clamps: [-12, 62] },
+    { clamps: [-12] },
   );
 
-  // Cable 3 (Right C920 USB): right side of Right C920 collar -> straight to x = 76 -> Laptop USB port 1 (x = 76)
+  // Cable 3 (Right C920 USB): right side of Right C920 collar -> turns forward into the Jetson back port
   addCable("cable.camRight", [
     [CAM_R[0] + 6.6, CAM_R[1], CABLE_Z],
-    [76, CAM_R[1], CABLE_Z],
+    [JETSON_PORTS.camR, CAM_R[1], CABLE_Z],
+    [JETSON_PORTS.camR, JETSON_PORT_END, CABLE_Z],
+  ]);
+
+  // Cable 4 (Jetson <-> laptop USB network link, 169.254.x.x): Jetson back port -> laptop USB port x = 76
+  addCable("cable.jetsonLink", [
+    [JETSON_PORTS.link, JETSON_PORT_END, CABLE_Z],
+    [JETSON_PORTS.link, LINK_LANE_Y, CABLE_Z],
+    [76, LINK_LANE_Y, CABLE_Z],
     [76, LAPTOP.y - 2.5, CABLE_Z],
   ]);
 
@@ -928,6 +982,7 @@ buildDobotStatic();
 buildIpadStation();
 buildDobotArmRest();
 buildLaptopStation();
+buildJetsonStation();
 buildCablesAndTelemetry();
 
 A.settle(R, P);
@@ -942,7 +997,7 @@ const svg = k.figureSvg({
   width: WIDTH,
   height: HEIGHT,
   label:
-    "Isometric architectural figure of the Benelux Robotics Hackathon self-testing tap-bench on one machined bench plate: a clamped Dobot Magician arm with a lit capacitive stylus on the left, a flat iPad touchscreen with alignment bumpers in the centre, twin Logitech C920 stereo cameras on back posts, and a host laptop on the right plotting the live error-vs-tap convergence and bump-recovery curve.",
+    "Isometric architectural figure of the Benelux Robotics Hackathon self-testing tap-bench on one machined bench plate: a clamped Dobot Magician arm with a lit capacitive stylus on the left, a flat 11-inch iPad kiosk touchscreen with alignment bumpers in the centre, twin Logitech C920 cameras on back posts cabled into a Jetson Orin Nano running WendyOS, and a host laptop on the right, linked to the Jetson over USB, running the online adaptive corrector and plotting the offline live error-vs-tap chart from a simulated run.",
   body: svgBody,
 });
 
@@ -1342,7 +1397,7 @@ function resetSim(seed = 7, instant = false) {
   touchRipple.style.opacity = "0";
   updateTargetVisual();
   updateChart();
-  setReadout("ready · tap 0 · RLS 0.95");
+  setReadout("sim · ready · tap 0 · RLS 0.95");
   if (instant) drawGeometry();
 }
 
@@ -1447,7 +1502,7 @@ function commitTap() {
   updateTouchVisual(lastTouchWorld);
   updateChart();
   const tag = wasReset ? "RLS reset" : err < 1.0 ? "affine RLS" : "learning";
-  setReadout("tap " + trialIdx + " · err " + err.toFixed(2) + " mm · " + tag);
+  setReadout("sim · tap " + trialIdx + " · err " + err.toFixed(2) + " mm · " + tag);
   if (isUserTap && statusEl) {
     statusEl.textContent = (prefix ? prefix + " " : "") + "Tap " + trialIdx + ", error " + err.toFixed(2) + " mm, " + tag + ".";
   }
@@ -1488,7 +1543,7 @@ function applyBump(instant = false, isUser = false) {
     return;
   }
   if (isUser && statusEl) statusEl.textContent = bumpMsg;
-  setReadout("tap " + trialIdx + " · bumped 4 mm · re-aiming");
+  setReadout("sim · tap " + trialIdx + " · bumped 4 mm · re-aiming");
   startNextTap(false, isUser);
   run();
 }
@@ -1847,15 +1902,17 @@ const plate = k.plateHtml({
   fig: "Fig 1",
   title: "Self-Testing Tap-Bench Architecture",
   hint: "Click to tap · B to bump · P to pause · R to reset",
-  readout: "tap 5 · err 0.48 mm · affine RLS",
+  readout: "sim · tap 5 · err 0.48 mm · affine RLS",
   keys: [
-    { mark: "lit", label: "Dobot Magician & capacitive stylus (Role A · dobot.py)" },
-    { mark: "green", label: "iPad target ring & 1 mm accuracy goal (Role B · app/server.py)" },
+    { mark: "lit", label: "Dobot Magician & stylus (dobot.py · USB to laptop, or the optional Jetson service)" },
+    { mark: "green", label: "11-inch iPad kiosk: target grab point & 1 mm goal (app/server.py)" },
     { mark: "red", label: "Touch landing & 4 mm bump spike (covariance reset)" },
-    { mark: "blue", label: "Wi-Fi /api/tap telemetry & RLS rolling mean (Roles C/D · C920 vision)" },
+    { mark: "blue", label: "Wi-Fi /api/tap → online adaptive corrector → offline live chart (laptop)" },
+    { mark: "raised", label: "Jetson Orin Nano · WendyOS: twin C920s (wendy:N), USB link to laptop" },
+    { mark: "dim", label: "Optional, off-bench: L4 GPU VLM (Qwen2.5-VL-3B) predicts grab points over HTTP" },
   ],
   caption:
-    "The Dobot Magician taps target grab points on a flat iPad while twin Logitech C920 cameras monitor the bench; each touch returns over Wi-Fi to the host laptop. Online recursive least squares (forgetting 0.95, covariance reset above 2 mm) updates an affine and residual correction after every tap, converging under 0.5 mm and recovering from a 4 mm bump in 2–3 taps.",
+    "The Dobot Magician taps grab points shown on an 11-inch iPad kiosk; each touch returns over Wi-Fi to the laptop, where an online adaptive corrector (recursive least squares, forgetting 0.95, covariance reset above 2 mm) updates an affine and residual correction after every tap and the offline live chart plots the error. The twin C920s run on a Jetson Orin Nano (WendyOS), which can also host the Dobot service; an optional L4 GPU serves Qwen2.5-VL-3B grab-point predictions. The animation is our simulator: under 0.5 mm and 2–3 taps to recover a 4 mm bump are a simulation baseline on an error model we chose, to be replaced by the Friday hardware run.",
   body: `<div class="iso-stage" tabindex="0" role="group" aria-label="Self-testing tap bench: click or press Space to tap, B to bump the tablet 4 mm, P to pause or resume the tour, R to reset.">${svg}<span class="tb-sr" role="status" aria-live="polite" data-status></span></div>`,
 });
 
