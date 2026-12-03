@@ -11,7 +11,8 @@ encoder estimate, so this measures repeatability and timing, NOT real accuracy.
 draw: a pen in the holder dots a sheet of paper at DOBOT_TABLET_Z (the paper surface) and draws an
 orientation cross at P1. Measuring the dots with a ruler is a real accuracy check. docs/DOBOT.md.
 
-The port comes from DOBOT_PORT (.env). Ctrl+C at any point halts the arm, lifts and closes the port.
+The port comes from DOBOT_PORT (.env). Ctrl+C at any point halts the arm, lifts to hover when
+DOBOT_TABLET_Z is set, and closes the port.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.dobot import (  # noqa: E402
     APPROACH_GAP_MM,
+    UNCALIBRATED_Z_FLOOR,
     DobotArm,
     DobotError,
     TabletSetup,
@@ -121,7 +123,14 @@ def planned_targets(
     return targets
 
 
+def hover_z_floor(tablet: TabletSetup | None) -> float:
+    """Lowest z allowed in hover mode: at or above hover height if a surface height is set."""
+    return tablet.hover_z if tablet is not None else UNCALIBRATED_Z_FLOOR
+
+
 def draw_cross(arm: DobotArm, x: float, y: float, tablet: TabletSetup) -> None:
+    # Lift straight up from the 3 mm approach height before moving sideways to the first stroke.
+    arm.move_to(x, y, tablet.hover_z)
     for (x0, y0), (x1, y1) in cross_strokes(x, y):
         arm.move_to(x0, y0, tablet.hover_z)
         arm.move_to(x0, y0, tablet.tap_z)
@@ -224,16 +233,18 @@ def print_plan(args, points, tablet, arm) -> None:
         print(f"First the pen stops {APPROACH_GAP_MM:g} mm above the paper at P1 and asks you.")
         print(f"Then an orientation cross around P1 (long arm = +x, {CROSS_LONG_ARM_MM:g} mm).")
     else:
+        floor = hover_z_floor(tablet)
         print(f"Mode: hover (nothing touches the table). {len(points)} points x ", end="")
-        print(f"{args.rounds} rounds = {moves} moves, shuffled (seed {args.seed}).")
-        print(f"Every move at z={args.z:.1f} mm (floor z={arm.z_floor:.1f}).")
+        print(f"{args.rounds} round(s) = {moves} moves, shuffled (seed {args.seed}).")
+        print(f"Every move at z={args.z:.1f} mm (floor z={floor:.1f}).")
     print(f"Speed {arm.speed:g} / acceleration {arm.acceleration:g} (driver default, slow).")
     print("Grid in mm, Dobot frame (x forward from the base, y to the left):")
     x1, y1 = points[0]
     for i, (x, y) in enumerate(points, start=1):
         print(f"  P{i:<3} x={x:6.1f} y={y:6.1f}   (from P1: dx={x - x1:6.1f} dy={y - y1:6.1f})")
     print(f"Log: {args.out}")
-    print("Keep a hand on the power switch at the back of the base; Ctrl+C stops and lifts.")
+    lift_note = " and lifts to hover" if tablet is not None else ""
+    print(f"Keep a hand on the power switch at the back of the base; Ctrl+C halts{lift_note}.")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -253,6 +264,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.rounds is None:
         args.rounds = 1 if args.draw else 3
+    if not all(math.isfinite(v) for v in (*args.x, *args.y, args.z, args.settle)):
+        parser.error("--x, --y, --z and --settle must be finite numbers")
+    if args.x[0] > args.x[1] or args.y[0] > args.y[1]:
+        parser.error("--x and --y must be given as MIN MAX (MIN <= MAX)")
     if min(args.nx, args.ny, args.rounds) < 1 or args.settle < 0:
         parser.error("--nx, --ny and --rounds must be at least 1, --settle at least 0")
     return args
@@ -261,24 +276,27 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None, open_arm: Callable[..., DobotArm] | None = None) -> int:
     args = parse_args(argv)
     open_arm = open_arm or DobotArm.from_config
+    port = {"port": args.port} if args.port else {}
     try:
         tablet = TabletSetup.from_env()
+        arm = open_arm(tablet=tablet, **port)
     except ValueError as error:
         print(f"The DOBOT_TABLET_Z settings in .env are not usable: {error}")
         if args.draw:
             return 1
         print("Ignoring them for hover mode (the z floor stays at 0).")
         tablet = None
+        arm = open_arm(tablet=None, **port)
     if args.draw and tablet is None:
         print("--draw needs DOBOT_TABLET_Z: the paper surface height, measured like the tablet")
         print("(pen just touching the paper, then `python scripts/dobot_check.py`, docs/DOBOT.md).")
         return 1
-    arm = open_arm(tablet=tablet, **({"port": args.port} if args.port else {}))
 
     points = grid_points(tuple(args.x), tuple(args.y), args.nx, args.ny)
+    z_floor = arm.z_floor if args.draw else hover_z_floor(tablet)
     for x, y, z in planned_targets(points, args.z, tablet if args.draw else None):
         try:
-            arm.check(x, y, z)
+            arm.workspace.check(x, y, z, z_floor)
         except WorkspaceError as error:
             print(f"Refusing: ({x:.1f}, {y:.1f}, {z:.1f}) is not allowed: {error}")
             return 1
@@ -289,18 +307,10 @@ def main(argv: list[str] | None = None, open_arm: Callable[..., DobotArm] | None
 
     order = visit_order(len(points), args.rounds, args.seed)
     rows: list[dict] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
+    log_written = False
     status = 0
     try:
-        with args.out.open("w", newline="", encoding="utf-8") as f, arm:
-            writer = csv.DictWriter(f, fieldnames=FIELDS)
-            writer.writeheader()
-
-            def log(row: dict) -> None:
-                rows.append(row)
-                writer.writerow(row)
-                f.flush()  # a Ctrl+C keeps every move logged so far
-
+        with arm:
             start = arm.pose()
             try:
                 arm.workspace.check(start.x, start.y, start.z, arm.z_floor - arm.tolerance_mm)
@@ -308,32 +318,53 @@ def main(argv: list[str] | None = None, open_arm: Callable[..., DobotArm] | None
                 pose = f"x={start.x:.1f} y={start.y:.1f} z={start.z:.1f}"
                 print(NOT_HOMED.format(pose=pose, error=error))
                 return 1
-            if args.draw:
-                if not pen_height_looks_right(arm, *points[0]):
-                    print("Not drawing. Re-measure DOBOT_TABLET_Z (docs/DOBOT.md).")
-                    return 1  # leaving the `with` block lifts the pen back to hover
-                draw_cross(arm, *points[0], tablet)
+            if args.draw and not pen_height_looks_right(arm, *points[0]):
+                print("Not drawing. Re-measure DOBOT_TABLET_Z (docs/DOBOT.md).")
+                return 1  # leaving the `with` block lifts the pen back to hover
 
-                def move(x: float, y: float) -> tuple[float, float, float]:
-                    arm.tap(x, y)  # hover, press, lift: ends at hover height
-                    return (x, y, tablet.hover_z)
-            else:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", newline="", encoding="utf-8") as f:
+                log_written = True
+                writer = csv.DictWriter(f, fieldnames=FIELDS)
+                writer.writeheader()
 
-                def move(x: float, y: float) -> tuple[float, float, float]:
-                    arm.move_to(x, y, args.z)
-                    return (x, y, args.z)
+                def log(row: dict) -> None:
+                    rows.append(row)
+                    writer.writerow(row)
+                    f.flush()  # a Ctrl+C keeps every move logged so far
 
-            run_moves(arm, move, points, order, "draw" if args.draw else "hover", args.settle, log)
+                if args.draw:
+                    draw_cross(arm, *points[0], tablet)
+
+                    def move(x: float, y: float) -> tuple[float, float, float]:
+                        arm.tap(x, y)  # hover, press, lift: ends at hover height
+                        return (x, y, tablet.hover_z)
+                else:
+                    # Lift straight up to hover height first so we never sweep sideways low.
+                    if start.z < args.z - arm.tolerance_mm:
+                        arm.move_to(start.x, start.y, args.z)
+
+                    def move(x: float, y: float) -> tuple[float, float, float]:
+                        arm.move_to(x, y, args.z)
+                        return (x, y, args.z)
+
+                run_moves(
+                    arm, move, points, order, "draw" if args.draw else "hover", args.settle, log
+                )
     except DobotError as error:
         print(f"Stopped: {error}")
         status = 1
     except KeyboardInterrupt:
-        print("Stopped by Ctrl+C: the arm was halted (and the pen lifted in draw mode).")
+        print("Stopped by Ctrl+C (check any dobot warnings above before touching the arm).")
         status = 130
 
     print()
-    print("\n".join(summarize(rows)))
-    print(f"Log: {args.out}")
+    if rows or status == 0:
+        print("\n".join(summarize(rows)))
+    else:
+        print("No grid moves were logged.")
+    if log_written:
+        print(f"Log: {args.out}")
     if args.draw and rows:
         print("Now measure the dots from the cross centre (P1) and compare with the grid above.")
     return status

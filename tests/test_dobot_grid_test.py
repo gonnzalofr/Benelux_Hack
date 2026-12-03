@@ -50,10 +50,12 @@ def test_refuses_to_move_without_yes(tmp_path, capsys):
 def test_default_grid_stays_inside_the_workspace_at_hover_height(tmp_path):
     points = grid.grid_points((180.0, 260.0), (-60.0, 60.0), 4, 3)
     assert len(points) == 12 and points[0] == (180.0, -60.0) and points[-1] == (260.0, 60.0)
-    device = FakeDevice()
+    device = FakeDevice()  # starts at (200, 0, 0), below z=30
     status, _ = run(device, tmp_path, "--yes")
     assert status == 0
-    assert len(device.moves) == 12 * 3
+    # First move lifts straight up from z=0 to z=30 before any horizontal move.
+    assert device.moves[0] == (200.0, 0.0, 30.0)
+    assert len(device.moves) == 1 + 12 * 3
     for x, y, z in device.moves:
         Workspace().check(x, y, z, z_floor=0.0)
         assert z == 30.0
@@ -101,7 +103,7 @@ def test_a_timeout_is_logged_then_the_arm_halts_and_closes(tmp_path, capsys):
         def move_to(self, x, y, z, r):
             self.moves.append((x, y, z))  # alarm: accepted but never executed
 
-    device = StuckDevice()
+    device = StuckDevice(start=(200.0, 0.0, 30.0, 0.0))  # already at hover height
     status, rows = run(device, tmp_path, "--yes")
     assert status == 1
     assert len(rows) == 1 and "did not reach" in rows[0]["error"]
@@ -138,3 +140,176 @@ def test_draw_stops_above_the_paper_when_the_answer_is_not_yes(tmp_path, monkeyp
     status, _ = run(device, tmp_path, "--draw", "--yes")
     assert status == 1
     assert min(z for _, _, z in device.moves) > TABLET.surface_z
+    assert device.moves[-1][2] == TABLET.hover_z
+
+
+def test_hover_refuses_z_below_tablet_hover_height(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))  # surface -50, hover -35
+    for bad_z in (str(TABLET.tap_z), str(TABLET.surface_z), str(TABLET.hover_z - 1.0)):
+        device = FakeDevice()
+        status, rows = run(device, tmp_path, "--z", bad_z, "--yes")
+        assert status == 1 and rows is None
+        assert "Refusing" in capsys.readouterr().out
+        assert device.moves == [] and device.calls == []  # never connected
+
+    # Default --z 30 is also refused if DOBOT_TABLET_Z + DOBOT_HOVER_MM puts hover above 30.
+    monkeypatch.setenv("DOBOT_TABLET_Z", "0")
+    monkeypatch.setenv("DOBOT_HOVER_MM", "60")
+    device = FakeDevice()
+    status, rows = run(device, tmp_path, "--yes")
+    assert status == 1 and rows is None and device.calls == []
+
+    # Exactly at hover_z is allowed.
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    monkeypatch.setenv("DOBOT_HOVER_MM", str(TABLET.hover_mm))
+    device = FakeDevice(start=(200.0, 0.0, TABLET.hover_z, 0.0))
+    status, rows = run(
+        device,
+        tmp_path,
+        "--z",
+        str(TABLET.hover_z),
+        "--nx",
+        "1",
+        "--ny",
+        "1",
+        "--rounds",
+        "1",
+        "--yes",
+    )
+    assert status == 0 and len(rows) == 1
+
+
+def test_hover_lifts_vertically_from_surface_before_moving_sideways(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    device = FakeDevice(start=(200.0, 0.0, TABLET.surface_z, 0.0))
+    status, _ = run(device, tmp_path, "--nx", "1", "--ny", "1", "--rounds", "1", "--yes")
+    assert status == 0
+    assert device.moves[0] == (200.0, 0.0, 30.0)
+
+
+def test_draw_lifts_straight_up_from_approach_and_never_drags_between_marks(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    monkeypatch.setattr(builtins, "input", lambda prompt: "y")
+    device = FakeDevice()
+    status, _ = run(device, tmp_path, "--draw", "--yes", "--nx", "2", "--ny", "2")
+    assert status == 0
+    # After approach stops 3 mm above P1, the very next move lifts straight up to hover_z.
+    approach_pos = (180.0, -60.0, TABLET.surface_z + grid.APPROACH_GAP_MM)
+    idx = device.moves.index(approach_pos)
+    assert device.moves[idx + 1] == (180.0, -60.0, TABLET.hover_z)
+
+    # Every lateral move must be either at hover_z or one of the four planned cross strokes.
+    allowed_strokes = set(grid.cross_strokes(180.0, -60.0))
+    for (x0, y0, z0), (x1, y1, z1) in zip(device.moves, device.moves[1:], strict=False):
+        if (x0, y0) != (x1, y1):
+            is_hover = z0 == TABLET.hover_z and z1 == TABLET.hover_z
+            is_cross = (
+                z0 == TABLET.tap_z
+                and z1 == TABLET.tap_z
+                and ((x0, y0), (x1, y1)) in allowed_strokes
+            )
+            assert is_hover or is_cross, f"unexpected lateral move {(x0, y0, z0)} -> {(x1, y1, z1)}"
+
+
+def test_unusable_tablet_tap_z_below_workspace_is_handled_cleanly(tmp_path, monkeypatch):
+    # TabletSetup accepts surface_z=-78, press_mm=3, but DobotArm rejects tap_z=-81 < -80.
+    monkeypatch.setenv("DOBOT_TABLET_Z", "-78")
+    monkeypatch.setenv("DOBOT_PRESS_MM", "3")
+    device = FakeDevice()
+    status, rows = run(device, tmp_path, "--draw", "--yes")
+    assert status == 1 and rows is None and device.calls == []
+    # Hover mode ignores the bad tablet settings and falls back to the 0 mm floor.
+    status, rows = run(device, tmp_path, "--nx", "1", "--ny", "1", "--rounds", "1", "--yes")
+    assert status == 0 and len(rows) == 1
+
+
+def test_aborted_run_does_not_overwrite_existing_csv(tmp_path, monkeypatch):
+    out = tmp_path / "grid.csv"
+    out.write_text("keep-me\n", encoding="utf-8")
+    # Un-homed start pose must not clobber existing CSV.
+    unhomed = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))
+    status = grid.main(["--yes", "--out", str(out)], open_arm=lambda **kw: make_arm(unhomed, **kw))
+    assert status == 1 and out.read_text(encoding="utf-8") == "keep-me\n"
+    # Declined draw confirmation (and EOFError) must not clobber existing CSV.
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    monkeypatch.setattr(builtins, "input", lambda prompt: (_ for _ in ()).throw(EOFError))
+    device = FakeDevice()
+    status = grid.main(
+        ["--draw", "--yes", "--out", str(out)], open_arm=lambda **kw: make_arm(device, **kw)
+    )
+    assert status == 1 and out.read_text(encoding="utf-8") == "keep-me\n"
+    assert device.moves[-1][2] == TABLET.hover_z
+
+
+def test_ctrl_c_halts_lifts_and_keeps_logged_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    monkeypatch.setattr(builtins, "input", lambda prompt: "y")
+    # Interrupt mid-tap on the 2nd dot (approach + lift + 16 cross moves + 1st dot + 1 move).
+    device = FakeDevice(fail_on_move=2 + 1 + 16 + 3 + 1)
+    status, rows = run(device, tmp_path, "--draw", "--yes", "--nx", "2", "--ny", "2")
+    assert status == 130
+    assert len(rows) == 1
+    assert "halt" in device.calls and device.closed
+    assert device.moves[-1][2] == TABLET.hover_z
+    out = capsys.readouterr().out
+    assert "Stopped by Ctrl+C" in out
+
+
+def test_cli_rejects_inverted_or_non_finite_args():
+    for bad in (
+        ["--x", "260", "180"],
+        ["--y", "60", "-60"],
+        ["--settle", "nan"],
+        ["--settle", "inf"],
+        ["--z", "nan"],
+    ):
+        with pytest.raises(SystemExit):
+            grid.parse_args(bad)
+
+
+def test_radial_reach_and_cross_bounds_are_refused_before_connecting(tmp_path, monkeypatch):
+    # (300, 100) is inside the box [150,300]x[-150,150] but reach is 316.2 > 310 mm.
+    device = FakeDevice()
+    status, _ = run(
+        device, tmp_path, "--x", "280", "300", "--y", "0", "100", "--nx", "2", "--ny", "2", "--yes"
+    )
+    assert status == 1 and device.calls == []
+    # Draw cross extends 8 mm below P1.x: --x 150 200 pushes the -x cross arm to 142 < 150.
+    monkeypatch.setenv("DOBOT_TABLET_Z", str(TABLET.surface_z))
+    device = FakeDevice()
+    status, _ = run(
+        device, tmp_path, "--draw", "--x", "150", "200", "--nx", "2", "--ny", "2", "--yes"
+    )
+    assert status == 1 and device.calls == []
+
+
+def test_summarize_reports_nonzero_error_and_spread():
+    rows = [
+        {
+            "point": "P1",
+            "cmd_x": 180.0,
+            "cmd_y": 0.0,
+            "cmd_z": 30.0,
+            "rep_x": 180.2,
+            "rep_y": 0.0,
+            "rep_z": 30.0,
+            "err_mm": 0.2,
+            "move_s": 0.5,
+            "error": "",
+        },
+        {
+            "point": "P1",
+            "cmd_x": 180.0,
+            "cmd_y": 0.0,
+            "cmd_z": 30.0,
+            "rep_x": 180.6,
+            "rep_y": 0.0,
+            "rep_z": 30.0,
+            "err_mm": 0.6,
+            "move_s": 0.7,
+            "error": "",
+        },
+    ]
+    text = "\n".join(grid.summarize(rows))
+    assert "worst per-point spread 0.20 mm" in text
+    assert "|reported - commanded|: mean 0.40 mm, max 0.60 mm" in text

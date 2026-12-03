@@ -107,12 +107,13 @@ settings in DobotStudio (they change what point the pose refers to).
 
 ## Arm-only test (no tablet)
 
-`scripts/dobot_grid_test.py` tests the arm alone: no iPad, no app, no cameras. Like
-`dobot_check.py` it prints exactly what will move (mode, every grid point in mm, heights, speed)
-and moves nothing without `--yes`. It uses the driver's slow default speed, checks every target
-against the workspace before connecting, and refuses to start if the arm is not homed (run
-`python scripts/dobot_check.py --home --yes` first). Ctrl+C halts the arm, lifts and closes the
-port; the CSV keeps every move logged until then.
+`scripts/dobot_grid_test.py` tests the arm alone: no iPad, no app, no cameras. Home the arm first
+(`python scripts/dobot_check.py --home --yes`). Like `dobot_check.py`, the script prints exactly
+what will move (mode, every grid point in mm, heights, speed) and moves nothing without `--yes`. It
+uses the driver's slow default speed, checks every target against the workspace before connecting,
+and refuses to start if the arm's reported pose is outside the workspace box (it checks the reported
+pose, not a firmware homed flag). Ctrl+C halts the arm, lifts to hover when `DOBOT_TABLET_Z` is
+set, and closes the port; the CSV keeps every move logged until then.
 
 Default grid: 4 x 3 points over x 180 to 260 mm and y -60 to 60 mm. P1 is the corner nearest the
 base on the right (lowest x, lowest y); numbering runs along x, then along y. Change it with
@@ -127,7 +128,9 @@ python scripts/dobot_grid_test.py --yes        # 12 points x 3 rounds at z = 30 
 python scripts/dobot_grid_test.py --yes --z 50 --rounds 5
 ```
 
-Nothing touches the table: every move is at `--z` (default 30 mm, never below the driver's floor).
+Nothing touches the table: every move is at `--z` (default 30 mm, never below 0 mm — or the tablet
+hover height `DOBOT_TABLET_Z + DOBOT_HOVER_MM` when `DOBOT_TABLET_Z` is set). If the arm starts
+below `--z`, it lifts straight up first before moving sideways.
 For each move it logs the commanded point, the pose the Dobot reports after arriving (it waits
 `--settle` 0.5 s first, because `move_to` returns once within 1 mm), the difference and the move
 time to `results/dobot_grid.csv` (gitignored; each run overwrites it, use `--out` to keep one).
@@ -162,6 +165,8 @@ python scripts/dobot_grid_test.py --draw --yes  # cross at P1, then one dot per 
      (dx, dy) from P1 off the photo; the plan prints the expected (dx, dy) for every point.
    The difference between measured and expected positions is the arm's real accuracy (scale and
    squareness errors). The size of a cluster of repeated dots is its real repeatability.
+
+## What pydobot (1.3.2) does and does not do
 
 - `Dobot(port, verbose=False)` (which `dobot.py` does not call, see below) opens the port at
   115200 baud, starts and clears the command queue,
