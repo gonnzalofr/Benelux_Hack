@@ -27,6 +27,7 @@ from benelux_hack import config
 from benelux_hack.bench import Corrector, Point, TabletFrame, TrialLog, calibrate, run_trial
 from benelux_hack.bench_sim import SimTablet
 from benelux_hack.dobot import DobotError, WorkspaceError
+from benelux_hack.preflight import open_http
 from benelux_hack.vlm_grab import (
     GrabPrediction,
     VLMError,
@@ -159,7 +160,7 @@ class AppClient:
         request = urllib.request.Request(self.url + path, data=data, method=method)
         request.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(request, timeout=self.http_timeout_s) as reply:
+            with open_http(request, timeout=self.http_timeout_s) as reply:
                 return json.loads(reply.read())
         except urllib.error.HTTPError as error:
             raise AppError(f"{method} {path}: HTTP {error.code} {error.read()[:200]!r}") from error

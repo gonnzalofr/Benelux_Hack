@@ -52,7 +52,8 @@ and shadow. Hovering the chart shows each tap's object too.
   without the `command_*` and `touch_*` columns shows "–" for both.
 - Bump threshold: a tap more than 2 mm above the rolling mean marks a bump. The 2 mm was tuned on
   the simulator; check it after the first real run (real touch noise may be larger) and change it
-  with `?bump=<mm>`, e.g. `http://127.0.0.1:8050/?bump=3`.
+  with `?bump=<mm>`, e.g. `http://127.0.0.1:8050/?bump=3`. Use `?gap=<n>` (default 10, clamped
+  1..100) to adjust the minimum number of taps before the first bump mark and between two marks.
 
 ## Publish to Hugging Face (build in public)
 

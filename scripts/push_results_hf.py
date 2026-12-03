@@ -94,16 +94,24 @@ def run_stats(csv_path: Path) -> dict[str, Any]:
 def dataset_card(repo_id: str, stats: dict[str, Any], space_id: str | None = None) -> str:
     summary = f"Mean error over the last {stats['recent']} taps: {stats['corrected']:.2f} mm."
     if stats["improvement"] is not None:
-        summary += (
-            f" Without the correction the same taps would have been off by"
-            f" {stats['uncorrected']:.2f} mm on average, so the correction removes"
-            f" {stats['improvement']:.0%} of the error."
-        )
+        pct = round(stats["improvement"] * 100)
+        if pct >= 0:
+            summary += (
+                f" Without the correction the same taps would have been off by"
+                f" {stats['uncorrected']:.2f} mm on average, so the correction removes"
+                f" {pct}% of the error."
+            )
+        else:
+            summary += (
+                f" Without the correction the same taps would have been off by"
+                f" {stats['uncorrected']:.2f} mm on average, so the corrected taps had"
+                f" {abs(pct)}% more error."
+            )
     chart = f" Live chart: https://huggingface.co/spaces/{space_id}" if space_id else ""
     return f"""---
 license: mit
 pretty_name: Tap bench results
-tags: [robotics, calibration, benelux-robotics-hackathon]
+tags: [robotics, calibration, northstar, imec-nl-and-partners, beneluxroboticshackhton]
 configs:
 - config_name: default
   data_files: trials.csv
@@ -113,7 +121,8 @@ configs:
 
 A robot arm taps targets on a tablet, the touchscreen measures where it landed, and the arm corrects
 itself after every tap. One row per tap. Built at the Benelux Robotics Hackathon (Embodied track,
-northstar, 3-4 Dec 2026): https://github.com/gonnzalofr/Benelux_Hack
+northstar, imec NL and partners, #beneluxroboticshackhton, 3-4 Dec 2026):
+https://github.com/gonnzalofr/Benelux_Hack
 
 Latest run: {stats["taps"]} taps. {summary}
 

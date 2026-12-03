@@ -132,6 +132,7 @@
     line-height: 1; }
   .better small { display: block; margin-top: 6px; font-size: clamp(12px, 1vw, 15px);
     font-weight: 500; letter-spacing: 0; color: var(--success-text); }
+  .better small.worse { color: var(--bad); }
   .bars { display: grid; gap: 12px; }
   .bar { display: grid; grid-template-columns: minmax(80px, auto) 1fr auto; align-items: center;
     gap: 12px; font-size: clamp(13px, 1.05vw, 17px); color: var(--text-2); }
@@ -281,8 +282,12 @@ const ROLL = 5;            // taps in the rolling mean (short, so the line follo
 const TARGET_MM = 1.0;    // the line the arm should get under
 // A tap this far above the rolling mean marks a bump. 2 mm was tuned on the simulator: check it
 // after the first real run and override it with ?bump=<mm> (docs/LIVE_CHART.md).
-const BUMP_JUMP_MM = Number(params.get("bump")) > 0 ? Number(params.get("bump")) : 2.0;
-const BUMP_GAP = 10;      // taps before the first bump mark, and between two marks
+const rawBump = Number(params.get("bump"));
+const BUMP_JUMP_MM = Number.isFinite(rawBump) && rawBump > 0 ? rawBump : 2.0;
+// Taps before the first bump mark, and between two marks; override with ?gap=<n> (clamped 1..100).
+const rawGap = params.get("gap");
+const parsedGap = rawGap !== null && rawGap.trim() !== "" ? Number(rawGap) : NaN;
+const BUMP_GAP = Number.isFinite(parsedGap) ? Math.min(100, Math.max(1, Math.round(parsedGap))) : 10;
 const RECENT = 20;        // taps in the "uncorrected" and "corrected" means
 
 const $ = (id) => document.getElementById(id);
@@ -296,7 +301,7 @@ let ids = [];    // trial_id per tap, to look each one up in the tablet app's lo
 let times = [];  // when each tap was logged (Unix seconds), to check that lookup
 let tapsText = null; // the tablet app's log as last read
 let tablet = new Map(); // trial_id -> [{object, angle, target, touch, aspect, at}] from tablet app
-let pictures = {}; // object name -> picture file name, from the app's objects.json
+let pictures = Object.create(null); // object name -> picture file name, from the app's objects.json
 
 function parseCsv(text) {
   const lines = text.trim().split(/\r?\n/);
@@ -485,6 +490,8 @@ function updateStats(isNew) {
   if (!n) { // a new run restarted the log: clear the old run's numbers
     for (const id of ["last", "raw", "recent", "hits"]) $(id).textContent = "–";
     $("better").firstChild.textContent = "–";
+    $("betterNote").textContent = "less error";
+    $("betterNote").className = "";
     $("rawBar").style.width = $("recentBar").style.width = "0";
     $("chip").className = "chip";
     $("chipText").textContent = "Waiting for the first tap";
@@ -509,8 +516,10 @@ function updateStats(isNew) {
   $("rawBar").style.width = arm > 0 ? `${(arm / scale) * 100}%` : "0";
   $("recentBar").style.width = scale > 0 ? `${(recent / scale) * 100}%` : "0";
   const better = n >= ROLL && arm > 0 ? Math.round((1 - recent / arm) * 100) : null;
-  $("better").firstChild.textContent = better === null ? "–" : `${better}%`;
-  $("betterNote").textContent = better !== null && better < 0 ? "more error" : "less error";
+  const worse = better !== null && better < 0;
+  $("better").firstChild.textContent = better === null ? "–" : `${Math.abs(better)}%`;
+  $("betterNote").textContent = worse ? "more error" : "less error";
+  $("betterNote").className = worse ? "worse" : "";
   const hits = recentTaps.filter((v) => v < TARGET_MM).length;
   $("hits").textContent = `${hits} / ${recentTaps.length}`;
 }
@@ -625,7 +634,8 @@ function draw() {
   g.beginPath(); g.arc(X(hover), Y(errors[hover]), 4, 0, 2 * Math.PI); g.fill();
   const head = document.createElement("div");
   const obj = objectOf(hover);
-  head.textContent = obj ? `Tap ${hover} · ${obj.object}` : `Tap ${hover}`;
+  const tapId = Number.isFinite(ids[hover]) ? ids[hover] : hover + 1;
+  head.textContent = obj ? `Tap ${tapId} · ${obj.object}` : `Tap ${tapId}`;
   const value = document.createElement("div");
   value.className = "v"; value.textContent = `${fmt(errors[hover])} mm`;
   const row = document.createElement("div");
@@ -650,9 +660,17 @@ function onPointer(ev) {
   const next = Math.max(0, Math.min(errors.length - 1, i));
   if (next !== hover) { hover = next; draw(); }
 }
+function clearHover() {
+  if (hover !== null) { hover = null; draw(); }
+}
 $("plot").addEventListener("pointermove", onPointer);
 $("plot").addEventListener("pointerdown", onPointer);
-$("plot").addEventListener("pointerleave", () => { hover = null; draw(); });
+// On touch/pen, lifting or scroll-cancelling dismisses the tooltip instead of leaving it stuck.
+$("plot").addEventListener("pointerup", (ev) => {
+  if (ev.pointerType !== "mouse") clearHover();
+});
+$("plot").addEventListener("pointercancel", clearHover);
+$("plot").addEventListener("pointerleave", clearHover);
 
 function setStatus(text, state) {
   $("status").textContent = text;
