@@ -155,8 +155,8 @@ app's log, in normalised units) row for row.
   Without `--yes` it only prints a checklist and exits. The arm is opened as a context manager, so
   Ctrl+C (or any error) halts it and lifts the stylus.
 - `--server` (default: `APP_URL` from env or `.env`, else `http://localhost:<APP_PORT or 5000>`),
-  `--corrector affine|offset|none`, `--calibrate` (4 corner taps, each one app trial, before the
-  run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
+  `--corrector map|affine|offset|none` (default map), `--calibrate` (4 corner taps, each one app
+  trial, before the run), `--delay` (seconds between trials), `--timeout` (seconds to wait for a touch), `--out`.
 
 **Coordinates.** The app's normalised (x, y) has its origin at the top-left of the page, x right,
 y down. `TabletFrame` pixels use the same origin and directions, so `bench_app.norm_to_px` is just
