@@ -36,9 +36,6 @@ BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=
 # What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
 # board, the latency clock marker, or nothing. Only "app" records taps.
 SCREEN_MODES = ("app", "board", "latency", "blank")
-# Largest board image /board.png draws (px per side): bigger than any tablet, small enough to
-# never eat the laptop's memory on a bad query.
-MAX_BOARD_PX = 8192
 
 # Column order of results/taps.csv. Keep in sync with app/API.md.
 CSV_COLUMNS = [
@@ -66,11 +63,13 @@ TRIAL_HISTORY_SIZE = 1000
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
 from benelux_hack.board import (  # noqa: E402
-    BoardSpec,
+    MAX_BOARD_PX,
+    MIN_BOARD_PX,
     board_png,
     board_record,
     ppi_to_mm_per_px,
     save_board_record,
+    validate_board_spec,
 )
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
@@ -393,12 +392,21 @@ def board():
     with the viewport the page reported: css_w, css_h, dpr and display.
     """
     w, h = request.args.get("w", type=int), request.args.get("h", type=int)
-    if not w or not h or not (0 < w <= MAX_BOARD_PX and 0 < h <= MAX_BOARD_PX):
-        return jsonify({"ok": False, "message": f"need ?w=<px>&h=<px>, 1..{MAX_BOARD_PX}"}), 400
+    if w is None or h is None:
+        return (
+            jsonify(
+                {"ok": False, "message": f"need ?w=<px>&h=<px>, {MIN_BOARD_PX}..{MAX_BOARD_PX}"}
+            ),
+            400,
+        )
     try:
-        spec = BoardSpec((w, h), tablet_mm_per_px())
+        validate_board_spec(w, h, 1.0)
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    try:
+        spec = validate_board_spec(w, h, tablet_mm_per_px())
         png = board_png(spec)  # needs OpenCV
-    except (ValueError, ImportError) as error:
+    except (ValueError, ImportError, RuntimeError) as error:
         return jsonify({"ok": False, "message": f"cannot draw the board: {error}"}), 500
     if request.args.get("save") == "1":
         record = board_record(spec, request.args.to_dict(flat=False), request.remote_addr or "")

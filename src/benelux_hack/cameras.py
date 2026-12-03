@@ -14,6 +14,7 @@ the same value (CAMERA_FOCUS in .env) for every step, since focus changes the le
 
 from __future__ import annotations
 
+import math
 import sys
 
 import cv2
@@ -23,6 +24,7 @@ from benelux_hack.wendy_camera import WendyCamera, is_wendy_spec, parse_spec, sp
 
 WIDTH, HEIGHT = 1920, 1080
 FPS = 30
+MIN_FOCUS, MAX_FOCUS = 0, 250
 DEFAULT_FOCUS = 50  # a guess for 40-70 cm, see above; pick it with `camera_calibrate.py focus`
 WARMUP_FRAMES = 15  # ~0.5 s for exposure to settle
 WENDY_WARMUP_FRAMES = 5  # Jetson camera: already streaming, just let the lens settle
@@ -62,13 +64,33 @@ def camera_slug(cam: Camera) -> str:
     return spec_slug(cam)
 
 
+def normalize_focus(focus: int | float) -> int:
+    """Validate `focus`, round to the C920's step of 5, and clamp to [0, 250]."""
+    if isinstance(focus, bool) or not isinstance(focus, (int, float)) or not math.isfinite(focus):
+        raise ValueError(
+            f"focus must be a finite number in {MIN_FOCUS}..{MAX_FOCUS}, got {focus!r}"
+        )
+    return max(MIN_FOCUS, min(MAX_FOCUS, int(5 * round(focus / 5))))
+
+
 def default_focus() -> int:
-    return int(config.get("CAMERA_FOCUS") or DEFAULT_FOCUS)
+    raw = config.get("CAMERA_FOCUS")
+    if not raw:
+        return DEFAULT_FOCUS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(
+            f"CAMERA_FOCUS={raw!r} in .env must be an integer in {MIN_FOCUS}..{MAX_FOCUS}"
+        ) from None
+    if not MIN_FOCUS <= value <= MAX_FOCUS:
+        raise SystemExit(f"CAMERA_FOCUS={raw!r} in .env must be in {MIN_FOCUS}..{MAX_FOCUS}")
+    return value
 
 
 def set_focus(cap: cv2.VideoCapture, focus: int) -> int:
-    """Autofocus off, focus fixed at `focus` rounded to the C920's step of 5; returns it."""
-    focus = int(5 * round(focus / 5))
+    """Autofocus off, focus fixed at `focus` clamped to [0, 250] and rounded to a step of 5."""
+    focus = normalize_focus(focus)
     if isinstance(cap, WendyCamera):
         return cap.set_focus(focus)
     cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
@@ -106,13 +128,18 @@ def open_wendy_camera(spec: str, focus: int, allow_resolution: bool) -> WendyCam
 
 
 def open_camera(
-    index: Camera, focus: int = DEFAULT_FOCUS, allow_resolution: bool = False
+    index: Camera,
+    focus: int = DEFAULT_FOCUS,
+    allow_resolution: bool = False,
+    allow_autofocus: bool = False,
 ) -> cv2.VideoCapture | WendyCamera:
     """1080p MJPG capture with autofocus off and a fixed focus; `wendy:N` is a Jetson camera.
 
     Exits if the camera does not deliver 1920x1080 (two C920s on one USB controller often fall
     back to 640x480, which no calibration made at 1080p fits) unless `allow_resolution`.
-    Warns if the driver does not confirm autofocus off and the focus value.
+    Exits if the driver explicitly reports autofocus still enabled (`== 1`) unless
+    `allow_autofocus`; keeps warning-only when the driver does not report autofocus (`-1`) or
+    reports a different focus value.
     """
     if is_wendy_spec(index):
         return open_wendy_camera(str(index), focus, allow_resolution)
@@ -136,6 +163,12 @@ def open_camera(
             raise SystemExit(f"Camera {index} opened but delivers no frames")
         check_resolution(index, frame, allow_resolution)
         autofocus, got_focus = cap.get(cv2.CAP_PROP_AUTOFOCUS), cap.get(cv2.CAP_PROP_FOCUS)
+        if autofocus == 1 and not allow_autofocus:
+            raise SystemExit(
+                f"Camera {index} still has autofocus enabled (CAP_PROP_AUTOFOCUS={autofocus:g}): "
+                "autofocus breaks calibration; disable it in the camera driver or pass "
+                "allow_autofocus=True (--allow-autofocus) to override"
+            )
         if autofocus != 0 or got_focus != focus:
             print(
                 f"warning: camera {index} reports autofocus {autofocus:g}, focus {got_focus:g} "

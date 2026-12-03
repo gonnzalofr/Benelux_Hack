@@ -142,8 +142,9 @@ or from Python with `benelux_hack.screen.set_screen("board")`.
 ```
 The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
 the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
-tablet really switched (`shown.version >= version`). `display` is `fullscreen`, `standalone`
-or `browser` as in "Full screen" above.
+tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
+view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
+`standalone` or `browser` as in "Full screen" above.
 
 ### `POST /api/screen`
 Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
@@ -152,7 +153,8 @@ unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not save
 restart starts in `app`.
 
 ### `GET /board.png?w=&h=`
-The board image for a viewport of `w` x `h` **physical** pixels (1..8192), white around a board
+The board image for a viewport of `w` x `h` **physical** pixels (`200..8192` per side, up to
+36M pixels total, square >= 10 px), white around a board
 centred on it; pixel pitch from `TABLET_PPI` (`.env`, default 264). Header `X-Square-Mm`: the
 square size. With `save=1` plus `css_w`, `css_h`, `dpr` and `display` it also writes
 `results/board.json` exactly like `scripts/board_server.py` (`screen_px`, `mm_per_px`, `squares`,

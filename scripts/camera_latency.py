@@ -63,7 +63,11 @@ def _measure(cap, stats: Stats, seconds: float, start: threading.Barrier) -> Non
     t_start = time.monotonic()
     while time.monotonic() - t_start < seconds:
         t0 = time.perf_counter()
-        ok, frame = cap.read()
+        if hasattr(cap, "read_timed"):
+            ok, frame, arrival_s = cap.read_timed()
+        else:
+            ok, frame = cap.read()
+            arrival_s = 0.0
         t1 = time.perf_counter()
         now_ms = time.time() * 1000
         stats.read_ms.append((t1 - t0) * 1000)
@@ -71,7 +75,7 @@ def _measure(cap, stats: Stats, seconds: float, start: threading.Barrier) -> Non
             stats.failed_reads += 1
             continue
         stats.frames += 1
-        arrival_ms = getattr(cap, "frame_time", 0.0) * 1000
+        arrival_ms = arrival_s * 1000
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         _, ids, _ = det.detectMarkers(gray)
         if ids is None or len(ids) != 1:  # none, or two ids straddling a slot change
@@ -117,13 +121,16 @@ def main() -> None:
     p.add_argument("--allow-resolution", action="store_true")
     args = p.parse_args()
 
+    if args.seconds <= 0:
+        p.error("--seconds must be > 0")
     cams = camera_indices(args.cams)
     focus = default_focus() if args.focus is None else args.focus
     caps = []
-    switched = try_set_screen("latency")
-    if switched:
-        time.sleep(1.0)  # the page syncs its clock to the laptop before the first marker
+    switched = False
     try:
+        switched = try_set_screen("latency")
+        if switched:
+            time.sleep(1.0)  # the page syncs its clock to the laptop before the first marker
         for cam in cams:
             caps.append(open_camera(cam, focus, args.allow_resolution))
         stats = [Stats(cam) for cam in cams]

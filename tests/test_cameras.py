@@ -174,3 +174,182 @@ def test_board_server_saves_only_when_asked(board_server):
     query = "w=2732&h=1898&css_w=1366&css_h=949&dpr=2&display=browser&save=1"
     urllib.request.urlopen(f"{url}/board.png?{query}").read()
     assert json.loads(spec_file.read_text())["fullscreen"] is False
+
+
+def test_board_server_rejects_out_of_bounds_dimensions(board_server):
+    import urllib.error
+
+    url, _ = board_server
+    for query in ("w=100000&h=100000", "w=8192&h=8192", "w=50&h=50", "w=199&h=400", "w=400&h=199"):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{url}/board.png?{query}")
+        assert exc.value.code == 400
+    with urllib.request.urlopen(f"{url}/board.png?w=200&h=200") as reply:
+        assert reply.status == 200 and reply.headers["Content-Type"] == "image/png"
+
+
+def test_board_server_cli_rejects_non_positive_ppi(monkeypatch):
+    import sys
+
+    module = load_script("board_server")
+    for bad in ("0", "-264", "nan"):
+        monkeypatch.setattr(sys, "argv", ["board_server.py", "--ppi", bad])
+        with pytest.raises(SystemExit) as exc:
+            module.main()
+        assert exc.value.code != 0
+
+
+def test_set_focus_clamps_and_validates(fake_capture, monkeypatch):
+    cap = fake_capture(1)
+    assert cameras.set_focus(cap, -25) == 0 and cap.props[cv2.CAP_PROP_FOCUS] == 0
+    assert cameras.set_focus(cap, 300) == 250 and cap.props[cv2.CAP_PROP_FOCUS] == 250
+    for bad in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            cameras.set_focus(cap, bad)
+    monkeypatch.setenv("CAMERA_FOCUS", "300")
+    with pytest.raises(SystemExit, match="CAMERA_FOCUS"):
+        cameras.default_focus()
+    monkeypatch.setenv("CAMERA_FOCUS", "abc")
+    with pytest.raises(SystemExit, match="CAMERA_FOCUS"):
+        cameras.default_focus()
+
+
+def test_open_camera_autofocus_readback_policy(monkeypatch, capsys):
+    class StuckAF(FakeCapture):
+        af_readback = 1.0
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_AUTOFOCUS:
+                return self.af_readback
+            return super().get(prop)
+
+    FakeCapture.instances = []
+    monkeypatch.setattr(cameras.cv2, "VideoCapture", StuckAF)
+    with pytest.raises(SystemExit, match="autofocus"):
+        cameras.open_camera(1)
+    assert FakeCapture.instances[-1].released
+
+    cap = cameras.open_camera(1, allow_autofocus=True)
+    assert not cap.released
+    assert "autofocus" in capsys.readouterr().err
+
+    # -1 means the driver does not report CAP_PROP_AUTOFOCUS: warning only, do not fail.
+    StuckAF.af_readback = -1.0
+    cap2 = cameras.open_camera(1)
+    assert not cap2.released
+    assert "autofocus -1" in capsys.readouterr().err
+
+
+def test_load_arm_bridge_returns_none_on_failed_scale_or_corrupt_json(tmp_path, monkeypatch):
+    from benelux_hack.bench import Affine, TabletFrame
+    from benelux_hack.bench_sim import MM_PER_PX, SIZE_PX, nominal_frame
+    from benelux_hack.board import BoardSpec
+
+    cal = load_script("camera_calibrate")
+    frame_file = tmp_path / "tablet_frame.json"
+    monkeypatch.setattr(cal, "DEFAULT_FRAME", frame_file)
+    spec = BoardSpec((2 * SIZE_PX[0], 2 * SIZE_PX[1]), MM_PER_PX / 2)
+
+    # Mirrored frame fails check_tablet_frame_scale -> must return None (not the rejected frame).
+    m = nominal_frame().px_to_mm
+    TabletFrame(Affine(m.a, -m.b, m.c, m.d, m.e, m.f), SIZE_PX).save(frame_file)
+    assert cal.load_arm_bridge(spec) is None
+
+    # Corrupt JSON -> must return None (not crash).
+    frame_file.write_text("{corrupt json")
+    assert cal.load_arm_bridge(spec) is None
+
+    # Consistent frame -> returned cleanly.
+    good = nominal_frame()
+    good.save(frame_file)
+    assert cal.load_arm_bridge(spec) == good
+
+
+def test_cmd_views_saves_validated_board_record_snapshot(tmp_path, monkeypatch):
+    cal = load_script("camera_calibrate")
+    board_file = tmp_path / "board.json"
+    cams_dir = tmp_path / "cameras"
+    monkeypatch.setattr(cal, "BOARD_FILE", board_file)
+    monkeypatch.setattr(cal, "CAMERAS_DIR", cams_dir)
+
+    rec_a = {"screen_px": [2360, 1640], "mm_per_px": 25.4 / 264, "fullscreen": True}
+    rec_b = {"screen_px": [1000, 800], "mm_per_px": 25.4 / 264, "fullscreen": True}
+    board_file.write_text(json.dumps(rec_a))
+
+    class Args:
+        cam = "1"
+        focus = 50
+        allow_resolution = False
+        allow_windowed = False
+
+    spec, record = cal.load_board_spec(Args, need_fullscreen=False)
+    # Tablet overwrites results/board.json AFTER load_board_spec() validated rec_a!
+    board_file.write_text(json.dumps(rec_b))
+
+    class DummyCap:
+        def read(self):
+            return True, np.zeros((1080, 1920, 3), np.uint8)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cal, "open_camera", lambda *a, **kw: DummyCap())
+    monkeypatch.setattr(cal, "detect", lambda frame, s: (np.zeros((10, 2)), np.arange(10)))
+    keys = iter([ord(" "), ord("q")])
+    monkeypatch.setattr(cal, "show", lambda *a, **kw: next(keys))
+    monkeypatch.setattr(cal.cv2, "destroyAllWindows", lambda: None)
+
+    cal.cmd_views(Args, spec, board_record=record)
+    saved = json.loads((cams_dir / "cam1_views" / "board.json").read_text())
+    assert saved["screen_px"] == [2360, 1640]
+
+
+def test_main_restores_app_screen_on_ctrl_c_during_board_wait(tmp_path, monkeypatch):
+    import sys
+
+    cal = load_script("camera_calibrate")
+    monkeypatch.setattr(cal, "BOARD_FILE", tmp_path / "board.json")
+    calls = []
+
+    def fake_try_set_screen(mode, wait=2.0, server=None):
+        calls.append(mode)
+        return True
+
+    monkeypatch.setattr(cal, "try_set_screen", fake_try_set_screen)
+
+    def interrupt(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cal.time, "sleep", interrupt)
+    monkeypatch.setattr(sys, "argv", ["camera_calibrate.py", "pose", "--cam", "1"])
+
+    with pytest.raises(KeyboardInterrupt):
+        cal.main()
+    assert calls == ["board", "app"]
+
+
+def test_camera_calibrate_per_camera_focus_and_cli_validation(tmp_path, monkeypatch):
+    from benelux_hack.board import BoardSpec
+    from benelux_hack.vision import Intrinsics
+
+    cal = load_script("camera_calibrate")
+    spec = BoardSpec((2360, 1640), 25.4 / 264)
+    intr1 = Intrinsics(np.eye(3), np.zeros(5), 0.1, (1920, 1080), 8, focus=45)
+    intr2 = Intrinsics(np.eye(3), np.zeros(5), 0.1, (1920, 1080), 8, focus=70)
+
+    class Args:
+        cam = "1"
+        focus = None
+        values = " , "
+        frames = 0
+        allow_resolution = False
+
+    assert cal.resolve_focus(Args, intr1) == 45
+    assert cal.resolve_focus(Args, intr2) == 70
+    Args.focus = 60
+    assert cal.resolve_focus(Args, intr1) == 60
+
+    with pytest.raises(SystemExit, match="--values"):
+        cal.cmd_focus(Args, spec)
+    with pytest.raises(SystemExit, match="--frames"):
+        cal.cmd_pose(Args, spec)

@@ -20,6 +20,7 @@ off in y: see docs/CAMERAS.md. The page shows the square size in mm: check one w
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,11 +30,11 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config  # noqa: E402
 from benelux_hack.board import (  # noqa: E402
-    BoardSpec,
     board_png,
     board_record,
     ppi_to_mm_per_px,
     save_board_record,
+    validate_board_spec,
 )
 
 SPEC_FILE = config.REPO_ROOT / "results" / "board.json"
@@ -103,10 +104,19 @@ def make_server(
                 except (KeyError, ValueError):
                     self.send_error(HTTPStatus.BAD_REQUEST, "need ?w=<px>&h=<px>")
                     return
-                spec = BoardSpec((w, h), mm_per_px)
+                try:
+                    spec = validate_board_spec(w, h, mm_per_px)
+                except ValueError as error:
+                    self.send_error(HTTPStatus.BAD_REQUEST, str(error))
+                    return
+                try:
+                    png = board_png(spec)
+                except (ImportError, RuntimeError) as error:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(error))
+                    return
                 if q.get("save") == ["1"]:
                     self._save(board_record(spec, q, self.client_address[0]))
-                self._send(board_png(spec), "image/png", {"X-Square-Mm": f"{spec.square_mm:.2f}"})
+                self._send(png, "image/png", {"X-Square-Mm": f"{spec.square_mm:.2f}"})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -137,10 +147,13 @@ def main() -> int:
         "--host", default="0.0.0.0", help="0.0.0.0 so the tablet on the same Wi-Fi can open it"
     )
     args = parser.parse_args()
-    server = make_server(args.host, args.port, ppi_to_mm_per_px(args.ppi))
+    if not math.isfinite(args.ppi) or args.ppi <= 0:
+        parser.error("--ppi must be a finite number > 0")
+    mm_per_px = ppi_to_mm_per_px(args.ppi)
+    server = make_server(args.host, args.port, mm_per_px)
     print(f"Board page on port {args.port}: open http://LAPTOP-IP:{args.port}/ on the tablet")
     print("Tap the page once on the tablet: full screen, then it saves results/board.json.")
-    print(f"Pixel pitch {ppi_to_mm_per_px(args.ppi):.4f} mm ({args.ppi:g} ppi). Ctrl+C to stop.")
+    print(f"Pixel pitch {mm_per_px:.4f} mm ({args.ppi:g} ppi). Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

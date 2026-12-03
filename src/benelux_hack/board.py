@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -22,6 +25,12 @@ if TYPE_CHECKING:
     from .bench import Point, TabletFrame
 
 DICTIONARY = "DICT_5X5_100"  # cv2.aruco dictionary name for the board's markers
+MIN_BOARD_PX = 200
+MAX_BOARD_PX = 8192
+MAX_BOARD_PIXELS = 36_000_000  # covers up to 8K (7680x4320), blocks memory DoS
+MIN_SQUARE_PX = 10
+
+_BOARD_WRITE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -76,7 +85,38 @@ class BoardSpec:
 
 
 def ppi_to_mm_per_px(ppi: float) -> float:
+    if not math.isfinite(ppi) or ppi <= 0:
+        raise ValueError(f"ppi must be a finite number > 0, got {ppi!r}")
     return 25.4 / ppi
+
+
+def validate_board_spec(
+    width: int,
+    height: int,
+    mm_per_px: float,
+    squares: tuple[int, int] = (9, 6),
+    margin_px: int = 40,
+    marker_ratio: float = 0.75,
+) -> BoardSpec:
+    """Validate requested board dimensions and pixel area before allocating a board image."""
+    if not (MIN_BOARD_PX <= width <= MAX_BOARD_PX and MIN_BOARD_PX <= height <= MAX_BOARD_PX):
+        raise ValueError(
+            f"board size {width}x{height} out of bounds: each side must be "
+            f"{MIN_BOARD_PX}..{MAX_BOARD_PX} px"
+        )
+    if width * height > MAX_BOARD_PIXELS:
+        raise ValueError(
+            f"board area {width}x{height} ({width * height} px) exceeds limit {MAX_BOARD_PIXELS}"
+        )
+    if not math.isfinite(mm_per_px) or mm_per_px <= 0:
+        raise ValueError(f"mm_per_px must be a finite number > 0, got {mm_per_px!r}")
+    spec = BoardSpec((width, height), mm_per_px, squares, margin_px, marker_ratio)
+    if spec.square_px < MIN_SQUARE_PX or spec.marker_px < 1:
+        raise ValueError(
+            f"board size {width}x{height} gives square {spec.square_px} px "
+            f"(need >= {MIN_SQUARE_PX})"
+        )
+    return spec
 
 
 # -- results/board.json (written by the app's /board.png, or scripts/board_server.py) --------
@@ -125,17 +165,38 @@ def board_record(spec: BoardSpec, query: Mapping[str, Sequence[str]], client: st
 
 
 def save_board_record(record: dict, path: str | Path) -> str:
-    """Write `record` to results/board.json (`path`); returns a one-line summary to print."""
+    """Write `record` atomically to results/board.json (`path`); returns a one-line summary."""
     path = Path(path)
-    try:
-        old = json.loads(path.read_text())
-    except (OSError, ValueError):
-        old = {}
-    note = ""
-    if old.get("client") not in (None, record["client"]):
-        note = f" (board.json was from {old['client']} before)"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2))
+    payload = json.dumps(record, indent=2)
+    with _BOARD_WRITE_LOCK:
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        note = ""
+        if old.get("client") not in (None, record["client"]):
+            note = f" (board.json was from {old['client']} before)"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(payload)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
     w, h = record["screen_px"]
     mode = "full screen" if record["fullscreen"] else "NOT FULL SCREEN"
     return (
