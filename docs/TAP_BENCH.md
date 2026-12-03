@@ -125,6 +125,7 @@ Swap the simulated tap for the real one; the rest stays:
 
 ```python
 frame = calibrate(tap_px, guess_frame)  # tap_px(mm) moves the arm, returns the touch px
+w, h = frame.size_px
 corrector = MapCorrector(
     AffineCorrector(centre=frame.to_mm((w / 2, h / 2))), ResidualMap(*frame.bounds_mm())
 )
@@ -149,8 +150,11 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes   #
 
 Each trial: `POST /api/next` gives a target (normalised) -> mm -> `corrector.command` -> tap ->
 the touch is saved by the app -> `GET /api/taps?since=` reads it back -> mm -> `corrector.update` ->
-one row in `results/trials.csv`. Its `trial_id` is the app's, so it joins `results/taps.csv` (the
-app's log, in normalised units) row for row.
+one row in `results/trials.csv`. Its `trial_id` is the app's, so within one server run it joins
+`results/taps.csv` (the app's log, in normalised units) on `trial_id`. Because `trial_id` restarts
+at 1 whenever `app/server.py` restarts while `results/taps.csv` keeps earlier rows, filter
+`taps.csv` by its `run_id` column (or `server_time`) — or archive/move `results/taps.csv` before
+starting the server for a fresh run — so a join does not mix earlier runs into the current one.
 
 - `--tapper sim`: `SimTablet` decides where the stylus lands and the script POSTs that touch to
   `/api/tap` exactly as the page does, so the server, its CSV and the loop all run for real.
@@ -198,7 +202,8 @@ pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever un
   edge and ~10 mm down each side edge, with only ~1 mm margin to x = 300). Keep app targets well
   inside both the near edge and the far corners.
 
-Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
+Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app with `--corrector
+none` and `affine` (the default is now `map`; mean error in mm):
 
 | corrector | first 10 | 10 before bump | bump peak | last 10 |
 |---|---|---|---|---|
@@ -207,6 +212,6 @@ Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (me
 | affine + `--calibrate` | 0.59 | 0.46 | 3.75 | 0.47 |
 
 The affine corrector is back under 1 mm by the third tap after the bump (4.19, 1.43, 0.62 mm).
-These numbers are better than the table above because the app only shows 3 targets (the grab
-points in `app/objects.json`), so the corrector only has to get 3 points right; spread the grab
-points out for a fairer test.
+These numbers are better than the table above because they were measured when `app/objects.json`
+had only 3 fixed targets, so the corrector only had to get 3 points right (the app now ships 5
+objects with random rotation); spread grab points across the safe area for a fairer test.
