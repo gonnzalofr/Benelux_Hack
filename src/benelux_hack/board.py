@@ -10,7 +10,12 @@ above the glass has a negative z. Screen pixels map to it with `px_to_mm`.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .bench import Point, TabletFrame
 
 DICTIONARY = "DICT_5X5_100"  # cv2.aruco dictionary name for the board's markers
 
@@ -68,3 +73,82 @@ class BoardSpec:
 
 def ppi_to_mm_per_px(ppi: float) -> float:
     return 25.4 / ppi
+
+
+# -- results/board.json (written by scripts/board_server.py) ---------------------------------
+
+
+def spec_from_record(data: dict) -> BoardSpec:
+    """The BoardSpec saved in results/board.json."""
+    return BoardSpec(
+        (int(data["screen_px"][0]), int(data["screen_px"][1])),
+        float(data["mm_per_px"]),
+        tuple(data.get("squares", (9, 6))),
+        int(data.get("margin_px", 40)),
+        float(data.get("marker_ratio", 0.75)),
+    )
+
+
+def viewport_problem(data: dict) -> str | None:
+    """Why the board in results/board.json may not share the tablet app's viewport, or None.
+
+    The app's normalised coordinates are fractions of its own viewport. If the board page was
+    not full screen (Safari's address bar visible) and the app is, or the other way round, the
+    two viewports differ by the bar's height and camera positions land ~14 mm off in y.
+    """
+    if "fullscreen" not in data:
+        return (
+            "results/board.json does not say whether the board was full screen (it predates "
+            "this check): open the board page on the tablet again and tap it"
+        )
+    if not data["fullscreen"]:
+        return (
+            "the board page was NOT full screen when results/board.json was saved, so its "
+            "viewport is not the full-screen tablet app's (~14 mm off in y). Tap the board page "
+            "for full screen (or add it to the Home Screen) and let it save again"
+        )
+    return None
+
+
+# -- camera results (screen frame, mm) -> the arm's frame (mm) -------------------------------
+
+# The tablet app reports normalised coordinates (0..1 across its viewport); the tap bench's
+# TabletFrame maps them, scaled by frame.size_px, to arm mm (fitted from 4 corner taps,
+# results/tablet_frame.json). The screen frame maps to the same normalised coordinates through
+# the board's spec, so the two meet there. Both viewports must be the same (viewport_problem).
+
+
+def screen_mm_to_arm_mm(spec: BoardSpec, frame: TabletFrame, x_mm: float, y_mm: float) -> Point:
+    """A point on the glass in the screen frame (mm) to the arm's frame (mm).
+
+    For a point above the glass at screen z (negative), the arm's z is surface_z - z.
+    """
+    w, h = spec.screen_px
+    u, v = x_mm / spec.mm_per_px / w, y_mm / spec.mm_per_px / h
+    return frame.to_mm((u * frame.size_px[0], v * frame.size_px[1]))
+
+
+def check_tablet_frame_scale(
+    spec: BoardSpec, frame: TabletFrame, tol: float = 0.05
+) -> tuple[float, float]:
+    """Pixel pitch (mm/px along screen x and y) implied by the fitted frame; ValueError if off.
+
+    Both frames are rigid millimetres, so the fitted pitch must match `spec.mm_per_px`
+    (25.4 / TABLET_PPI) within `tol` on both axes, and the map must flip handedness (the screen
+    frame's z points into the glass, the arm's up). A wrong TABLET_PPI or iPad Display Zoom
+    breaks both axes; a viewport mismatch (Safari's bar) mostly breaks y.
+    """
+    m = frame.px_to_mm
+    w, h = spec.screen_px
+    pitch_x = math.hypot(m.a, m.d) * frame.size_px[0] / w
+    pitch_y = math.hypot(m.b, m.e) * frame.size_px[1] / h
+    if m.a * m.e - m.b * m.d >= 0:
+        raise ValueError("the tablet frame is mirrored: screen and arm axes should flip")
+    for axis, pitch in (("x", pitch_x), ("y", pitch_y)):
+        if abs(pitch / spec.mm_per_px - 1) > tol:
+            raise ValueError(
+                f"the tablet frame gives {pitch:.4f} mm/px along screen {axis}, the board "
+                f"{spec.mm_per_px:.4f} ({pitch / spec.mm_per_px - 1:+.1%}): check TABLET_PPI, "
+                "Display Zoom and that the app and the board page are both full screen"
+            )
+    return pitch_x, pitch_y
