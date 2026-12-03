@@ -588,3 +588,84 @@ def test_tablet_setup_from_level_file_rejects_malformed_files(
     bad_path.write_text(payload, encoding="utf-8")
     with pytest.raises(ValueError, match=match):
         TabletSetup.from_level_file(bad_path)
+
+
+def test_dobot_is_self_contained_for_jetson_sync_driver(tmp_path):
+    """The vendored Jetson copy (`sync_driver.FILES`) must import without `bench.py`."""
+    import importlib.util
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from benelux_hack.bench import TABLET_CENTRE_MM
+
+    sync_path = Path(__file__).resolve().parents[1] / "jetson" / "dobot_service" / "sync_driver.py"
+    spec = importlib.util.spec_from_file_location("dobot_sync_parity_check", sync_path)
+    assert spec is not None and spec.loader is not None
+    sync_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync_mod)
+
+    vendor_pkg = tmp_path / "benelux_hack"
+    sync_mod.sync(target=vendor_pkg)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    proc = subprocess.run(
+        [sys.executable, "-S", "-c", "import benelux_hack.dobot as d; print(d.DEFAULT_SPEED)"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert float(proc.stdout.strip()) == dobot.DEFAULT_SPEED
+    assert dobot._DEFAULT_TABLET_CENTRE_MM == TABLET_CENTRE_MM
+
+
+def test_recover_rejects_unhomed_or_out_of_workspace_arm():
+    device = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))  # folded, above hover_z (-35)
+    with make_arm(device) as arm, pytest.raises(DobotError, match="outside"):
+        arm.recover()
+    assert device.moves == []
+
+
+def test_recover_clears_queue_when_lift_times_out():
+    class StuckDevice(FakeDevice):
+        def move_to(self, x, y, z, r):
+            self.moves.append((x, y, z))  # alarm: accepted but never executed
+
+    device = StuckDevice(start=(220.0, 0.0, TABLET.tap_z, 0.0))
+    with make_arm(device) as arm:
+        with pytest.raises(DobotError, match="did not reach"):
+            arm.recover()
+        # First halt before settling, second halt to clear the timed-out recovery lift.
+        assert device.calls.count("halt") == 2
+
+
+def test_tilted_plane_validates_surface_consistency_and_slack(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="disagrees"):
+        TabletSetup(surface_z=-50.0, plane=(-20.0, 0.0, 0.0), centre_mm=(220.0, 0.0))
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
+    monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
+    for name, payload, match in (
+        (
+            "rec_mismatch.json",
+            {"plane": {"a": -50.0, "b": 0.0, "c": 0.0}, "recommended": {"DOBOT_TABLET_Z": -40.0}},
+            "disagrees",
+        ),
+        (
+            "out_of_range_plane.json",
+            {"plane": {"a": -100.0, "b": 0.0, "c": 0.0}, "recommended": {"DOBOT_TABLET_Z": -50.0}},
+            "outside|disagrees",
+        ),
+    ):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            TabletSetup.from_level_file(path)
+
+    tilted = TabletSetup(surface_z=-50.0, plane=(-50.0, 0.01, 0.0))
+    for bad_slack in (float("inf"), float("nan"), -0.5, True):
+        with pytest.raises(ValueError, match="slack_mm"):
+            tilted.surface_z_at(220.0, 0.0, slack_mm=bad_slack)  # type: ignore[arg-type]

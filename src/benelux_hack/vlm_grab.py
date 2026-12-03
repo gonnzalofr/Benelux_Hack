@@ -264,14 +264,14 @@ def _collect_svg_gradients(root: ET.Element) -> dict[str, str]:
     return gradients
 
 
-def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
-    """Parse basic SVG path commands (M/L/H/V/Q/C/A/Z) into polygonal subpaths.
+def _parse_svg_path_subpaths(d: str) -> list[tuple[list[tuple[float, float]], bool]]:
+    """Parse basic SVG path commands (M/L/H/V/Q/C/A/Z) into ``(points, closed)`` subpaths.
 
     Raises ValueError on an unsupported command or malformed data, so the caller does not render
     a shape that differs from the picture (arcs are approximated by their end point).
     """
     tokens = _PATH_TOKEN_RE.findall(d)
-    subpaths: list[list[tuple[float, float]]] = []
+    subpaths: list[tuple[list[tuple[float, float]], bool]] = []
     current: list[tuple[float, float]] = []
     cx = cy = sx = sy = 0.0
     idx = 0
@@ -285,7 +285,7 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
             idx += 1
             if cmd in ("Z", "z"):
                 if current:
-                    subpaths.append(current)
+                    subpaths.append((current, True))
                     current = []
                 cx, cy = sx, sy
             continue
@@ -298,7 +298,7 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
                 if cmd == "m":
                     nx, ny = cx + nx, cy + ny
                 if current:
-                    subpaths.append(current)
+                    subpaths.append((current, False))
                 cx, cy = sx, sy = nx, ny
                 current = [(cx, cy)]
                 cmd = "L" if cmd == "M" else "l"
@@ -367,7 +367,7 @@ def _parse_svg_path_subpaths(d: str) -> list[list[tuple[float, float]]]:
         except (IndexError, ValueError) as error:
             raise ValueError(f"malformed SVG path data near token {idx}") from error
     if current:
-        subpaths.append(current)
+        subpaths.append((current, False))
     return subpaths
 
 
@@ -383,6 +383,10 @@ def _rasterize_svg_with_pil(
     except ET.ParseError:
         return None
     if _strip_ns(root.tag) != "svg":
+        return None
+    # Reject <style> stylesheets anywhere in the tree (including inside <defs>), since CSS rules
+    # are not evaluated and could change fills or visibility.
+    if any(_strip_ns(elem.tag) == "style" for elem in root.iter()):
         return None
 
     vb_nums = [float(n) for n in _NUM_RE.findall(root.attrib.get("viewBox", ""))]
@@ -416,6 +420,8 @@ def _rasterize_svg_with_pil(
         fill: str | None,
         stroke: str | None,
         stroke_w: int,
+        *,
+        close_stroke: bool = True,
     ) -> None:
         if len(pts) < 3:
             return
@@ -424,7 +430,8 @@ def _rasterize_svg_with_pil(
             if fill is not None:
                 draw.polygon(mapped, fill=fill)
             if stroke is not None:
-                draw.line([*mapped, mapped[0]], fill=stroke, width=stroke_w)
+                outline = [*mapped, mapped[0]] if close_stroke else mapped
+                draw.line(outline, fill=stroke, width=stroke_w)
         except ValueError:
             return
 
@@ -451,12 +458,11 @@ def _rasterize_svg_with_pil(
         inherited_fill: str | None,
         inherited_stroke: str | None,
         inherited_sw: float,
+        inherited_fill_rule: str,
     ) -> None:
         tag = _strip_ns(elem.tag)
         if tag == "defs":
             return
-        if tag == "style":
-            raise ValueError("SVG <style> sheets are not supported by the Pillow renderer")
         cur_rots = rotations + _parse_svg_rotations(elem.attrib.get("transform"))
         props = _svg_presentation(elem)
         fill = _resolve_svg_color(props["fill"], gradients) if "fill" in props else inherited_fill
@@ -467,10 +473,14 @@ def _rasterize_svg_with_pil(
         )
         sw = _svg_float(props.get("stroke-width"), inherited_sw)
         sw_px = max(1, round(sw * scale_stroke))
+        raw_rule = props.get("fill-rule", "").strip().lower()
+        fill_rule = inherited_fill_rule if raw_rule in ("", "inherit") else raw_rule
+        if fill_rule not in ("nonzero", "evenodd"):
+            raise ValueError(f"unsupported SVG fill-rule {raw_rule!r}")
 
         if tag in ("svg", "g"):
             for child in elem:
-                walk(child, cur_rots, fill, stroke, sw)
+                walk(child, cur_rots, fill, stroke, sw, fill_rule)
         elif tag == "rect":
             x = _svg_float(elem.attrib.get("x"))
             y = _svg_float(elem.attrib.get("y"))
@@ -525,22 +535,28 @@ def _rasterize_svg_with_pil(
                     return
         elif tag == "path":
             subpaths = [
-                sp for sp in _parse_svg_path_subpaths(elem.attrib.get("d", "")) if len(sp) > 1
+                (pts, closed)
+                for pts, closed in _parse_svg_path_subpaths(elem.attrib.get("d", ""))
+                if len(pts) > 1
             ]
-            areas = [pts for pts in subpaths if len(pts) >= 3]
-            if fill is not None and len(areas) > 1 and props.get("fill-rule") == "evenodd":
+            areas = [pts for pts, _ in subpaths if len(pts) >= 3]
+            if fill is not None and len(areas) > 1:
+                if fill_rule != "evenodd":
+                    raise ValueError("compound nonzero-filled SVG paths are not supported")
                 fill_even_odd(areas, cur_rots, fill)
                 fill = None  # filled; only the outlines are left to draw
-            for pts in subpaths:
+            for pts, closed in subpaths:
                 if len(pts) >= 3 and (fill is not None or stroke is not None):
-                    draw_poly(pts, cur_rots, fill, stroke, sw_px)
+                    draw_poly(pts, cur_rots, fill, stroke, sw_px, close_stroke=closed)
                 elif stroke is not None:
+                    mapped = map_pts(pts, cur_rots)
+                    outline = [*mapped, mapped[0]] if closed else mapped
                     try:
-                        draw.line(map_pts(pts, cur_rots), fill=stroke, width=sw_px)
+                        draw.line(outline, fill=stroke, width=sw_px)
                     except ValueError:
                         continue
 
-    walk(root, [], "#000000", None, 1.0)  # SVG defaults: black fill, no stroke
+    walk(root, [], "#000000", None, 1.0, "nonzero")  # SVG defaults: black fill, no stroke
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()

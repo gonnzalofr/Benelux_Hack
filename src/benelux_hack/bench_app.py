@@ -43,6 +43,18 @@ APP_STATIC_DIR = config.REPO_ROOT / "app" / "static"
 PHOTO_ASPECT = 1.6
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects when fetching trial images from the tablet app server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if fp is not None:
+            fp.close()
+        raise VLMError(f"refused HTTP {code} redirect while fetching app image")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def default_url() -> str:
     """APP_URL from env or .env, else the app on this laptop (APP_PORT, default 5000).
 
@@ -323,7 +335,10 @@ class VLMTargetResolver:
         self.last_resolution: VLMResolution | None = None
 
     def _load_image(self, image_ref: str) -> tuple[bytes, str]:
-        ref_path = urlsplit(image_ref).path
+        ref_parts = urlsplit(image_ref)
+        if ref_parts.scheme or ref_parts.netloc:
+            raise ValueError(f"trial image must be a relative path, got {image_ref!r}")
+        ref_path = ref_parts.path
         if ref_path.startswith("/static/"):
             rel = ref_path.removeprefix("/static/")
             candidate = (self.static_dir / rel).resolve()
@@ -340,7 +355,7 @@ class VLMTargetResolver:
             parts = urlsplit(self.app_url)
             if parts.scheme in ("http", "https") and parts.hostname:
                 url = self.app_url + image_ref
-                with urllib.request.urlopen(url, timeout=self.http_timeout_s) as reply:
+                with _NO_REDIRECT_OPENER.open(url, timeout=self.http_timeout_s) as reply:
                     raw = reply.read(MAX_IMAGE_FETCH_BYTES + 1)
                     header_mime = (reply.headers.get("Content-Type") or "").split(";", 1)[0].strip()
                 if len(raw) > MAX_IMAGE_FETCH_BYTES:
@@ -389,6 +404,12 @@ class VLMTargetResolver:
                 if self.cache:
                     self._cache[cache_key] = pred
 
+            if (
+                isinstance(pred.x, bool)
+                or isinstance(pred.y, bool)
+                or not (0.0 <= pred.x <= 1.0 and 0.0 <= pred.y <= 1.0)
+            ):
+                raise ValueError(f"VLM target ({pred.x!r}, {pred.y!r}) is outside [0, 1]")
             rotated = rotate_norm_point((pred.x, pred.y), trial.angle, trial.aspect)
             if not (0.0 <= rotated[0] <= 1.0 and 0.0 <= rotated[1] <= 1.0):
                 raise ValueError(
@@ -466,7 +487,7 @@ def run_app_trial_with_retries(
     violations (`WorkspaceError`) and `KeyboardInterrupt` are never retried.
     Returns `(trial, error_mm, retries_used)`.
     """
-    if isinstance(max_retries, bool) or max_retries < 0:
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
         raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
     if isinstance(retry_delay_s, bool) or not math.isfinite(retry_delay_s) or retry_delay_s < 0.0:
         raise ValueError(f"retry_delay_s must be a finite number >= 0, got {retry_delay_s!r}")

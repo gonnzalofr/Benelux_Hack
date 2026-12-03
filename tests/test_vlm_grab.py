@@ -785,3 +785,106 @@ def test_pillow_renderer_follows_svg_defaults_and_refuses_what_it_cannot_draw(mo
     # A stroke width that overflows once scaled also keeps the passthrough.
     svg = head + b'<rect width="50" height="50" stroke="#fff" stroke-width="1e308"/></svg>'
     assert prepare_image_bytes(svg, "image/svg+xml") == (svg, "image/svg+xml")
+
+
+def _disable_cairosvg(monkeypatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_cairosvg(name, *args, **kwargs):
+        if name == "cairosvg":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cairosvg)
+
+
+def test_pillow_renderer_keeps_open_path_strokes_open(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # Open path: stroke draws the two segments without adding a closing diagonal (90,90)->(10,10).
+    open_svg = head + b'<path fill="none" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90"/>'
+    img = _rendered(open_svg + b"</svg>")
+    assert img is not None
+    assert img.getpixel((50, 10)) == (255, 255, 255)
+    assert img.getpixel((90, 50)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) == (17, 17, 17)
+
+    # Closed path (Z): the closing diagonal IS stroked.
+    closed_svg = (
+        head + b'<path fill="none" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90 Z"/>'
+    )
+    img = _rendered(closed_svg + b"</svg>")
+    assert img is not None
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+
+    # Open filled+stroked path: polygon fill closes implicitly, but the stroke stays open.
+    filled_open = (
+        head + b'<path fill="#00f" stroke="#fff" stroke-width="2" d="M10 10 L90 10 L90 90"/>'
+    )
+    img = _rendered(filled_open + b"</svg>")
+    assert img is not None
+    assert img.getpixel((70, 30)) == (0, 0, 255)
+    assert img.getpixel((50, 10)) == (255, 255, 255)
+    assert img.getpixel((50, 50)) != (255, 255, 255)
+
+
+def test_pillow_renderer_rejects_stylesheet_inside_defs(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    defs_style = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        b"<defs><style>rect { fill: none }</style></defs>"
+        b'<rect width="100" height="100"/></svg>'
+    )
+    assert rasterize_svg_to_png(defs_style) is None
+    assert prepare_image_bytes(defs_style, "image/svg+xml") == (defs_style, "image/svg+xml")
+
+
+def test_pillow_renderer_handles_compound_nonzero_and_inherited_evenodd(monkeypatch):
+    pytest.importorskip("PIL")
+    _disable_cairosvg(monkeypatch)
+    head = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+
+    # Compound nonzero-filled path (opposite winding hole): refuse so raw SVG passes through.
+    nonzero_hole = head + b'<path fill="#fff" d="M10 10 H90 V90 H10 Z M30 30 V70 H70 V30 Z"/></svg>'
+    assert rasterize_svg_to_png(nonzero_hole) is None
+    assert prepare_image_bytes(nonzero_hole, "image/svg+xml") == (nonzero_hole, "image/svg+xml")
+
+    # Explicit fill-rule="nonzero" compound fill is also refused.
+    explicit_nonzero = (
+        head
+        + b'<path fill="#fff" fill-rule="nonzero" '
+        + b'd="M10 10 H90 V90 H10 Z M30 30 V70 H70 V30 Z"/></svg>'
+    )
+    assert rasterize_svg_to_png(explicit_nonzero) is None
+
+    # Compound stroke-only path (fill="none") still renders cleanly.
+    multi_stroke = (
+        head
+        + b'<path fill="none" stroke="#fff" stroke-width="2" '
+        + b'd="M10 20 H90 M10 80 H90"/></svg>'
+    )
+    img = _rendered(multi_stroke)
+    assert img is not None
+    assert img.getpixel((50, 20)) == (255, 255, 255)
+    assert img.getpixel((50, 80)) == (255, 255, 255)
+
+    # Inherited fill-rule="evenodd" from parent <g> preserves 3-level bullseye parity.
+    bullseye = (
+        head
+        + b'<g fill-rule="evenodd"><path fill="#fff" '
+        + b'd="M5 5 H95 V95 H5 Z M20 20 H80 V80 H20 Z M35 35 H65 V65 H35 Z"/></g></svg>'
+    )
+    img = _rendered(bullseye)
+    assert img is not None
+    assert img.getpixel((10, 50)) == (255, 255, 255)
+    assert img.getpixel((25, 50)) == (17, 17, 17)
+    assert img.getpixel((50, 50)) == (255, 255, 255)
+
+    # Unknown fill-rule value is refused so raw SVG passes through.
+    bad_rule = head + b'<path fill="#fff" fill-rule="bogus" d="M10 10 H30 V30 H10 Z"/></svg>'
+    assert rasterize_svg_to_png(bad_rule) is None

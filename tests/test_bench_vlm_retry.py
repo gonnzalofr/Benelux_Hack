@@ -549,3 +549,99 @@ def test_cli_level_file_is_refused_for_the_jetson_service_and_when_malformed(
     bad.write_text("{}", encoding="utf-8")
     rc = script.main(["--tapper", "dobot", "--yes", "--level-file", str(bad)])
     assert rc == 1 and "Bad level file" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_retries", [float("inf"), float("nan"), 1.5])
+def test_retry_rejects_non_integer_and_infinite_max_retries(bad_retries):
+    client = _client_for(FakeApp())
+    with pytest.raises(ValueError, match="max_retries"):
+        _retry(client, FlakyTapper(client, []), max_retries=bad_retries)
+
+
+def test_retry_aborts_immediately_when_arm_is_unhomed_above_hover():
+    from test_dobot import FakeDevice, make_arm
+
+    app = FakeApp()
+    client = _client_for(app)
+    script = _load_run_tap_bench()
+    device = FakeDevice(start=(12.3, 0.0, -11.4, 0.0))  # unhomed folded pose above hover_z
+    with make_arm(device) as arm:
+        tapper = script.DobotTapper(arm)
+        with pytest.raises(DobotError, match="outside"):
+            _retry(client, tapper, max_retries=3, recover=tapper.recover)
+    assert app.trial_id == 1  # did not burn fresh trials retrying an unhomed arm
+    assert device.moves == []
+
+
+class _RedirectImageHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        self.send_response(302)
+        self.send_header("Location", "http://127.0.0.1:1/secret.png")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def test_resolver_rejects_external_image_urls_redirects_and_out_of_range_predictions(tmp_path):
+    vlm = FakeVLM(point=(0.6, 0.4))
+    resolver = VLMTargetResolver(vlm, static_dir=STATIC)
+    for bad_ref in (
+        "http://evil.invalid/static/images/mug.svg",
+        "//evil.invalid/static/images/mug.svg",
+    ):
+        res = resolver.resolve(_trial(image=bad_ref))
+        assert not res.used_vlm and res.target == (0.5, 0.5)
+    assert vlm.calls == []
+
+    # HTTP redirect from app_url must not be followed.
+    server = _serve(_RedirectImageHandler)
+    try:
+        redirect_resolver = VLMTargetResolver(
+            vlm, app_url=f"http://127.0.0.1:{server.server_port}", static_dir=tmp_path
+        )
+        res = redirect_resolver.resolve(_trial(image="/static/images/redirect.png"))
+        assert not res.used_vlm and "redirect" in res.fallback_reason.lower()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Out-of-bounds raw prediction must not slip through when narrow aspect scales y into [0, 1].
+    oob_resolver = VLMTargetResolver(FakeVLM(point=(0.5, 1.5)), static_dir=STATIC)
+    res = oob_resolver.resolve(_trial(angle=0.0, aspect=0.5))
+    assert not res.used_vlm and "outside" in res.fallback_reason
+
+
+def test_cli_sim_combines_neural_corrector_with_vlm(tmp_path, monkeypatch, capsys, mock_vlm_url):
+    pytest.importorskip("numpy")
+    from benelux_hack.neural_corrector import NumpyTransformerWeights
+
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=5
+    )
+    npz_path = tmp_path / "model.npz"
+    weights.save_npz(npz_path)
+
+    app = ImageApp(angle=15.0, aspect=1.44)
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(script, "AppClient", lambda url: _client_for(app))
+    rc = script.main(
+        _bench_args(
+            tmp_path,
+            "--corrector",
+            "neural",
+            "--weights",
+            str(npz_path),
+            "--trials",
+            "4",
+            "--vlm-url",
+            mock_vlm_url,
+            "--tap-retries",
+            "1",
+        )
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "VLM targets: 4/4 used (1 queries, 3 cached, 0 fallbacks" in out
+    rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 5

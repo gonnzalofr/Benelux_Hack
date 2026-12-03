@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
 from benelux_hack import config
-from benelux_hack.bench import TABLET_CENTRE_MM
 
 # pydobot's speed(velocity, acceleration) sets both the PTP ratio (%) and the Cartesian
 # velocity/acceleration (mm/s, mm/s^2) to the same number. Faster than SAFE_MAX_SPEED is opt-in.
@@ -48,6 +47,9 @@ TABLET_Z_RANGE = (-80.0, 0.0)
 # Safety cap for tilted-plane compensation: a tablet tilted steeper than this should be shimmed.
 MAX_TILT_DEG = 5.0
 _LEVEL_CENTRE_Z_TOL_MM = 0.5
+# Nominal tablet centre (matches bench.TABLET_CENTRE_MM); kept here so dobot.py stays
+# self-contained for jetson/dobot_service/sync_driver.py (which does not vendor bench.py).
+_DEFAULT_TABLET_CENTRE_MM: tuple[float, float] = (220.0, 0.0)
 APPROACH_GAP_MM = 3.0  # the test tap stops this far above the surface for a visual check
 
 # Dobot protocol ids that pydobot has no method for; dobot.py sends these packets itself.
@@ -151,6 +153,11 @@ class TabletSetup:
                         f"tablet plane z={centre_z:.2f} mm at centre ({cx:.1f}, {cy:.1f}) is "
                         f"outside [{low:g}, {high:g}]"
                     )
+                if abs(self.surface_z - centre_z) > _LEVEL_CENTRE_Z_TOL_MM:
+                    raise ValueError(
+                        f"tablet surface_z={self.surface_z:.2f} mm disagrees with plane "
+                        f"z={centre_z:.2f} mm at centre ({cx:.1f}, {cy:.1f})"
+                    )
 
     @property
     def tap_z(self) -> float:
@@ -189,12 +196,14 @@ class TabletSetup:
             or not (math.isfinite(x) and math.isfinite(y))
         ):
             raise WorkspaceError(f"tablet target ({x!r}, {y!r}) must be finite numbers (mm)")
+        if isinstance(slack_mm, bool) or not math.isfinite(slack_mm) or slack_mm < 0.0:
+            raise ValueError(f"slack_mm must be a finite number >= 0, got {slack_mm!r}")
         if self.plane is None:
             return self.surface_z
         a, b, c = self.plane
         z = a + b * x + c * y
         low, high = TABLET_Z_RANGE
-        margin = max(0.0, slack_mm) * math.hypot(b, c)
+        margin = slack_mm * math.hypot(b, c)
         if not (math.isfinite(z) and low - margin <= z <= high + margin):
             raise WorkspaceError(
                 f"tablet plane surface z={z:.2f} mm at ({x:.1f}, {y:.1f}) is outside "
@@ -279,17 +288,22 @@ class TabletSetup:
                         f"plane({cx:.1f}, {cy:.1f})={surface_z:.2f}"
                     )
         else:
-            raw_rec = data.get("recommended")
-            if isinstance(raw_rec, dict) and raw_rec.get("DOBOT_TABLET_Z") is not None:
-                surface_z = _finite_float(raw_rec["DOBOT_TABLET_Z"], "recommended.DOBOT_TABLET_Z")
-            else:
-                surface_z = a + b * TABLET_CENTRE_MM[0] + c * TABLET_CENTRE_MM[1]
+            cx, cy = _DEFAULT_TABLET_CENTRE_MM
+            surface_z = a + b * cx + c * cy
 
         rec_press: float | None = None
         raw_rec = data.get("recommended")
         if raw_rec is not None:
             if not isinstance(raw_rec, dict):
                 raise ValueError(f"level file {level_path} 'recommended' must be a JSON object")
+            if raw_rec.get("DOBOT_TABLET_Z") is not None:
+                recorded_z = _finite_float(raw_rec["DOBOT_TABLET_Z"], "recommended.DOBOT_TABLET_Z")
+                if abs(recorded_z - surface_z) > _LEVEL_CENTRE_Z_TOL_MM:
+                    ref_x, ref_y = centre_mm if centre_mm is not None else _DEFAULT_TABLET_CENTRE_MM
+                    raise ValueError(
+                        f"level file {level_path} recommended.DOBOT_TABLET_Z={recorded_z:.2f} "
+                        f"disagrees with plane({ref_x:.1f}, {ref_y:.1f})={surface_z:.2f}"
+                    )
             if raw_rec.get("DOBOT_PRESS_MM") is not None:
                 rec_press = _finite_float(raw_rec["DOBOT_PRESS_MM"], "recommended.DOBOT_PRESS_MM")
 
@@ -497,15 +511,23 @@ class DobotArm:
         """After a failed move: clear queued motion, wait until the arm is at rest, lift to hover.
 
         The port stays open, so a caller may try again (`run_tap_bench.py --tap-retries`). Raises
-        DobotError if the arm does not settle or cannot lift: then stop, do not retry.
+        DobotError if the arm does not settle, cannot lift, or rests outside the workspace: then
+        stop, do not retry.
         """
         if self.tablet is None:
             raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
         device = self._connected()
         device.halt()
         self._wait_until_still(self.move_timeout_s, "arm did not come to rest", self.settle_s)
-        self._lift_to_hover()
-        return self.pose()
+        try:
+            self._lift_to_hover()
+        except DobotError:
+            try:
+                device.halt()  # clear a timed-out recovery lift so it cannot run later
+            except Exception:
+                pass
+            raise
+        return self._start_pose()
 
     def approach(self, x: float, y: float, gap_mm: float = APPROACH_GAP_MM) -> Pose:
         """Stop `gap_mm` above the measured surface at (x, y), so a person can check DOBOT_TABLET_Z.
