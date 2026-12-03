@@ -75,6 +75,43 @@ opens: refocusing changes the lens model. C920 focus runs 0 (infinity) to 250 (~
 5; if the steps are roughly linear in dioptres, 40-70 cm is about 35-60, so 50 is a **guess** for
 ~50 cm. Use the `focus` step. Results live in `results/cameras/` (gitignored).
 
+## Cameras on the Jetson (Wendy)
+
+The C920s can also plug into the Jetson (WendyOS) instead of the laptop. The calibration still
+runs on the laptop: `src/benelux_hack/wendy_camera.py` streams each camera through the `wendy`
+CLI and hands `camera_calibrate.py` the same frames a local webcam would (`--cam wendy:0` instead
+of `--cam 1`). It only ever talks to `WENDY_DEVICE` from `.env`, passed explicitly as `--device`.
+
+1. Plug both C920s into the Jetson's USB ports (one per port, no hub).
+2. `python scripts/camera_calibrate.py list` (or `wendy device camera list --device <ours>`)
+   shows each camera with the spec to pass: `wendy:0`, `wendy:1`, or the stable form
+   `wendy:by-id:usb-046d_HD_Pro_Webcam_C920_<serial>-video-index0`, which survives re-plugging
+   and reboots. The JSON list has no id field, so `list` numbers cameras by their position;
+   check it against the ID column of `wendy device camera list` if in doubt.
+3. Use it like a webcam index: `camera_calibrate.py focus --cam wendy:0`, then `views`,
+   `intrinsics`, `pose`, and `locate --cams wendy:0,wendy:1` (or `CAMERAS=wendy:0,wendy:1` in
+   `.env`). Results go to `results/cameras/camwendy0_*`, apart from any laptop webcam's.
+
+**Focus.** Opening a camera runs
+`wendy device camera set-control <id> focus_automatic_continuous=0 focus_absolute=<focus>` on the
+Jetson (control names from `wendy device camera controls <id>`), with the same `--focus` /
+`CAMERA_FOCUS` rounding as a local C920. The value persists on the Jetson across reconnects and
+reboots; `wendy device camera set-control <id> --reset focus_automatic_continuous,focus_absolute`
+gives autofocus back.
+
+**Raw or encoded.** Wendy offers two streams. Raw (`--raw`) is uncompressed and best for sub-pixel
+corners, but Wendy caps one raw frame at 4 MiB - 64 KiB: 1920x1080 YUYV is 4.1 MB, so raw only
+works up to 1280x720 (and only when Wendy captures the camera raw rather than MJPEG). At 1080p the
+camera is therefore read as encoded video (H.264 or VP8) and decoded on the laptop by `ffmpeg`
+(must be on PATH). `WendyCamera` tries raw whenever the size could fit, falls back to encoded and
+says which one it got. Compression softens fine detail, so check the `intrinsics` RMS (< 0.5 px)
+and `pose` reprojection as usual; if they are worse than with the same camera on the laptop, plug
+it into the laptop for calibration.
+
+**Latency.** `read()` always returns the newest frame (older ones are dropped), and
+`WendyCamera.frame_time` is when it reached the laptop; Wendy's stream carries no capture time.
+Not measured on the real Jetson yet (it was offline when this was written): time a first run with `camera_calibrate.py focus --cam wendy:0` and note the fps here.
+
 ## From the screen to the arm
 
 `python scripts/run_tap_bench.py --tapper dobot --calibrate --yes` taps the 4 corners and fits the

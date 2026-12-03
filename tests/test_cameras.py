@@ -82,6 +82,41 @@ def test_camera_indices():
         cameras.camera_indices("left")
 
 
+def test_camera_indices_mix_local_and_jetson_cameras():
+    assert cameras.camera_indices("1, wendy:0,WENDY:2") == [1, "wendy:0", "wendy:2"]
+    stable = "wendy:by-id:usb-046d_HD_Pro_Webcam_C920_762B1F5F-video-index0"
+    assert cameras.camera_indices(stable) == [stable]
+    with pytest.raises(SystemExit):
+        cameras.camera_indices("wendy:")
+    cal = load_script("camera_calibrate")
+    assert cal.views_dir(1).name == "cam1_views"  # local paths unchanged
+    assert cal.pose_path("wendy:0").name == "camwendy0_pose.json"
+
+
+def test_open_camera_routes_wendy_specs(monkeypatch):
+    opened = []
+
+    class FakeWendy(cameras.WendyCamera):
+        def __init__(self, spec, width, height):
+            opened.append((spec, width, height))
+            self.mode, self.focus = "encoded", None
+
+        def set_focus(self, focus):
+            self.focus = focus
+            return focus
+
+        def read(self):
+            return True, np.zeros((1080, 1920, 3), np.uint8)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cameras, "WendyCamera", FakeWendy)
+    monkeypatch.setattr(cameras.cv2, "VideoCapture", None)  # must not open a local webcam
+    cap = cameras.open_camera("wendy:1", focus=52)
+    assert opened == [("wendy:1", 1920, 1080)] and cap.focus == 50
+
+
 def test_next_view_index_never_overwrites(tmp_path):
     cal = load_script("camera_calibrate")
     assert cal.next_view_index(tmp_path) == 0

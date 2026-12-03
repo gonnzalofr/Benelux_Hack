@@ -1,6 +1,8 @@
 """Open the Logitech C920 webcams with fixed focus, so a calibration stays valid.
 
 Camera indices come from `--cam` or CAMERAS in .env (e.g. `CAMERAS=1,2`), never from code.
+A spec `wendy:0` (or `wendy:<stable-id>`) is a C920 plugged into the Jetson instead, read
+through the wendy CLI (wendy_camera.py); plain integers are webcams on this laptop.
 Autofocus must be off: every refocus changes the focal length and breaks the calibration.
 
 C920 focus (CAP_PROP_FOCUS, DirectShow on Windows, V4L2 focus_absolute on Linux): 0..250 in
@@ -17,24 +19,47 @@ import sys
 import cv2
 
 from benelux_hack import config
+from benelux_hack.wendy_camera import WendyCamera, is_wendy_spec, parse_spec, spec_slug
 
 WIDTH, HEIGHT = 1920, 1080
 FPS = 30
 DEFAULT_FOCUS = 50  # a guess for 40-70 cm, see above; pick it with `camera_calibrate.py focus`
 WARMUP_FRAMES = 15  # ~0.5 s for exposure to settle
+WENDY_WARMUP_FRAMES = 5  # Jetson camera: already streaming, just let the lens settle
 
 
-def camera_indices(arg: str | None = None) -> list[int]:
+Camera = int | str  # a local webcam index, or a Jetson camera spec like "wendy:0"
+
+
+def parse_camera(part: str) -> Camera:
+    """`1` -> 1 (local webcam), `wendy:0` / `wendy:<stable-id>` -> that spec (Jetson)."""
+    part = part.strip()
+    if is_wendy_spec(part):
+        try:
+            return str(parse_spec(part))
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+    try:
+        return int(part)
+    except ValueError:
+        raise SystemExit(
+            f"Camera must be an integer like 1 or a Jetson camera like wendy:0, not {part!r}"
+        ) from None
+
+
+def camera_indices(arg: str | None = None) -> list[Camera]:
     raw = arg or config.get("CAMERAS")
     if not raw:
         raise SystemExit("No camera given: pass --cam 1 (or --cams 1,2) or set CAMERAS=1,2 in .env")
-    try:
-        indices = [int(part) for part in raw.split(",") if part.strip()]
-    except ValueError:
-        raise SystemExit(f"Camera indices must be integers like 1,2, not {raw!r}") from None
+    indices = [parse_camera(part) for part in raw.split(",") if part.strip()]
     if not indices:
-        raise SystemExit(f"No camera index in {raw!r}: use e.g. 1,2")
+        raise SystemExit(f"No camera index in {raw!r}: use e.g. 1,2 or wendy:0,wendy:1")
     return indices
+
+
+def camera_slug(cam: Camera) -> str:
+    """File-name-safe label: 1 -> "1" (unchanged result paths), "wendy:0" -> "wendy0"."""
+    return spec_slug(cam)
 
 
 def default_focus() -> int:
@@ -44,20 +69,53 @@ def default_focus() -> int:
 def set_focus(cap: cv2.VideoCapture, focus: int) -> int:
     """Autofocus off, focus fixed at `focus` rounded to the C920's step of 5; returns it."""
     focus = int(5 * round(focus / 5))
+    if isinstance(cap, WendyCamera):
+        return cap.set_focus(focus)
     cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
     cap.set(cv2.CAP_PROP_FOCUS, focus)
     return focus
 
 
+def check_resolution(index: Camera, frame, allow_resolution: bool) -> None:
+    h, w = frame.shape[:2]
+    if (w, h) != (WIDTH, HEIGHT):
+        message = (
+            f"Camera {index} gives {w}x{h}, not {WIDTH}x{HEIGHT}. Put each C920 on its own "
+            "USB port (not a shared hub), or pass --allow-resolution and calibrate at that "
+            "size."
+        )
+        if not allow_resolution:
+            raise SystemExit(message)
+        print(f"warning: {message}", file=sys.stderr)
+
+
+def open_wendy_camera(spec: str, focus: int, allow_resolution: bool) -> WendyCamera:
+    """A C920 on the Jetson: fixed focus (it persists on the Jetson), then 1080p video."""
+    cap = WendyCamera(spec, WIDTH, HEIGHT)
+    try:
+        focus = set_focus(cap, focus)
+        frame = None
+        for _ in range(WENDY_WARMUP_FRAMES):  # the lens moves after set-control
+            frame = grab(cap)
+        check_resolution(spec, frame, allow_resolution)
+        print(f"camera {spec}: {cap.mode} stream from the Jetson, focus {focus}", file=sys.stderr)
+    except BaseException:
+        cap.release()
+        raise
+    return cap
+
+
 def open_camera(
-    index: int, focus: int = DEFAULT_FOCUS, allow_resolution: bool = False
-) -> cv2.VideoCapture:
-    """1080p MJPG capture with autofocus off and a fixed focus.
+    index: Camera, focus: int = DEFAULT_FOCUS, allow_resolution: bool = False
+) -> cv2.VideoCapture | WendyCamera:
+    """1080p MJPG capture with autofocus off and a fixed focus; `wendy:N` is a Jetson camera.
 
     Exits if the camera does not deliver 1920x1080 (two C920s on one USB controller often fall
     back to 640x480, which no calibration made at 1080p fits) unless `allow_resolution`.
     Warns if the driver does not confirm autofocus off and the focus value.
     """
+    if is_wendy_spec(index):
+        return open_wendy_camera(str(index), focus, allow_resolution)
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
@@ -76,16 +134,7 @@ def open_camera(
                 frame = f
         if frame is None:
             raise SystemExit(f"Camera {index} opened but delivers no frames")
-        h, w = frame.shape[:2]
-        if (w, h) != (WIDTH, HEIGHT):
-            message = (
-                f"Camera {index} gives {w}x{h}, not {WIDTH}x{HEIGHT}. Put each C920 on its own "
-                "USB port (not a shared hub), or pass --allow-resolution and calibrate at that "
-                "size."
-            )
-            if not allow_resolution:
-                raise SystemExit(message)
-            print(f"warning: {message}", file=sys.stderr)
+        check_resolution(index, frame, allow_resolution)
         autofocus, got_focus = cap.get(cv2.CAP_PROP_AUTOFOCUS), cap.get(cv2.CAP_PROP_FOCUS)
         if autofocus != 0 or got_focus != focus:
             print(

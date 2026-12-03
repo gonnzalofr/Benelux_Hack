@@ -3,12 +3,14 @@
 Show the board on the tablet first: `python scripts/board_server.py`, open it on the tablet, tap
 for full screen (that writes results/board.json, the board's size). Then, per camera:
 
+    python scripts/camera_calibrate.py list                # cameras on the Jetson (wendy:N)
     python scripts/camera_calibrate.py focus --cam 1       # pick a fixed focus (+/-), Q quits
     python scripts/camera_calibrate.py views --cam 1       # live; SPACE saves a view, Q quits
     python scripts/camera_calibrate.py intrinsics --cam 1  # lens model from the saved views
     python scripts/camera_calibrate.py pose --cam 1        # where the camera is, tablet flat
     python scripts/camera_calibrate.py locate --cams 1,2   # live 3D position of marker 90
 
+`--cam` is a laptop webcam index (1) or a C920 on the Jetson (wendy:0), see docs/CAMERAS.md.
 Use the same --focus (or CAMERA_FOCUS in .env) for every step: focus changes the lens model.
 `views`: hold the tablet (board showing) at 10-15 different tilts and distances, including near
 the image corners. `pose`: put the tablet back flat where it stays, then run it; repeat whenever
@@ -38,6 +40,7 @@ from benelux_hack.board import (  # noqa: E402
 )
 from benelux_hack.cameras import (  # noqa: E402
     camera_indices,
+    camera_slug,
     default_focus,
     grab,
     open_camera,
@@ -57,6 +60,7 @@ from benelux_hack.vision import (  # noqa: E402
     sharpness,
     triangulate_robust,
 )
+from benelux_hack.wendy_camera import camera_rows, list_cameras  # noqa: E402
 
 RESULTS = config.REPO_ROOT / "results"
 BOARD_FILE = RESULTS / "board.json"
@@ -85,16 +89,16 @@ def load_spec(args, need_fullscreen: bool) -> BoardSpec:
     return spec_from_record(record)
 
 
-def views_dir(cam: int) -> Path:
-    return CAMERAS_DIR / f"cam{cam}_views"
+def views_dir(cam) -> Path:
+    return CAMERAS_DIR / f"cam{camera_slug(cam)}_views"
 
 
-def intrinsics_path(cam: int) -> Path:
-    return CAMERAS_DIR / f"cam{cam}_intrinsics.json"
+def intrinsics_path(cam) -> Path:
+    return CAMERAS_DIR / f"cam{camera_slug(cam)}_intrinsics.json"
 
 
-def pose_path(cam: int) -> Path:
-    return CAMERAS_DIR / f"cam{cam}_pose.json"
+def pose_path(cam) -> Path:
+    return CAMERAS_DIR / f"cam{camera_slug(cam)}_pose.json"
 
 
 def next_view_index(folder: Path) -> int:
@@ -228,13 +232,13 @@ def cmd_intrinsics(args, spec: BoardSpec) -> int:
     return 0
 
 
-def load_intrinsics(cam: int) -> Intrinsics:
+def load_intrinsics(cam) -> Intrinsics:
     if not intrinsics_path(cam).exists():
         raise SystemExit(f"No intrinsics for camera {cam}: run `views` and `intrinsics` first")
     return Intrinsics.load(intrinsics_path(cam))
 
 
-def load_pose(cam: int) -> CameraPose:
+def load_pose(cam) -> CameraPose:
     if not pose_path(cam).exists():
         raise SystemExit(f"No pose for camera {cam}: run `pose --cam {cam}` first")
     return CameraPose.load(pose_path(cam))
@@ -249,7 +253,8 @@ def cmd_pose(args, spec: BoardSpec) -> int:
     finally:
         cap.release()
     CAMERAS_DIR.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(CAMERAS_DIR / f"cam{cam}_pose.png"), frames[-1])  # to look at if it fails
+    last = CAMERAS_DIR / f"cam{camera_slug(cam)}_pose.png"
+    cv2.imwrite(str(last), frames[-1])  # to look at if it fails
     try:
         pose, spread, used = camera_pose_frames(frames, intr, spec)
     except ValueError as error:
@@ -340,11 +345,24 @@ def cmd_locate(args, spec: BoardSpec) -> int:
     return 0
 
 
+def cmd_list(args) -> int:
+    """The Jetson's cameras (WENDY_DEVICE) and the --cam spec for each."""
+    cameras = list_cameras(args.device)
+    if not cameras:
+        print("No cameras on the Jetson: plug the C920s into its USB ports, then run this again")
+        return 1
+    print(f"{'--cam':<10} {'or, surviving re-plugging':<62} camera")
+    for spec, stable, name in camera_rows(cameras):
+        print(f"{spec:<10} {stable:<62} {name}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=("focus", "views", "intrinsics", "pose", "locate"))
-    parser.add_argument("--cam", help="camera index for focus/views/intrinsics/pose (or CAMERAS)")
-    parser.add_argument("--cams", help="camera indices for locate, e.g. 1,2 (or CAMERAS)")
+    parser.add_argument("step", choices=("list", "focus", "views", "intrinsics", "pose", "locate"))
+    parser.add_argument("--cam", help="camera for focus/views/intrinsics/pose: 1 or wendy:0")
+    parser.add_argument("--cams", help="cameras for locate, e.g. 1,2 or wendy:0,wendy:1")
+    parser.add_argument("--device", help="list: Jetson host (default WENDY_DEVICE)")
     parser.add_argument(
         "--focus", type=int, default=default_focus(), help="fixed C920 focus, 0-250 (CAMERA_FOCUS)"
     )
@@ -367,6 +385,8 @@ def main() -> int:
         "--allow-windowed", action="store_true", help="accept a board that was not full screen"
     )
     args = parser.parse_args()
+    if args.step == "list":
+        return cmd_list(args)
     spec = load_spec(args, need_fullscreen=args.step in ("pose", "locate"))
     steps = {
         "focus": cmd_focus,
