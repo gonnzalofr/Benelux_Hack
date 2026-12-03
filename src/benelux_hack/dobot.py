@@ -39,9 +39,14 @@ UNCALIBRATED_Z_FLOOR = 0.0
 MAX_PRESS_MM = 5.0
 MIN_HOVER_MM = 5.0
 MAX_HOVER_MM = 60.0
+# Default workspace / tablet z floor (mm). Tall pen holders can sit lower than -80 mm; set
+# DOBOT_Z_MIN in .env to lower the floor within HARD_Z_MIN_RANGE without breaking defaults.
+DEFAULT_Z_MIN = -80.0
+DEFAULT_Z_MAX = 150.0
+HARD_Z_MIN_RANGE = (-140.0, -20.0)
 # A tablet lying on the table sits below z = 0 on the pen holder. A DOBOT_TABLET_Z outside this
 # range is a typo (a lost minus sign, cm instead of mm), not a measurement.
-TABLET_Z_RANGE = (-80.0, 0.0)
+TABLET_Z_RANGE = (DEFAULT_Z_MIN, 0.0)
 APPROACH_GAP_MM = 3.0  # the test tap stops this far above the surface for a visual check
 
 # Dobot protocol ids that pydobot has no method for; dobot.py sends these packets itself.
@@ -64,6 +69,27 @@ class Pose(NamedTuple):
     r: float
 
 
+def validate_z_min(value: float, source: str = "z_min") -> float:
+    """Validate a workspace / tablet z floor (mm) against HARD_Z_MIN_RANGE."""
+    if not math.isfinite(value):
+        raise ValueError(f"{source} {value} is not a finite number (mm)")
+    low, high = HARD_Z_MIN_RANGE
+    if not low <= value <= high:
+        raise ValueError(f"{source} {value:g} mm is outside [{low:g}, {high:g}]")
+    return value
+
+
+def dobot_z_min() -> float:
+    """Workspace / tablet z floor (mm) from DOBOT_Z_MIN, defaulting to DEFAULT_Z_MIN (-80).
+
+    Evaluated on demand (never at import time) so unit tests stay isolated from .env.
+    """
+    value = _env_float("DOBOT_Z_MIN")
+    if value is None:
+        return DEFAULT_Z_MIN
+    return validate_z_min(value, source="DOBOT_Z_MIN")
+
+
 @dataclass(frozen=True)
 class Workspace:
     """Box (mm) the stylus tip must stay in, plus a reach limit from the base axis.
@@ -74,11 +100,18 @@ class Workspace:
 
     x: tuple[float, float] = (150.0, 300.0)
     y: tuple[float, float] = (-150.0, 150.0)
-    z: tuple[float, float] = (-80.0, 150.0)
+    z: tuple[float, float] = (DEFAULT_Z_MIN, DEFAULT_Z_MAX)
     max_reach: float = 310.0
+
+    @classmethod
+    def from_env(cls) -> Workspace:
+        """Default workspace with its z floor from DOBOT_Z_MIN (default -80 mm)."""
+        return cls(z=(dobot_z_min(), DEFAULT_Z_MAX))
 
     def check(self, x: float, y: float, z: float, z_floor: float) -> None:
         """Raise WorkspaceError unless (x, y, z) is inside the box, above `z_floor` and in reach."""
+        if not math.isfinite(z_floor):
+            raise WorkspaceError(f"z_floor={z_floor} mm is not a finite number")
         z_range = (max(self.z[0], z_floor), self.z[1])
         for axis, value, (low, high) in (("x", x, self.x), ("y", y, self.y), ("z", z, z_range)):
             if not low <= value <= high:
@@ -95,15 +128,17 @@ class TabletSetup:
     surface_z: float
     press_mm: float = 1.0
     hover_mm: float = 15.0
+    z_min: float = DEFAULT_Z_MIN
 
     def __post_init__(self) -> None:
+        floor = validate_z_min(self.z_min, source="z_min")
         if not math.isfinite(self.surface_z):  # nan would pass every comparison below
             raise ValueError(f"tablet height {self.surface_z} is not a finite number (mm)")
-        low, high = TABLET_Z_RANGE
+        low, high = floor, TABLET_Z_RANGE[1]
         if not low <= self.surface_z <= high:
             raise ValueError(
                 f"tablet surface z {self.surface_z} mm is outside [{low:g}, {high:g}]: "
-                "re-measure DOBOT_TABLET_Z (docs/DOBOT.md)"
+                "re-measure DOBOT_TABLET_Z (or set DOBOT_Z_MIN, docs/DOBOT.md)"
             )
         if not 0.0 <= self.press_mm <= MAX_PRESS_MM:
             raise ValueError(f"press depth {self.press_mm} mm is outside [0, {MAX_PRESS_MM}]")
@@ -121,18 +156,20 @@ class TabletSetup:
         return self.surface_z + self.hover_mm
 
     @classmethod
-    def from_env(cls) -> TabletSetup | None:
-        """Read DOBOT_TABLET_Z (required for taps), DOBOT_PRESS_MM and DOBOT_HOVER_MM."""
+    def from_env(cls, *, z_min: float | None = None) -> TabletSetup | None:
+        """Read DOBOT_TABLET_Z (required for taps), DOBOT_PRESS_MM, DOBOT_HOVER_MM, DOBOT_Z_MIN."""
         surface = _env_float("DOBOT_TABLET_Z")
         if surface is None:
             return None
-        defaults = cls(surface_z=surface)
+        floor = dobot_z_min() if z_min is None else validate_z_min(z_min)
+        defaults = cls(surface_z=surface, z_min=floor)
         press = _env_float("DOBOT_PRESS_MM")
         hover = _env_float("DOBOT_HOVER_MM")
         return cls(
             surface_z=surface,
             press_mm=defaults.press_mm if press is None else press,
             hover_mm=defaults.hover_mm if hover is None else hover,
+            z_min=floor,
         )
 
 
@@ -190,9 +227,11 @@ class DobotArm:
 
     @classmethod
     def from_config(cls, **overrides: Any) -> DobotArm:
-        """Port from DOBOT_PORT and tablet height from DOBOT_TABLET_Z etc. (.env or env vars)."""
+        """Port from DOBOT_PORT, z floor from DOBOT_Z_MIN, tablet from DOBOT_TABLET_Z etc."""
         if "port" not in overrides:
             overrides["port"] = _require_port()
+        if "workspace" not in overrides:
+            overrides["workspace"] = Workspace.from_env()
         if "tablet" not in overrides:
             overrides["tablet"] = TabletSetup.from_env()
         return cls(**overrides)

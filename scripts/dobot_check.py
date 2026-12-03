@@ -21,6 +21,7 @@ from benelux_hack.dobot import (  # noqa: E402
     APPROACH_GAP_MM,
     DobotArm,
     TabletSetup,
+    Workspace,
     WorkspaceError,
     tap_waypoints,
 )
@@ -46,7 +47,7 @@ def main() -> int:
         # Reading the pose and homing need no tablet; they are how you re-measure it.
         print("Ignoring them for now. Re-measure the tablet and fix .env (docs/DOBOT.md).")
         tablet = None
-        arm = DobotArm.from_config(tablet=None, **port)
+        arm = DobotArm.from_config(tablet=None, workspace=Workspace(), **port)
 
     if args.home:
         print("Homing: the firmware moves every joint to its limit and back to the home pose.")
