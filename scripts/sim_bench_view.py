@@ -1422,7 +1422,15 @@ PAGE_HTML = """\
     }
   });
 
-  async function doReset(corrector) {
+  // Resets run one at a time, in the order they were asked for: two quick corrector changes
+  // can't finish out of order and leave the page on a different corrector than the server.
+  let resetChain = Promise.resolve();
+  function doReset(corrector) {
+    resetChain = resetChain.then(() => resetNow(corrector));
+    return resetChain;
+  }
+
+  async function resetNow(corrector) {
     running = false;
     clearTimeout(autoTimer);
     generation += 1;
