@@ -19,6 +19,7 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
 - [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
+- [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults and tablet calibration.
 - [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
 ## Layout
@@ -27,8 +28,9 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
   has `safe_robot()` (torque off on exit, error or Ctrl+C) and the conservative motion default.
   `arm.py` is the backend-neutral SO-101 interface; `sim.py` implements it in MuJoCo.
   `bench.py` is the tap bench core (tablet frame, correctors, trial log); `bench_sim.py` simulates it.
-- `scripts/`: command-line tools: `doctor.py`, and the simulation demos `sim_pick_place.py` and
-  `sim_tap_bench.py`.
+  `dobot.py` drives the Dobot Magician for the tap bench (`DobotArm.tap(x_mm, y_mm)`).
+- `scripts/`: command-line tools: `doctor.py`, `dobot_check.py` (Dobot pose; moves only with
+  `--yes`), and the simulation demos `sim_pick_place.py` and `sim_tap_bench.py`.
 - `app/`: Task B tablet test app (Flask server + one HTML page). Contract in `app/API.md`.
 - `tests/`: pytest, run in CI.
 
