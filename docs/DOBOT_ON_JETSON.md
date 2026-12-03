@@ -175,7 +175,8 @@ curl.exe http://127.0.0.1:8070/health
 curl.exe http://127.0.0.1:8070/pose
 ```
 
-Then run the bench exactly as before: `python scripts/run_tap_bench.py --tapper dobot --yes ...`.
+After measuring the tablet and running the approach check in [Measure the tablet](#measure-the-tablet)
+below, run the bench as before: `python scripts/run_tap_bench.py --tapper dobot --yes ...`.
 With `DOBOT_URL` set it prints `Dobot service at ...`, pre-checks calibration corners via
 `POST /check` when `--calibrate` is passed, and taps through the Jetson. The same `--yes` gate and
 warning apply.

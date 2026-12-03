@@ -852,13 +852,14 @@ function buildJetsonStation() {
   const fan = L(k.planOutline({ x: JETSON.x + JETSON.w / 2 - 5, y: JETSON.y + JETSON.d / 2 - 5, w: 10, d: 10, r: 5 }, top, P, 6), {
     tone: "mid",
   });
-  const led = D([at([JETSON.x + JETSON.w - 2.0, JETSON.y + JETSON.d - 1.8, top])], { size: 0.6, tone: "hi" });
+  const ledPt = at([JETSON.x + JETSON.w - 2.0, JETSON.y + JETSON.d - 1.8, top]);
+  const led = `<circle class="tb-led-green" cx="${ledPt[0].toFixed(1)}" cy="${ledPt[1].toFixed(1)}" r="0.85"/>`;
   addSlab("jetson", JETSON, 0, top, { tone: "mid" }, {
     steps: 4,
     bevel: 0.5,
     name: "jetson.body",
     owner: OWNER,
-    extra: L(fins.join(""), { tone: "faint" }) + fan + `<g class="tb-led-green">${led}</g>`,
+    extra: L(fins.join(""), { tone: "faint" }) + fan + led,
   });
 
   // USB ports on the back face at z = CABLE_Z: right C920, left C920, laptop link

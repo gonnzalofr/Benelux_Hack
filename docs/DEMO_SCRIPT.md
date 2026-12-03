@@ -20,7 +20,9 @@ Some steps use work that was still in open branches on Thursday evening. Before 
 | iPad red-dot centre mode | `danitrrga/ipad-centre-dot` | Guide the stylus over the middle of the glass by eye |
 | `tablet_probe.py --save-anchor` / `--anchor-file`, `DOBOT_Z_MIN` | `danitrrga/tablet-probe-anchor-zmin` | `tablet_probe.py --start-z <z>` probes around `(220, 0)`; only safe if the iPad sits there and the glass is above `-80` mm |
 | `run_tap_bench.py --vlm`, `--tap-retries`, `--level-file` | `danitrrga/demo-vlm-resilience` | Leave those flags out: no VLM, no retry, flat tablet height from `.env` |
-| `NeuralCorrector` (sim ablation only) | PR #52 | Don't mention it |
+
+(`NeuralCorrector`, PR #52, is already merged on `main` as a simulation ablation; still skip it in
+the pitch unless overnight GPU training produced a real benchmark.)
 
 ## Bringup runbook, 08:30–12:30
 
@@ -46,13 +48,14 @@ python app/server.py                             # terminal 1, leave running
 python scripts/live_chart.py --open              # terminal 2, http://127.0.0.1:8050/
 ```
 
-On the iPad: open `http://LAPTOP-IP:5000/`, tap once by hand for full screen (that tap must come
+On the iPad: open `http://LAPTOP-IP:5000/` (or `APP_PORT` from `.env`), tap once by hand for full screen (that tap must come
 before the robot's first one), then turn on Guided Access, Auto-Lock Never and the rotation lock.
 Use a phone hotspot if `WLAN-PUB` drops. `python scripts/ipad_screen.py` prints what the iPad shows.
 
 ### 2. Centre anchor and 5-point bed levelling (08:45)
 
-1. Put the iPad in red-dot centre mode (one red dot at the screen centre).
+1. Put the iPad in red-dot centre mode (`python scripts/ipad_screen.py centre`; one red dot at the
+   screen centre).
 2. Hold the unlock button, guide the stylus just above the dot (not touching), release, and save
    the anchor. Read-only, nothing moves:
 
@@ -74,7 +77,8 @@ Use a phone hotspot if `WLAN-PUB` drops. `python scripts/ipad_screen.py` prints 
 
    ```powershell
    python scripts/ipad_screen.py app
-   python scripts/dobot_check.py --tap <cx> <cy> --yes   # stops 3 mm above the glass, asks first
+   python scripts/dobot_check.py --tap <cx> <cy>          # plan only; nothing moves
+   python scripts/dobot_check.py --tap <cx> <cy> --yes    # stops 3 mm above the glass, asks first
    ```
 
 ### 3. 40-tap calibration run and noise fit (09:30)
@@ -150,8 +154,10 @@ Only once steps 1–4 pass. Neither is needed for the demo.
   time, so stop the viewer before `camera_calibrate.py` or `camera_latency.py`:
 
   ```powershell
-  python scripts/camera_view.py --cams wendy:0,wendy:2 --device wendyos-hackathon-device-5.local --size 1280x720 --open
+  python scripts/camera_view.py --cams wendy:0,wendy:2 --device wendyos-hackathon-device-5.local --size 1280x720 --port 8080 --open
   ```
+
+  Use `--port 8080` so the camera viewer does not collide with the VLM tunnel's default port `8090`.
 
 - **Dobot through the Jetson** ([DOBOT_ON_JETSON.md](DOBOT_ON_JETSON.md)) stays off for the demo
   unless a full tap run through it passed this morning. The laptop-connected arm is the default.
@@ -179,7 +185,7 @@ full screen (F11) on the big screen, iPad and arm in view.
 | Time | Say | Do / show |
 |---|---|---|
 | 0:00–0:25 **Hook** | "Robots lose accuracy: wear, a knocked mount, heat. Re-calibrating needs an expert and expensive tools. Our Dobot grades and fixes its own accuracy with an ordinary tablet, live." | Point at the arm tapping, then the iPad showing the object and its grab point. |
-| 0:25–0:55 **What the AI does** | "The touchscreen measures each tap's error in millimetres, so no human labels anything. After every tap, an online adaptive corrector, recursive least squares on an affine model, updates the arm's aim. A vision-language model, Qwen2.5-VL-3B on a cloud L4, can predict where to grab each object. We also trained a neural in-context corrector overnight on the GPU and compared it against the classic one: so far that comparison is in simulation only, so the arm runs the classic corrector." | Chart: the error dropping under the green 1 mm line. Skip the Qwen sentence if `--vlm` is off today, and the neural sentence if PR #52 isn't merged. |
+| 0:25–0:55 **What the AI does** | "The touchscreen measures each tap's error in millimetres, so no human labels anything. After every tap, an online adaptive corrector, recursive least squares on an affine model, updates the arm's aim. A vision-language model, Qwen2.5-VL-3B on a cloud L4, can predict where to grab each object. We also trained a neural in-context corrector overnight on the GPU and compared it against the classic one: so far that comparison is in simulation only, so the arm runs the classic corrector." | Chart: the error dropping under the green 1 mm line. Skip the Qwen sentence if `--vlm` is off today, and the neural sentence unless overnight GPU training produced a benchmark. |
 | 0:55–1:30 **Live bump** | "Take this ruler and push the far edge of the tablet a few millimetres when I say now. ... The error jumps, the corrector sees it, resets and re-learns. Back under 1 mm in N taps." | Hand the judge the ruler; no hands near the iPad. Operator's hand on Ctrl+C. Say "now" just after the stylus lifts (step 4). Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. |
 | 1:30–2:00 **Safety, engineering, build in public** | "Every move is checked against a workspace box and a z floor; Ctrl+C halts and lifts; corrections are clamped and stray touches ignored. The arm probes the glass height itself, like a 3D-printer bed level. Every run goes to a public Hugging Face dataset, and we posted the real numbers." | Show the HF dataset page or the post on a phone. |
 
