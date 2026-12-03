@@ -19,11 +19,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config  # noqa: E402
-from benelux_hack.board import DICTIONARY, BoardSpec, ppi_to_mm_per_px  # noqa: E402
+from benelux_hack.board import BoardSpec, ppi_to_mm_per_px  # noqa: E402
+from benelux_hack.vision import board_image  # noqa: E402
 
 SPEC_FILE = config.REPO_ROOT / "results" / "board.json"
 DEFAULT_PORT = 8060
@@ -54,14 +54,8 @@ show();
 
 
 def board_png(spec: BoardSpec) -> bytes:
-    """The full-viewport image: white, with the board at spec.origin_px."""
-    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, DICTIONARY))
-    board = cv2.aruco.CharucoBoard(spec.squares, spec.square_mm, spec.marker_mm, dictionary)
-    drawn = board.generateImage(spec.board_px, marginSize=0, borderBits=1)
-    canvas = np.full((spec.screen_px[1], spec.screen_px[0]), 255, np.uint8)
-    x, y = spec.origin_px
-    canvas[y : y + drawn.shape[0], x : x + drawn.shape[1]] = drawn
-    ok, png = cv2.imencode(".png", canvas)
+    """The full-viewport image the tablet shows (white, board at spec.origin_px)."""
+    ok, png = cv2.imencode(".png", board_image(spec))
     if not ok:
         raise RuntimeError("could not encode the board image")
     return png.tobytes()

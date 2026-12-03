@@ -20,6 +20,7 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
 - [Dobot Magician](docs/DOBOT.md): the tap-bench arm driver, safety defaults and tablet calibration.
+- [Cameras](docs/CAMERAS.md): the two-camera layout, calibration on the tablet and locating objects.
 - [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
 ## Layout
