@@ -47,6 +47,10 @@ than 2 cm. Closing the viewer or Ctrl+C returns the arm to rest.
 
 ## Next
 
+> **Status (Thu 3 Dec):** the Day 2 live demo switched to the Dobot Magician tap bench
+> ([PROJECT_PLAN.md](PROJECT_PLAN.md), [DOBOT.md](DOBOT.md)), so the SO-101 items below are paused
+> as stretch goals.
+
 - Perception against the sim: find the box in `render("overhead")` and map pixels to table x, y.
   On the real arm this becomes the camera-to-table calibration.
 - Real-arm backend for Day 2: an `Arm` built on LeRobot's SO-101 follower. LeRobot reports joints

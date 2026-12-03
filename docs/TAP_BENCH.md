@@ -121,6 +121,7 @@ Swap the simulated tap for the real one; the rest stays:
 
 ```python
 frame = calibrate(tap_px, guess_frame)  # tap_px(mm) moves the arm, returns the touch px
+w, h = frame.size_px
 corrector = MapCorrector(
     AffineCorrector(centre=frame.to_mm((w / 2, h / 2))), ResidualMap(*frame.bounds_mm())
 )
@@ -146,7 +147,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --yes   #
 Each trial: `POST /api/next` gives a target (normalised) -> mm -> `corrector.command` -> tap ->
 the touch is saved by the app -> `GET /api/taps?since=` reads it back -> mm -> `corrector.update` ->
 one row in `results/trials.csv`. Its `trial_id` is the app's, so it joins `results/taps.csv` (the
-app's log, in normalised units) row for row.
+app's log, in normalised units) on `trial_id`.
 
 - `--tapper sim`: `SimTablet` decides where the stylus lands and the script POSTs that touch to
   `/api/tap` exactly as the page does, so the server, its CSV and the loop all run for real.
@@ -178,7 +179,8 @@ pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever un
   1920 x 1200, 218 x 136 mm screen centred 220 mm in front of the base, top edge away from the arm)
   so the corner taps land on the screen; `--calibrate` then fits the real pose.
 
-Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app (mean error in mm):
+Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app with `--corrector
+none` and `affine` (the default is now `map`; mean error in mm):
 
 | corrector | first 10 | 10 before bump | bump peak | last 10 |
 |---|---|---|---|---|
