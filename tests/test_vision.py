@@ -297,3 +297,66 @@ def test_triangulate_robust_refuses_two_cameras_that_disagree():
     obs[1] = (INTR, RIGHT, obs[1][2] + [200, 150])
     with pytest.raises(ValueError, match="disagree"):
         v.triangulate_robust(obs, max_reproj_px=10)
+
+
+def test_triangulate_rejects_nan_without_bypass(monkeypatch):
+    # If the final Gauss-Newton step (iteration 5 of 5) produces NaN, `(R @ X + t)[2] <= 1.0`
+    # evaluates to False (NaN bypass) and triangulate() silently returns [nan, nan, nan]!
+    p = CENTRE + [40, -20, -30]
+    obs = [(INTR, pose, v.project(INTR, pose, p)[0]) for pose in (LEFT, RIGHT)]
+    real_lstsq = v.np.linalg.lstsq
+    calls = 0
+
+    def lstsq_nan_on_last(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls < 5:
+            return (np.array([1e-3, 0.0, 0.0]),)  # stay above 1e-6 so all 5 iterations run
+        return (np.array([np.nan, np.nan, np.nan]),)
+
+    monkeypatch.setattr(v.np.linalg, "lstsq", lstsq_nan_on_last)
+    with pytest.raises(ValueError):
+        v.triangulate(obs)
+    assert real_lstsq is not None
+
+
+def test_detect_marker_guards_degenerate_parallel_diagonals(monkeypatch):
+    class FakeDetector:
+        def __init__(self, _dict):
+            pass
+
+        def detectMarkers(self, _gray):  # noqa: N802
+            collinear = np.array([[[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]]]])
+            return [collinear], np.array([[93]]), None
+
+    monkeypatch.setattr(v.cv2.aruco, "ArucoDetector", FakeDetector)
+    assert v.detect_marker(np.zeros((64, 64), np.uint8), 93) is None
+
+
+def test_missing_aruco_or_charuco_detector_raises_clear_error(monkeypatch):
+    monkeypatch.setattr(v.cv2, "aruco", None)
+    with pytest.raises(RuntimeError, match="cv2.aruco"):
+        v.charuco_board(SPEC)
+
+    class OldAruco:
+        DICT_5X5_100 = 0
+
+        @staticmethod
+        def getPredefinedDictionary(_id):  # noqa: N802
+            return object()
+
+    monkeypatch.setattr(v.cv2, "aruco", OldAruco)
+    with pytest.raises(RuntimeError, match="CharucoDetector"):
+        v.detect(np.zeros((64, 64), np.uint8), SPEC)
+
+
+def test_intrinsics_focus_round_trip(tmp_path):
+    intr = v.Intrinsics(K_TRUE, np.zeros(5), 0.12, (1920, 1080), 8, focus=45)
+    path = tmp_path / "cam1_intrinsics.json"
+    intr.save(path)
+    back = v.Intrinsics.load(path)
+    assert back.focus == 45
+    # Legacy files without "focus" load with focus=None.
+    legacy = intr.to_dict()
+    legacy.pop("focus", None)
+    assert v.Intrinsics.from_dict(legacy).focus is None

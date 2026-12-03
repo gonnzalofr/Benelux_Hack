@@ -22,7 +22,9 @@ Coordinates are the Dobot's own frame in millimetres: x forward from the base, y
 2. **Find the port.** Power the arm on, plug in USB, then look in Device Manager > Ports (COM & LPT),
    or run `python -m serial.tools.list_ports -v`. Close DobotStudio first: only one program can
    hold the port.
-3. **Library**, inside the venv: `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
+3. **Library**, inside your Python environment (`conda activate lerobot` or your `.venv`):
+   `pip install "pyserial>=3.5"` (already installed with LeRobot, required in a Dobot-only `.venv`),
+   then `pip install --no-deps pydobot`. `--no-deps` matters: pydobot
    pins `pyserial==3.4`, LeRobot needs `pyserial>=3.5`, and pydobot works with 3.5.
 4. **`.env`:** set `DOBOT_PORT=COMx` (see `.env.example`). The code never guesses a port.
 5. **Check it:** `python scripts/dobot_check.py` connects, prints the pose and disconnects.
@@ -77,7 +79,8 @@ you to home the arm or move it by hand into the box.
 
 ## Measure the tablet height (tap z)
 
-The tap z is never guessed: you measure it on the real setup, after homing.
+The tap z is never guessed: you measure it on the real setup, after homing. The probe
+([below](#level-the-tablet-probe)) does this for you; the steps here are the manual fallback.
 
 1. Lay the tablet flat and fix it (tape), inside the workspace box.
 2. Hold the **unlock button** on the forearm, guide the stylus down by hand until it just touches
@@ -105,12 +108,138 @@ The tap z is never guessed: you measure it on the real setup, after homing.
 Measure again after re-homing, after the tablet or arm moves, and after changing the end-effector
 settings in DobotStudio (they change what point the pose refers to).
 
+## Level the tablet (probe)
+
+`scripts/tablet_probe.py` finds the glass height with the arm itself, like a 3D printer's
+bed-levelling probe, so you no longer guide the stylus onto the glass by hand at every corner. The
+stylus (Apple Pencil or a grounded capacitive stylus) has an unknown length, so the glass height is
+unknown, and `z = 0` is **not** guaranteed to be above the glass: never guess it.
+
+**How it works.** At 5 points (the centre first, then the 4 screen corners inset 25 mm, from the
+iPad frame guess; `--points X,Y ...` and `--inset` change them) the stylus goes over the point at
+`--start-z` + 10 mm, then steps down from `--start-z` in 0.5 mm steps, waiting 0.3 s after each.
+Each pass starts a trial in the tablet app (`POST /api/next`), and the page's touch for that trial
+(`POST /api/tap`) is the contact sensor. On the first touch the stylus lifts straight back to
+`--start-z`, then a fine pass from 1 mm above that height steps down 0.1 mm at a time. The contact
+z is the first step that registered. A least-squares plane through the 5 contacts gives the tilt,
+the per-point residuals and the glass height at the centre, which is the recommended
+`DOBOT_TABLET_Z`. It saves `results/tablet_level.json` and prints the `.env` lines, with
+`DOBOT_PRESS_MM=0.5`: the probe found the exact contact, so taps need not press deeper. A tilt
+above 1 deg or a residual above 0.3 mm prints a warning: shim the tablet flat and probe again.
+
+**Hard limits** (`src/benelux_hack/tablet_probe.py`):
+
+- the stylus never goes more than `--max-travel` (default 8 mm, capped at 15) below `--start-z`,
+  and never below -80 mm. On the local arm the driver itself is given that floor
+  (a `TabletSetup` whose surface is the probe floor, no press), so it refuses anything lower too;
+- every point is checked against the workspace box at every height before anything moves;
+- the run aborts, lifts the stylus and stops the arm on: no touch within the travel; a touch
+  already at the first height of a pass (the glass is higher than `--start-z` says); a touch for
+  any other trial or server run (someone else is touching the screen or using the app); a touch
+  more than 15 mm from the probe point by the iPad frame guess (`--no-place-check` turns this off
+  if the iPad is deliberately elsewhere); any arm or app error or timeout;
+- Ctrl+C halts the arm, lifts it to the travel height and closes the port (the driver's stop path);
+- slow: 10 mm/s on the local arm, and a move counts as arrived within 0.3 mm (not 1 mm).
+
+Before the arm moves, the script asks you to tap the page once with a finger (full screen), then
+to touch it once more: that proves the app sees touches for the probe's trials. If the stylus
+itself does not register (not grounded, Pencil not paired), the probe can only find out by
+reaching the floor, which is why the first run uses a short travel.
+
+**Safe first use.** Home the arm, iPad taped flat in place, `python app/server.py` running, the
+page open on the iPad with finger mode off.
+
+1. Measure `--start-z` by hand: hold the unlock button, lower the stylus over the **centre** of
+   the screen to about **5 mm above the glass** (not touching), release, run
+   `python scripts/dobot_check.py` and note `z`. Check the corners are not higher: move the
+   stylus over each corner at that height by hand; it must not touch anywhere.
+2. Read the plan (nothing moves): `python scripts/tablet_probe.py --start-z <z>`.
+3. First run with a short travel, a hand on the power switch at the back of the base:
+   `python scripts/tablet_probe.py --start-z <z> --max-travel 6 --yes`. With the stylus 5 mm
+   above the glass it can press at most 1 mm past the glass even if no touch ever registers.
+   Watch the first descent; switch off if the stylus bends or the tablet moves.
+4. Set the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env` and check one tap:
+   `python scripts/dobot_check.py --tap 220 0 --yes`.
+
+Later runs on the same setup can leave out `--start-z`: it is then the highest saved contact
+plus 5 mm. Measure it again whenever the stylus moves in its holder or the tablet is re-taped.
+
+**Manual mode (paper test).** `--manual` steps down only when you press Enter (`f` for a 0.1 mm
+step), shows z, and records the height when you type `t` (the pencil just touches, or the app
+shows the touch, which also ends the step by itself). `q` aborts. The same floor applies.
+`--manual --no-app` works without the app, by eye.
+
+**With the Dobot on the Jetson** (`DOBOT_URL`, PR #46) the same script drives `RemoteDobotArm`.
+The service applies its own floor (its `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM`): it must allow z
+down to the probe floor the plan prints, or the probe stops with a workspace error.
+
+## Arm-only test (no tablet)
+
+`scripts/dobot_grid_test.py` tests the arm alone: no iPad, no app, no cameras. Home the arm first
+(`python scripts/dobot_check.py --home --yes`). Like `dobot_check.py`, the script prints exactly
+what will move (mode, every grid point in mm, heights, speed) and moves nothing without `--yes`. It
+uses the driver's slow default speed, checks every target against the workspace before connecting,
+and refuses to start if the arm's reported pose is outside the workspace box (it checks the reported
+pose, not a firmware homed flag). Ctrl+C halts the arm, lifts to hover when `DOBOT_TABLET_Z` is
+set, and closes the port; the CSV keeps every move logged until then.
+
+Default grid: 4 x 3 points over x 180 to 260 mm and y -60 to 60 mm. P1 is the corner nearest the
+base on the right (lowest x, lowest y); numbering runs along x, then along y. Change it with
+`--x MIN MAX --y MIN MAX --nx N --ny N`. Each round visits every point once in shuffled order
+(`--seed`, default 0).
+
+### Hover mode: repeatability and timing
+
+```bash
+python scripts/dobot_grid_test.py              # prints the plan; nothing moves
+python scripts/dobot_grid_test.py --yes        # 12 points x 3 rounds at z = 30 mm
+python scripts/dobot_grid_test.py --yes --z 50 --rounds 5
+```
+
+Nothing touches the table: every move is at `--z` (default 30 mm, never below 0 mm — or the tablet
+hover height `DOBOT_TABLET_Z + DOBOT_HOVER_MM` when `DOBOT_TABLET_Z` is set). If the arm starts
+below `--z`, it lifts straight up first before moving sideways.
+For each move it logs the commanded point, the pose the Dobot reports after arriving (it waits
+`--settle` 0.5 s first, because `move_to` returns once within 1 mm), the difference and the move
+time to `results/dobot_grid.csv` (gitignored; each run overwrites it, use `--out` to keep one).
+The summary gives per-point repeatability (largest distance of a reported pose from that point's
+mean), mean and max |reported - commanded|, mean and max move time, and failed moves (timeouts).
+
+**The reported pose is the arm's own encoder estimate**, not where the tool really is. Hover mode
+measures repeatability and timing, **not real accuracy**: a belt that slips or a mis-set
+end-effector offset looks perfect here.
+
+### Draw mode: real accuracy on paper
+
+```bash
+python scripts/dobot_grid_test.py --draw        # prints the plan; nothing moves
+python scripts/dobot_grid_test.py --draw --yes  # cross at P1, then one dot per grid point
+```
+
+1. Put a pen in the holder and tape a sheet of paper (A4 landscape covers the default grid) flat on
+   the table in front of the arm.
+2. Measure the paper height like the tablet ([above](#measure-the-tablet-height-tap-z)): pen tip
+   just touching the paper, `python scripts/dobot_check.py`, note `z`, and set
+   `DOBOT_TABLET_Z` in `.env`. Draw mode refuses to run without it. `DOBOT_PRESS_MM` (default
+   1 mm) is how far the pen is pushed into the paper.
+3. With `--yes` the pen first stops 3 mm above the paper at P1 and asks. Answer `y` only if it
+   hangs just above the paper. It then draws a cross around P1, with a gap in the middle so P1's
+   dot stays visible and a longer arm pointing to +x (away from the base), and puts one dot per
+   point (`--rounds 3` puts three dots on each point to show repeatability on paper too).
+4. Measure. The arm's base is not on the paper, so measure **relative to P1** (the cross centre):
+   - along each row, dot spacing in x (default 26.7 mm); along each column, spacing in y (60 mm);
+   - the diagonals P1-P12 and P4-P9 (equal if the grid is square, 144.2 mm by default);
+   - or photograph the sheet straight from above with a ruler in the picture and read every dot's
+     (dx, dy) from P1 off the photo; the plan prints the expected (dx, dy) for every point.
+   The difference between measured and expected positions is the arm's real accuracy (scale and
+   squareness errors). The size of a cluster of repeated dots is its real repeatability.
+
 ## What pydobot (1.3.2) does and does not do
 
 - `Dobot(port, verbose=False)` (which `dobot.py` does not call, see below) opens the port at
-  115200 baud, starts and clears the command queue,
-  sets its own **fast** speed defaults and reads the pose. It sends no motion command;
-  `DobotArm` lowers the speed straight after.
+  115200 baud, starts and clears the command queue, sets its own **fast** speed defaults and reads
+  the pose. It sends no motion command, though `DobotArm` bypasses it (see startup order below) so
+  slow speeds are set before the queue starts.
 - `move_to(x, y, z, r, wait=False)` queues a straight-line (MOVL) move. Its `wait=True` polls with
   no timeout, so an alarm would hang forever; `DobotArm` polls the pose with a timeout instead.
 - `pose()` returns `(x, y, z, r, j1, j2, j3, j4)`; `speed(velocity=100., acceleration=100.)`;

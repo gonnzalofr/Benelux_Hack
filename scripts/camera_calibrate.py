@@ -1,7 +1,10 @@
 """Calibrate the C920 cameras against the board on the tablet, then locate a marked object.
 
-Show the board on the tablet first: `python scripts/board_server.py`, open it on the tablet, tap
-for full screen (that writes results/board.json, the board's size). Then, per camera:
+The tablet shows the board through the app's one URL: run `python app/server.py`, open
+http://LAPTOP-IP:5000/ on the tablet once and tap it for full screen. `focus`, `views` and `pose`
+switch it to the board themselves (that writes results/board.json, the board's size) and back to
+the tap app at the end; without the app server they warn and use the board already showing
+(`python scripts/board_server.py` still works). Then, per camera:
 
     python scripts/camera_calibrate.py list                # cameras on the Jetson (wendy:N)
     python scripts/camera_calibrate.py focus --cam 1       # pick a fixed focus (+/-), Q quits
@@ -23,6 +26,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -43,9 +47,11 @@ from benelux_hack.cameras import (  # noqa: E402
     camera_slug,
     default_focus,
     grab,
+    normalize_focus,
     open_camera,
     set_focus,
 )
+from benelux_hack.screen import try_set_screen  # noqa: E402
 from benelux_hack.vision import (  # noqa: E402
     OBJECT_MARKER_IDS,
     CameraPose,
@@ -73,20 +79,68 @@ VIEW_RE = re.compile(r"view_(\d+)\.png$")
 def load_board() -> dict:
     if not BOARD_FILE.exists():
         raise SystemExit(
-            "No results/board.json: run scripts/board_server.py, open it on the tablet and tap it"
+            "No results/board.json: open http://LAPTOP-IP:5000/ on the tablet (python "
+            "app/server.py), tap it once, then run this again (or use scripts/board_server.py)"
         )
     return json.loads(BOARD_FILE.read_text())
 
 
-def load_spec(args, need_fullscreen: bool) -> BoardSpec:
-    """The board's spec; pose and locate refuse a board that was not full screen."""
+def load_board_spec(args, need_fullscreen: bool) -> tuple[BoardSpec, dict]:
+    """The board's validated spec and raw record; pose/locate refuse a non-fullscreen board."""
     record = load_board()
     problem = viewport_problem(record)
     if problem:
         if need_fullscreen and not args.allow_windowed:
             raise SystemExit(f"{problem}. (--allow-windowed overrides this.)")
         print(f"warning: {problem}", file=sys.stderr)
-    return spec_from_record(record)
+    return spec_from_record(record), record
+
+
+def load_spec(args, need_fullscreen: bool) -> BoardSpec:
+    """The board's spec; pose and locate refuse a board that was not full screen."""
+    return load_board_spec(args, need_fullscreen)[0]
+
+
+# Steps that need the board on the tablet: they switch the app's screen to it and back.
+BOARD_STEPS = ("focus", "views", "pose")
+
+
+def wait_for_board_file(before: float, timeout: float = 3.0) -> None:
+    """Wait for the tablet page to write a fresh results/board.json."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if BOARD_FILE.exists() and BOARD_FILE.stat().st_mtime > before:
+            return
+        time.sleep(0.1)
+    print(
+        "warning: the tablet did not save results/board.json: tap the page once (full screen) "
+        "so it knows it is the tablet; using the board.json already there",
+        file=sys.stderr,
+    )
+
+
+def show_board_on_tablet(timeout: float = 3.0) -> bool:
+    """Switch the tablet to the board and wait for the page to save results/board.json."""
+    before = BOARD_FILE.stat().st_mtime if BOARD_FILE.exists() else 0.0
+    if not try_set_screen("board"):
+        return False
+    wait_for_board_file(before, timeout)
+    return True
+
+
+def resolve_focus(args, intr: Intrinsics | None = None) -> int:
+    """Pick focus: explicit --focus, else the camera's saved Intrinsics.focus, else default."""
+    if getattr(args, "focus", None) is not None:
+        focus = normalize_focus(args.focus)
+        if intr is not None and intr.focus is not None and focus != intr.focus:
+            print(
+                f"warning: --focus {focus} differs from calibrated focus {intr.focus}",
+                file=sys.stderr,
+            )
+        return focus
+    if intr is not None and intr.focus is not None:
+        return normalize_focus(intr.focus)
+    return normalize_focus(default_focus())
 
 
 def views_dir(cam) -> Path:
@@ -137,10 +191,27 @@ def board_sharpness(frame, px: np.ndarray) -> float:
     return sharpness(frame)
 
 
+def parse_focus_values(raw: str) -> list[int]:
+    try:
+        values = sorted({normalize_focus(int(v)) for v in raw.split(",") if v.strip()})
+    except ValueError as error:
+        raise SystemExit(f"--values must be comma-separated integers: {error}") from None
+    if not values:
+        raise SystemExit("--values must contain at least one focus value")
+    return values
+
+
+def _open_cam(cam, focus: int, args):
+    allow_af = bool(getattr(args, "allow_autofocus", False))
+    if allow_af:
+        return open_camera(cam, focus, args.allow_resolution, allow_autofocus=True)
+    return open_camera(cam, focus, args.allow_resolution)
+
+
 def cmd_focus(args, spec: BoardSpec) -> int:
+    values = parse_focus_values(args.values)
     cam = camera_indices(args.cam)[0]
-    values = sorted({int(v) for v in args.values.split(",") if v.strip()})
-    cap = open_camera(cam, values[0], args.allow_resolution)
+    cap = _open_cam(cam, values[0], args)
     name = f"camera {cam} focus"
     try:
         scores = []
@@ -179,8 +250,9 @@ def cmd_focus(args, spec: BoardSpec) -> int:
     return 0
 
 
-def cmd_views(args, spec: BoardSpec) -> int:
+def cmd_views(args, spec: BoardSpec, board_record: dict | None = None) -> int:
     cam = camera_indices(args.cam)[0]
+    focus = resolve_focus(args)
     out = views_dir(cam)
     out.mkdir(parents=True, exist_ok=True)
     board_copy = out / "board.json"  # the board these views show; intrinsics uses it
@@ -189,10 +261,12 @@ def cmd_views(args, spec: BoardSpec) -> int:
             f"The views in {out} show a different board than results/board.json now: "
             "move them away (or restore that board) before adding views"
         )
-    board_copy.write_text(BOARD_FILE.read_text())
+    record_to_save = dict(board_record) if board_record is not None else load_board()
+    record_to_save["camera_focus"] = focus
     index = next_view_index(out)
     saved = 0
-    cap = open_camera(cam, args.focus, args.allow_resolution)
+    board_written = False
+    cap = _open_cam(cam, focus, args)
     try:
         while True:
             frame = grab(cap)
@@ -200,6 +274,9 @@ def cmd_views(args, spec: BoardSpec) -> int:
             lines = [f"corners {len(ids)}", f"saved {saved}  SPACE save, Q quit"]
             key = show(f"camera {cam}", frame, lines, px)
             if key == ord(" ") and len(ids) >= 8:
+                if not board_written:
+                    board_copy.write_text(json.dumps(record_to_save, indent=2), encoding="utf-8")
+                    board_written = True
                 cv2.imwrite(str(out / f"view_{index:02d}.png"), frame)
                 index += 1
                 saved += 1
@@ -216,17 +293,27 @@ def cmd_intrinsics(args, spec: BoardSpec) -> int:
     cam = camera_indices(args.cam)[0]
     folder = views_dir(cam)
     board_copy = folder / "board.json"
+    saved_focus: int | None = None
     if board_copy.exists():
-        spec = spec_from_record(json.loads(board_copy.read_text()))  # the board in the views
+        saved_record = json.loads(board_copy.read_text(encoding="utf-8"))
+        spec = spec_from_record(saved_record)  # the board in the views
+        if saved_record.get("camera_focus") is not None:
+            saved_focus = normalize_focus(int(saved_record["camera_focus"]))
     paths = sorted(folder.glob("view_*.png"))
     if len(paths) < 6:
         raise SystemExit(f"Only {len(paths)} views for camera {cam}: save at least 6 (10-15 best)")
     intr = calibrate_intrinsics([cv2.imread(str(p)) for p in paths], spec)
+    if getattr(args, "focus", None) is not None:
+        intr.focus = normalize_focus(args.focus)
+    elif saved_focus is not None:
+        intr.focus = saved_focus
+    else:
+        intr.focus = normalize_focus(default_focus())
     intr.save(intrinsics_path(cam))
     fx, fy = intr.K[0, 0], intr.K[1, 1]
     print(
         f"camera {cam}: {intr.n_views} of {len(paths)} views used, RMS {intr.rms:.2f} px, "
-        f"fx {fx:.0f} fy {fy:.0f}, {intr.image_size[0]}x{intr.image_size[1]}"
+        f"fx {fx:.0f} fy {fy:.0f}, {intr.image_size[0]}x{intr.image_size[1]}, focus {intr.focus}"
     )
     print("Good if RMS < 0.5 px. Saved", intrinsics_path(cam))
     return 0
@@ -245,9 +332,11 @@ def load_pose(cam) -> CameraPose:
 
 
 def cmd_pose(args, spec: BoardSpec) -> int:
+    if args.frames < 1:
+        raise SystemExit("--frames must be at least 1")
     cam = camera_indices(args.cam)[0]
     intr = load_intrinsics(cam)
-    cap = open_camera(cam, args.focus, args.allow_resolution)
+    cap = _open_cam(cam, resolve_focus(args, intr), args)
     try:
         frames = [grab(cap) for _ in range(args.frames)]
     finally:
@@ -281,11 +370,12 @@ def load_arm_bridge(spec: BoardSpec) -> TabletFrame | None:
     """The tap bench's last real 4-corner fit, if any, after a scale sanity check."""
     if not DEFAULT_FRAME.exists():
         return None
-    frame = TabletFrame.load(DEFAULT_FRAME)
     try:
+        frame = TabletFrame.load(DEFAULT_FRAME)
         check_tablet_frame_scale(spec, frame)
-    except ValueError as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"warning: {DEFAULT_FRAME.name}: {error}", file=sys.stderr)
+        return None
     return frame
 
 
@@ -297,8 +387,8 @@ def cmd_locate(args, spec: BoardSpec) -> int:
     names = [f"camera {c}" for c in cams]
     caps = []
     try:
-        for c in cams:
-            caps.append(open_camera(c, args.focus, args.allow_resolution))
+        for c, (intr, _) in zip(cams, models, strict=True):
+            caps.append(_open_cam(c, resolve_focus(args, intr), args))
         for c, cap, (intr, _) in zip(cams, caps, models, strict=True):
             try:
                 check_image_size(grab(cap), intr.image_size)
@@ -364,7 +454,10 @@ def main() -> int:
     parser.add_argument("--cams", help="cameras for locate, e.g. 1,2 or wendy:0,wendy:1")
     parser.add_argument("--device", help="list: Jetson host (default WENDY_DEVICE)")
     parser.add_argument(
-        "--focus", type=int, default=default_focus(), help="fixed C920 focus, 0-250 (CAMERA_FOCUS)"
+        "--focus",
+        type=int,
+        default=None,
+        help="fixed C920 focus, 0-250 (default: saved per-camera focus, else CAMERA_FOCUS)",
     )
     parser.add_argument(
         "--values", default="20,30,40,50,60,70,80,100", help="focus: values to sweep"
@@ -382,20 +475,40 @@ def main() -> int:
         "--allow-resolution", action="store_true", help="accept a camera that is not 1920x1080"
     )
     parser.add_argument(
+        "--allow-autofocus",
+        action="store_true",
+        help="accept a camera whose driver still reports autofocus enabled",
+    )
+    parser.add_argument(
         "--allow-windowed", action="store_true", help="accept a board that was not full screen"
     )
     args = parser.parse_args()
     if args.step == "list":
         return cmd_list(args)
-    spec = load_spec(args, need_fullscreen=args.step in ("pose", "locate"))
-    steps = {
-        "focus": cmd_focus,
-        "views": cmd_views,
-        "intrinsics": cmd_intrinsics,
-        "pose": cmd_pose,
-        "locate": cmd_locate,
-    }
-    return steps[args.step](args, spec)
+    if args.step == "focus":
+        parse_focus_values(args.values)
+    if args.step == "pose" and args.frames < 1:
+        raise SystemExit("--frames must be at least 1")
+    switched = False
+    try:
+        if args.step in BOARD_STEPS:
+            before = BOARD_FILE.stat().st_mtime if BOARD_FILE.exists() else 0.0
+            switched = try_set_screen("board")
+            if switched:
+                wait_for_board_file(before)
+        spec, record = load_board_spec(args, need_fullscreen=args.step in ("pose", "locate"))
+        if args.step == "views":
+            return cmd_views(args, spec, board_record=record)
+        steps = {
+            "focus": cmd_focus,
+            "intrinsics": cmd_intrinsics,
+            "pose": cmd_pose,
+            "locate": cmd_locate,
+        }
+        return steps[args.step](args, spec)
+    finally:
+        if switched:
+            try_set_screen("app", wait=0)
 
 
 if __name__ == "__main__":

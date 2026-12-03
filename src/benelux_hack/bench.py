@@ -50,6 +50,34 @@ def _dot(u: Sequence[float], v: Sequence[float]) -> float:
     return sum(a * b for a, b in zip(u, v, strict=True))
 
 
+# Safety limits shared by the learning correctors (MeanOffset, Affine, Map).
+DEFAULT_MAX_CORRECTION_MM = 15.0
+DEFAULT_MAX_OUTLIER_MM = 25.0
+
+
+def _validate_guard_limits(max_correction_mm: float | None, max_outlier_mm: float | None) -> None:
+    for name, value in (
+        ("max_correction_mm", max_correction_mm),
+        ("max_outlier_mm", max_outlier_mm),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"{name} must be finite and > 0 (or None), got {value!r}")
+
+
+def _clamp_correction(target: Point, command: Point, max_mm: float | None) -> Point:
+    """Cap |command - target| to `max_mm` (preserving direction) to prevent runaway jumps."""
+    if max_mm is None:
+        return command
+    dx, dy = command[0] - target[0], command[1] - target[1]
+    length = math.hypot(dx, dy)
+    if not math.isfinite(length):
+        return target
+    if length <= max_mm:
+        return command
+    scale = max_mm / length
+    return (target[0] + dx * scale, target[1] + dy * scale)
+
+
 def _solve3(m: list[list[float]], r: list[float]) -> list[float]:
     """Solve the 3x3 system m @ x = r (Cramer's rule)."""
 
@@ -132,6 +160,8 @@ class TabletFrame:
 
     def corners_px(self, inset_px: float = 0.0) -> list[Point]:
         w, h = self.size_px
+        if not (math.isfinite(inset_px) and 0.0 <= inset_px < min(w, h) / 2):
+            raise ValueError(f"calibration inset {inset_px} px must be in [0, {min(w, h) / 2:g})")
         i = inset_px
         return [(i, i), (w - i, i), (w - i, h - i), (i, h - i)]
 
@@ -159,6 +189,78 @@ class TabletFrame:
     @classmethod
     def load(cls, path: str | Path = DEFAULT_FRAME) -> TabletFrame:
         return cls.from_dict(json.loads(Path(path).read_text()))
+
+    def bounds_mm(self) -> tuple[Point, Point]:
+        """The screen's bounding box in the arm frame: (min x, min y), (max x, max y)."""
+        corners = [self.to_mm(p) for p in self.corners_px()]
+        xs, ys = [p[0] for p in corners], [p[1] for p in corners]
+        return (min(xs), min(ys)), (max(xs), max(ys))
+
+
+# Where the tablet sits: flat, landscape, centred this far in front of the arm base (x forward,
+# y left, mm), screen top away from the arm.
+TABLET_CENTRE_MM: Point = (220.0, 0.0)
+# Calibration taps this far in from each screen edge. On the iPad the near edge is at x = 141 mm,
+# inside the Dobot's x >= 150 limit, so the corners must be inset; 19 mm keeps all four inside the
+# workspace box and reach with margin (tests/test_bench.py checks it).
+CALIBRATION_INSET_MM = 19.0
+
+
+@dataclass(frozen=True)
+class TabletGeometry:
+    """A screen's pixel grid and pixel pitch, enough to guess its `TabletFrame`.
+
+    The app reports normalised touches, so `size_px` is only a unit shared with the frame; the
+    millimetre size (`size_px * mm_per_px`) is what must be right, for the guess and for the
+    calibration corners to stay inside the arm's reach.
+    """
+
+    size_px: tuple[int, int]
+    mm_per_px: float
+
+    def __post_init__(self) -> None:
+        w, h = self.size_px
+        if w <= 0 or h <= 0:
+            raise ValueError(f"screen size {self.size_px} px must be positive")
+        if not (math.isfinite(self.mm_per_px) and self.mm_per_px > 0):
+            raise ValueError(f"pixel pitch {self.mm_per_px} mm/px must be a positive number")
+
+    @classmethod
+    def from_ppi(cls, size_px: tuple[int, int], ppi: float) -> TabletGeometry:
+        if not (math.isfinite(ppi) and ppi > 0):
+            raise ValueError(f"pixel density {ppi} ppi must be a positive number")
+        return cls(size_px, 25.4 / ppi)
+
+    @property
+    def size_mm(self) -> Point:
+        return (self.size_px[0] * self.mm_per_px, self.size_px[1] * self.mm_per_px)
+
+    def px(self, mm: float) -> float:
+        """A length on the screen, mm -> px."""
+        return mm / self.mm_per_px
+
+    def frame(self, centre_mm: Point = TABLET_CENTRE_MM) -> TabletFrame:
+        """The guess for this screen centred at `centre_mm`: screen right is arm -y, down is -x."""
+        cx, cy = self.size_px[0] / 2, self.size_px[1] / 2
+        p = self.mm_per_px
+        px_to_mm = Affine(0.0, -p, centre_mm[0] + p * cy, -p, 0.0, centre_mm[1] + p * cx)
+        return TabletFrame(px_to_mm, self.size_px)
+
+
+# The demo tablet: iPad (A16) 11-inch, 2360 x 1640 px at 264 ppi, a 227.1 x 157.8 mm screen.
+IPAD_11 = TabletGeometry.from_ppi((2360, 1640), 264.0)
+
+
+def real_tablet() -> TabletGeometry:
+    """The tablet on the real bench: `IPAD_11`, with its pixel density from TABLET_PPI if set."""
+    raw = config.get("TABLET_PPI")
+    if raw is None:
+        return IPAD_11
+    try:
+        ppi = float(raw)
+    except ValueError as error:
+        raise ValueError(f"TABLET_PPI={raw!r} is not a number (pixels per inch)") from error
+    return TabletGeometry.from_ppi(IPAD_11.size_px, ppi)
 
 
 def calibrate(
@@ -194,14 +296,32 @@ class NoCorrection:
 class MeanOffsetCorrector:
     """Learns one constant offset (touch - command) as an exponential moving average."""
 
-    def __init__(self, alpha: float = 0.3) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.3,
+        max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+        max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+    ) -> None:
+        _validate_guard_limits(max_correction_mm, max_outlier_mm)
         self.alpha = alpha
+        self.max_correction_mm = max_correction_mm
+        self.max_outlier_mm = max_outlier_mm
         self.offset: Point = (0.0, 0.0)
+        self.skipped_outliers = 0
 
     def command(self, target: Point) -> Point:
-        return _sub(target, self.offset)
+        cmd = _sub(target, self.offset)
+        if not (math.isfinite(cmd[0]) and math.isfinite(cmd[1])):
+            return target
+        return _clamp_correction(target, cmd, self.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
+        err = distance(command, touch)
+        if not math.isfinite(err) or (
+            self.max_outlier_mm is not None and err > self.max_outlier_mm
+        ):
+            self.skipped_outliers += 1
+            return
         (ox, oy), (mx, my) = self.offset, _sub(touch, command)
         self.offset = (ox + self.alpha * (mx - ox), oy + self.alpha * (my - oy))
 
@@ -215,7 +335,9 @@ class AffineCorrector:
     taps down so the model follows slow drift (0.95 is a memory of about 20 taps). A tap that misses
     the prediction by more than `jump_mm` means the setup moved (a bump): the covariance is reset
     so the next few taps re-learn quickly instead of being averaged against stale ones.
-    The command is the inverse of the model: the point that lands on the target.
+    The command is the inverse of the model: the point that lands on the target. Corrections are
+    clamped to `max_correction_mm` (falling back to the target if the model is near-singular), and
+    touches farther than `max_outlier_mm` from the command are ignored as outliers.
     """
 
     def __init__(
@@ -225,15 +347,24 @@ class AffineCorrector:
         forgetting: float = 0.95,
         jump_mm: float = 2.0,
         prior: float = 100.0,  # initial RLS covariance: how far the first taps move the model
+        max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
+        max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
     ) -> None:
+        if not (math.isfinite(jump_mm) and jump_mm > 0):
+            raise ValueError(f"jump_mm must be finite and > 0, got {jump_mm!r}")
+        _validate_guard_limits(max_correction_mm, max_outlier_mm)
         self.centre = centre
         self.scale = scale_mm
         self.forgetting = forgetting
         self.jump_mm = jump_mm
         self.prior = prior
+        self.max_correction_mm = max_correction_mm
+        self.max_outlier_mm = max_outlier_mm
         self.theta_x = [0.0, 0.0, 0.0]  # error_x = theta_x . (u, v, 1)
         self.theta_y = [0.0, 0.0, 0.0]
         self.cov = self._prior_cov()
+        self.taps_since_reset = 0  # 0 = just started or just bumped; the model is still settling
+        self.skipped_outliers = 0
 
     def _prior_cov(self) -> list[list[float]]:
         return [[self.prior if i == j else 0.0 for j in range(3)] for i in range(3)]
@@ -251,16 +382,29 @@ class AffineCorrector:
         gx, gy, s = self.theta_x, self.theta_y, self.scale
         m11, m12 = 1 + gx[0] / s, gx[1] / s
         m21, m22 = gy[0] / s, 1 + gy[1] / s
+        det = m11 * m22 - m12 * m21
+        if not math.isfinite(det) or abs(det) < 1e-6:
+            return target
         rx = target[0] - self.centre[0] - gx[2]
         ry = target[1] - self.centre[1] - gy[2]
-        det = m11 * m22 - m12 * m21
         dx = (m22 * rx - m12 * ry) / det
         dy = (m11 * ry - m21 * rx) / det
-        return (self.centre[0] + dx, self.centre[1] + dy)
+        cmd = (self.centre[0] + dx, self.centre[1] + dy)
+        if not (math.isfinite(cmd[0]) and math.isfinite(cmd[1])):
+            return target
+        return _clamp_correction(target, cmd, self.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
+        err = distance(command, touch)
+        if not math.isfinite(err) or (
+            self.max_outlier_mm is not None and err > self.max_outlier_mm
+        ):
+            self.skipped_outliers += 1
+            return
         if distance(self.predict(command), touch) > self.jump_mm:
             self.cov = self._prior_cov()
+            self.taps_since_reset = 0
+        self.taps_since_reset += 1
         phi = self._features(command)
         p_phi = [_dot(row, phi) for row in self.cov]
         gain_den = self.forgetting + _dot(phi, p_phi)
@@ -273,6 +417,141 @@ class AffineCorrector:
             [(self.cov[i][j] - gain[i] * p_phi[j]) / self.forgetting for j in range(3)]
             for i in range(3)
         ]
+
+
+class ResidualMap:
+    """A coarse grid of the leftover error (mm, x and y) over a rectangle of the arm plane.
+
+    The rectangle `lo`..`hi` is split into `cells` (nx, ny) cells; each cell centre holds an error
+    vector and the map is bilinear between centres. Outside the centres it holds the edge value
+    (no extrapolation), so a tap off the grid gets the nearest learned error, never a runaway one.
+    `update` fits the map to one measured residual: each of the (up to) 4 surrounding centres moves
+    by its bilinear weight over the weight it has seen so far, a running mean per centre. Once a
+    centre has seen `memory` taps' worth of weight it starts forgetting the oldest ones, so the map
+    still follows slow changes (temperature, wear) but is not moved much by any single tap.
+    """
+
+    def __init__(
+        self, lo: Point, hi: Point, cells: tuple[int, int] = (5, 8), memory: float = 100.0
+    ) -> None:
+        if hi[0] <= lo[0] or hi[1] <= lo[1]:
+            raise ValueError("need lo < hi on both axes")
+        # memory >= 1: one tap adds at most 1 to a cell's weight, so the step `w / weight` in
+        # update() stays <= 1 and never overshoots the measured residual.
+        if cells[0] < 1 or cells[1] < 1 or memory < 1:
+            raise ValueError("need at least one cell per axis and memory >= 1 (taps)")
+        self.lo, self.hi, self.cells, self.memory = lo, hi, cells, memory
+        n = cells[0] * cells[1]
+        self.values: list[list[float]] = [[0.0, 0.0] for _ in range(n)]
+        self.weights = [0.0] * n
+
+    @staticmethod
+    def _axis(t: float, lo: float, hi: float, n: int) -> tuple[int, int, float]:
+        """Cell centres on either side of `t` along one axis, and the weight of the upper one."""
+        pos = (t - lo) / (hi - lo) * n - 0.5  # in cell units: centre i sits at pos == i
+        if pos <= 0:
+            return 0, 0, 0.0
+        if pos >= n - 1:
+            return n - 1, n - 1, 0.0
+        i = int(pos)
+        return i, i + 1, pos - i
+
+    def _stencil(self, p: Point) -> dict[int, float]:
+        """Cell index -> bilinear weight for point `p` (weights sum to 1)."""
+        i0, i1, fx = self._axis(p[0], self.lo[0], self.hi[0], self.cells[0])
+        j0, j1, fy = self._axis(p[1], self.lo[1], self.hi[1], self.cells[1])
+        ny = self.cells[1]
+        stencil: dict[int, float] = {}
+        for i, wx in ((i0, 1 - fx), (i1, fx)):
+            for j, wy in ((j0, 1 - fy), (j1, fy)):
+                if wx * wy > 0:
+                    k = i * ny + j
+                    stencil[k] = stencil.get(k, 0.0) + wx * wy
+        return stencil
+
+    def value(self, p: Point) -> Point:
+        """The learned error at `p` (mm)."""
+        ex = ey = 0.0
+        for k, w in self._stencil(p).items():
+            ex += w * self.values[k][0]
+            ey += w * self.values[k][1]
+        return (ex, ey)
+
+    def update(self, p: Point, residual: Point) -> None:
+        """Move the map at `p` towards the measured `residual`."""
+        miss = _sub(residual, self.value(p))
+        for k, w in self._stencil(p).items():
+            self.weights[k] = min(self.weights[k] + w, self.memory)
+            gain = w / self.weights[k]
+            self.values[k][0] += gain * miss[0]
+            self.values[k][1] += gain * miss[1]
+
+
+class MapCorrector:
+    """Fast + slow correction: an `AffineCorrector` for the pose, a `ResidualMap` for the rest.
+
+    The affine part (offset, rotation, scale) changes when the tablet is bumped and re-learns in a
+    few taps. What it cannot express, the arm's position-dependent error (link lengths, gear
+    eccentricity), is stable, so the map averages it over hundreds of taps. The map is indexed by
+    the command, i.e. in arm coordinates, because that error belongs to the arm: a bump moves the
+    tablet, not the arm, so the map stays valid and is kept when the affine part resets.
+
+    Learning splits the error between the two: the affine part learns from the touch with the map's
+    error taken out, and the map learns the leftover of the affine prediction. The map only learns
+    once the affine part has settled (`settle_taps` after a start or a bump), so the large errors
+    of a bump are never written into it. The command inverts both: a few fixed-point steps of
+    `command = affine_inverse(target - map(command))`, which converge because the map is smooth.
+    """
+
+    def __init__(
+        self,
+        base: AffineCorrector,
+        residual_map: ResidualMap,
+        settle_taps: int = 10,
+        iterations: int = 3,
+    ) -> None:
+        self.base = base
+        self.map = residual_map
+        self.settle_taps = settle_taps
+        self.iterations = iterations
+        self.skipped_outliers = 0
+
+    def predict(self, command: Point) -> Point:
+        (bx, by), (mx, my) = self.base.predict(command), self.map.value(command)
+        return (bx + mx, by + my)
+
+    def command(self, target: Point) -> Point:
+        command = self.base.command(target)
+        for _ in range(self.iterations):
+            shifted = _sub(target, self.map.value(command))
+            if not (math.isfinite(shifted[0]) and math.isfinite(shifted[1])):
+                return target
+            command = _clamp_correction(
+                target,
+                self.base.command(shifted),
+                self.base.max_correction_mm,
+            )
+        return _clamp_correction(target, command, self.base.max_correction_mm)
+
+    def update(self, command: Point, touch: Point) -> None:
+        limit = self.base.max_outlier_mm
+        raw_err = distance(command, touch)
+        if not math.isfinite(raw_err) or (limit is not None and raw_err > limit):
+            self.skipped_outliers += 1
+            return
+        adjusted = _sub(touch, self.map.value(command))
+        adj_err = distance(command, adjusted)
+        if not math.isfinite(adj_err) or (limit is not None and adj_err > limit):
+            self.skipped_outliers += 1
+            return
+        leftover = _sub(touch, self.base.predict(command))  # before the affine part learns
+        before = self.base.skipped_outliers
+        self.base.update(command, adjusted)
+        if self.base.skipped_outliers > before:
+            self.skipped_outliers += 1
+            return
+        if self.base.taps_since_reset > self.settle_taps:
+            self.map.update(command, leftover)
 
 
 class TrialLog:

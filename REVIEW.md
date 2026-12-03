@@ -29,6 +29,6 @@ CodeRabbit applies the same rules on the PR. Fix it, or explain in the PR why a 
    Split unrelated changes. Aim for a diff a teammate can read in five minutes.
 7. **Docs follow setup.** If install steps, env vars, ports, calibration or commands change,
    update `README.md` (or `docs/`) in the same PR.
-8. **CI is green.** `ruff check .` and `ruff format --check .` pass; tests pass if `tests/` exists.
+8. **CI is green.** `ruff check .` and `ruff format --check .` pass; tests pass (`pytest`).
 9. **Readable code.** Clear names, no dead code or commented-out experiments, no stray debug
    prints in the main loop.

@@ -81,7 +81,7 @@ def parse_spec(spec: str) -> WendySelector:
     rest = spec.strip()[len(PREFIX) :].strip()
     if not rest:
         raise ValueError(f"no camera after {PREFIX!r} in {spec!r}: use e.g. wendy:0")
-    if rest.isdigit():
+    if rest.isascii() and rest.isdigit():
         return WendySelector(camera_id=int(rest))
     return WendySelector(stable_id=rest)
 
@@ -172,9 +172,18 @@ def run_wendy(args: list[str], device: str | None = None, timeout: float = 30.0)
 def list_cameras(device: str | None = None) -> list[dict]:
     """`wendy device camera list --json` of our Jetson."""
     out = run_wendy(["--json", "device", "camera", "list"], device)
-    cameras = json.loads(out or "[]")
+    try:
+        cameras = json.loads(out or "[]")
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"`wendy --json device camera list` returned non-JSON output: {out[:200]!r}"
+        ) from error
     if isinstance(cameras, dict):  # tolerate {"cameras": [...]}
         cameras = cameras.get("cameras", [])
+    if not isinstance(cameras, list):
+        raise RuntimeError(
+            f"`wendy --json device camera list` returned unexpected JSON: {type(cameras).__name__}"
+        )
     return cameras
 
 
@@ -183,7 +192,8 @@ def camera_rows(cameras: list[dict]) -> list[tuple[str, str, str]]:
     without one is id 0); ids are not list positions, e.g. two C920s came up as 0 and 2."""
     rows = []
     for cam in cameras:
-        cid = cam.get("id", 0)
+        raw_id = cam.get("id")
+        cid = 0 if raw_id is None else raw_id
         stable = cam.get("stable_id")
         name = f"{cam.get('name', '?')} {cam.get('path', '')}".strip()
         if cam.get("online") is False:
@@ -209,6 +219,18 @@ def _kill(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _close_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    _kill(proc)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 class WendyCamera:
@@ -243,9 +265,11 @@ class WendyCamera:
         self._cond = threading.Condition()
         self._procs: list[subprocess.Popen] = []
         self._log: deque[str] = deque(maxlen=40)
+        self._log_lock = threading.Lock()
         self._stop = threading.Event()
         self._error: str | None = None
         self._gen = 0  # bumped when a raw attempt is abandoned, so its threads go quiet
+        self._resolved_camera_id: int | None = None
         _LIVE.add(self)
         try:
             self._start(raw, start_timeout)
@@ -257,39 +281,41 @@ class WendyCamera:
     def isOpened(self) -> bool:  # noqa: N802 (OpenCV naming)
         return not self._stop.is_set() and bool(self._procs) and self._error is None
 
-    def read(self, timeout: float = READ_TIMEOUT):
-        """(True, newest BGR frame not returned before) or (False, None) after `timeout` s."""
+    def read_timed(self, timeout: float = READ_TIMEOUT):
+        """(True, newest BGR frame, arrival time.time()) or (False, None, 0.0) on timeout/EOF."""
         deadline = time.monotonic() + timeout
         with self._cond:
             while self._seq == self._returned and self._error is None:
                 left = deadline - time.monotonic()
                 if left <= 0 or self._stop.is_set():
-                    return False, None
+                    return False, None, 0.0
                 self._cond.wait(left)
             if self._seq == self._returned:
-                return False, None
+                return False, None, 0.0
             self._returned = self._seq
-            return True, self._frame
+            return True, self._frame, self.frame_time
+
+    def read(self, timeout: float = READ_TIMEOUT):
+        """(True, newest BGR frame not returned before) or (False, None) after `timeout` s."""
+        ok, frame, _ = self.read_timed(timeout)
+        return ok, frame
 
     def release(self) -> None:
         self._stop.set()
-        for proc in self._procs:
-            _kill(proc)
-            for stream in (proc.stdout, proc.stderr):
-                if stream:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
         with self._cond:
+            procs = list(self._procs)
             self._cond.notify_all()
+        for proc in procs:
+            _close_proc(proc)
         _LIVE.discard(self)
 
     def get(self, prop: int) -> float:
         """Width, height, fps as cv2 reports them; 0 for anything else."""
         import cv2
 
-        shape = self._frame.shape if self._frame is not None else (self.height, self.width)
+        with self._cond:
+            frame = self._frame
+        shape = frame.shape if frame is not None else (self.height, self.width)
         return float(
             {
                 cv2.CAP_PROP_FRAME_WIDTH: shape[1],
@@ -314,12 +340,15 @@ class WendyCamera:
         return int(focus)
 
     def camera_id(self) -> int:
-        """The numeric id set-control needs; a stable id is looked up in the camera list."""
+        """The numeric id set-control needs; a stable id is looked up once and cached."""
         if self.selector.camera_id is not None:
             return self.selector.camera_id
+        if self._resolved_camera_id is not None:
+            return self._resolved_camera_id
         for spec, stable, _ in camera_rows(list_cameras(self.device)):
             if stable == str(self.selector):
-                return int(spec[len(PREFIX) :])
+                self._resolved_camera_id = int(spec[len(PREFIX) :])
+                return self._resolved_camera_id
         raise SystemExit(f"{self.selector} is not in `wendy device camera list` any more")
 
     # streaming ----------------------------------------------------------------------------
@@ -347,22 +376,31 @@ class WendyCamera:
         self._start_encoded(timeout)
 
     def _reset(self) -> None:
-        for proc in self._procs:
-            _kill(proc)
         with self._cond:
             self._gen += 1
+            procs = list(self._procs)
             self._procs, self._error, self.layout = [], None, None
+            self._frame, self.frame_time, self.frames = None, 0.0, 0
+            self._seq = self._returned = 0
+            self._cond.notify_all()
+        for proc in procs:
+            _close_proc(proc)
 
     def _popen(self, command, **kw) -> subprocess.Popen:
         proc = subprocess.Popen(command, bufsize=0, **kw)  # shares our console: Ctrl+C too
-        self._procs.append(proc)
+        with self._cond:
+            self._procs.append(proc)
         return proc
 
     def _pump_stderr(self, stream, on_line) -> None:
-        for raw_line in iter(stream.readline, b""):
-            line = raw_line.decode("utf-8", "replace").rstrip()
-            self._log.append(line)
-            on_line(line)
+        try:
+            for raw_line in iter(stream.readline, b""):
+                line = raw_line.decode("utf-8", "replace").rstrip()
+                with self._log_lock:
+                    self._log.append(line)
+                on_line(line)
+        except (OSError, ValueError):
+            pass
 
     def _thread(self, target, *args) -> None:
         threading.Thread(target=target, args=args, daemon=True).start()
@@ -373,25 +411,32 @@ class WendyCamera:
                 self._error = message
             self._cond.notify_all()
 
-    def _publish(self, frame) -> None:
+    def _publish(self, frame, gen: int) -> None:
+        if hasattr(frame, "flags") and not frame.flags.writeable:
+            frame = frame.copy()
         with self._cond:
+            if gen != self._gen or self._stop.is_set():
+                return
             self._frame = frame
             self.frame_time = time.time()
             self.frames += 1
             self._seq += 1
             self._cond.notify_all()
 
-    def _wait_first(self, timeout: float) -> None:
+    def _wait_first(self, timeout: float, gen: int) -> None:
         deadline = time.monotonic() + timeout
         with self._cond:
-            while self._seq == 0 and self._error is None:
+            while self._gen == gen and self._seq == 0 and self._error is None:
                 left = deadline - time.monotonic()
-                if left <= 0:
+                if left <= 0 or self._stop.is_set():
                     break
                 self._cond.wait(min(left, 0.2))
-        if self._seq == 0:
-            tail = " | ".join(line for line in self._log if line)[-600:]
+            got_frame = self._gen == gen and self._seq > 0
             reason = self._error or f"no frame within {timeout:g} s"
+        if not got_frame:
+            with self._log_lock:
+                lines = list(self._log)
+            tail = " | ".join(line for line in lines if line)[-600:]
             raise RuntimeError(f"{reason}. {tail}".strip())
 
     def _start_raw(self, timeout: float) -> None:
@@ -402,6 +447,7 @@ class WendyCamera:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        local_layout: list[RawLayout] = []
         got_layout = threading.Event()
 
         def on_line(line: str) -> None:
@@ -411,20 +457,24 @@ class WendyCamera:
                 self._fail(str(error), gen)
                 got_layout.set()
                 return
-            if layout and self.layout is None:
-                self.layout = layout
+            if layout and not local_layout:
+                local_layout.append(layout)
+                with self._cond:
+                    if gen == self._gen and self.layout is None:
+                        self.layout = layout
                 got_layout.set()
 
         def stderr_reader() -> None:
             self._pump_stderr(proc.stderr, on_line)
             got_layout.set()  # stderr closed: the process ended
-            self._fail("wendy exited", gen)
+            if not local_layout:
+                self._fail("wendy exited", gen)
 
         def frame_reader() -> None:
             got_layout.wait()
-            layout = self.layout
-            if layout is None:
+            if not local_layout:
                 return
+            layout = local_layout[0]
             fd = proc.stdout
             try:
                 while not self._stop.is_set():
@@ -434,13 +484,13 @@ class WendyCamera:
                         if not chunk:
                             raise EOFError(f"stream ended with {len(buf)} of {layout.size} bytes")
                         buf.extend(chunk)
-                    self._publish(decode_raw(bytes(buf), layout))
+                    self._publish(decode_raw(bytes(buf), layout), gen)
             except (OSError, ValueError, EOFError) as error:
                 self._fail(f"raw stream stopped: {error}", gen)
 
         self._thread(stderr_reader)
         self._thread(frame_reader)
-        self._wait_first(timeout)
+        self._wait_first(timeout, gen)
         self.mode = "raw"
 
     def _start_encoded(self, timeout: float) -> None:
@@ -454,12 +504,28 @@ class WendyCamera:
             stderr=subprocess.PIPE,
         )
         chunks: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        producer_stop = threading.Event()
+
+        def stop_producer() -> None:
+            """Stop and unblock the Wendy producer on terminal decoder failure."""
+            if producer_stop.is_set():
+                return
+            producer_stop.set()
+            _close_proc(wendy)
+            while True:
+                try:
+                    chunks.get_nowait()
+                except queue.Empty:
+                    break
+            chunks.put(None)
 
         def wendy_reader() -> None:
             try:
-                while not self._stop.is_set():
+                while not self._stop.is_set() and not producer_stop.is_set():
                     chunk = wendy.stdout.read(CHUNK_BYTES)  # whatever is there, up to the size
                     if not chunk:
+                        break
+                    if producer_stop.is_set():
                         break
                     chunks.put(chunk)
             except (OSError, ValueError):
@@ -467,22 +533,27 @@ class WendyCamera:
             chunks.put(None)
 
         def decoder() -> None:
-            first = chunks.get()
-            if first is None:
-                self._fail("wendy exited before any video", gen)
-                return
-            if is_annex_b(first) and pyav_available():
-                self.decoder = "pyav"
-                self._decode_pyav(first, chunks, gen)
-            else:
-                self.decoder = "ffmpeg"
-                self._decode_ffmpeg(first, chunks, gen, h264=is_annex_b(first))
+            try:
+                first = chunks.get()
+                if first is None:
+                    self._fail("wendy exited before any video", gen)
+                    return
+                if is_annex_b(first) and pyav_available():
+                    self.decoder = "pyav"
+                    self._decode_pyav(first, chunks, gen)
+                else:
+                    self.decoder = "ffmpeg"
+                    self._decode_ffmpeg(
+                        first, chunks, gen, h264=is_annex_b(first), stop_producer=stop_producer
+                    )
+            finally:
+                stop_producer()
 
         self._thread(self._pump_stderr, wendy.stderr, lambda line: None)
         self._thread(wendy_reader)
         self._thread(decoder)
         try:
-            self._wait_first(timeout)
+            self._wait_first(timeout, gen)
         except RuntimeError as error:
             raise SystemExit(f"{self.selector}: no video from the Jetson: {error}") from None
         self.mode = "encoded"
@@ -520,10 +591,12 @@ class WendyCamera:
                     newest = pictures[-1]
             pending = []
             if newest is not None:
-                self._publish(newest.to_ndarray(format="bgr24"))
+                self._publish(newest.to_ndarray(format="bgr24"), gen)
         self._fail("wendy exited", gen)
 
-    def _decode_ffmpeg(self, first: bytes, chunks: queue.SimpleQueue, gen: int, h264: bool) -> None:
+    def _decode_ffmpeg(
+        self, first: bytes, chunks: queue.SimpleQueue, gen: int, h264: bool, stop_producer
+    ) -> None:
         """Fallback decoder: an `ffmpeg` subprocess fed by us, told not to probe or buffer."""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -545,9 +618,9 @@ class WendyCamera:
                 got_size.set()
 
         def ffmpeg_stderr() -> None:
+            # Diagnostics only: let frame_reader drain buffered stdout before signalling EOF.
             self._pump_stderr(decoder.stderr, on_ffmpeg_line)
             got_size.set()
-            self._fail("ffmpeg exited", gen)
 
         def frame_reader() -> None:
             import cv2
@@ -555,6 +628,8 @@ class WendyCamera:
 
             got_size.wait()
             if not size:
+                stop_producer()
+                self._fail("ffmpeg exited", gen)
                 return
             w, h, pix_fmt = size[0]
             yuv = pix_fmt == "yuv420p"
@@ -570,10 +645,12 @@ class WendyCamera:
                         buf.extend(chunk)
                     if yuv:
                         i420 = np.frombuffer(buf, np.uint8).reshape(h * 3 // 2, w)
-                        self._publish(cv2.cvtColor(i420, cv2.COLOR_YUV2BGR_I420))
+                        self._publish(cv2.cvtColor(i420, cv2.COLOR_YUV2BGR_I420), gen)
                     else:
-                        self._publish(np.frombuffer(bytes(buf), np.uint8).reshape(h, w, 3))
+                        frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3).copy()
+                        self._publish(frame, gen)
             except (OSError, ValueError, EOFError) as error:
+                stop_producer()
                 self._fail(f"encoded stream stopped: {error}", gen)
 
         self._thread(ffmpeg_stderr)
@@ -584,11 +661,12 @@ class WendyCamera:
                 decoder.stdin.write(chunk)
                 chunk = chunks.get()
         except (OSError, ValueError):
-            pass
-        try:
-            decoder.stdin.close()  # ffmpeg sees EOF and ends
-        except OSError:
-            pass
+            stop_producer()
+        finally:
+            try:
+                decoder.stdin.close()  # ffmpeg sees EOF and ends
+            except (OSError, ValueError):
+                pass
 
 
 def is_annex_b(head: bytes) -> bool:

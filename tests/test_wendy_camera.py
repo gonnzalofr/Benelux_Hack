@@ -141,6 +141,7 @@ def test_raw_failure_is_reported(tmp_path):
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 def test_encoded_stream_through_ffmpeg(tmp_path):
     pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
     clip = tmp_path / "clip.mkv"
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10"]
@@ -279,5 +280,269 @@ def test_h264_stream_decodes_to_the_end(tmp_path, monkeypatch, pyav):
             assert 6 <= cam.frames <= 12
         ok, frame = cam.read(timeout=0.2)
         assert not ok and not cam.isOpened()  # the stream ended
+    finally:
+        cam.release()
+
+
+def test_parse_spec_rejects_non_ascii_digits():
+    # Unicode superscripts / Arabic-Indic digits are .isdigit() in Python, not ASCII camera IDs.
+    sup = wc.parse_spec("wendy:\u00b2")
+    assert sup.camera_id is None and sup.stable_id == "\u00b2"
+    arabic = wc.parse_spec("wendy:\u0660")
+    assert arabic.camera_id is None and arabic.stable_id == "\u0660"
+
+
+def test_camera_rows_handles_null_id():
+    rows = wc.camera_rows([{"id": None, "name": "HD Pro Webcam C920", "path": "/dev/video0"}])
+    assert rows[0][0] == "wendy:0"
+
+
+def test_list_cameras_raises_runtime_error_on_non_json(monkeypatch):
+    monkeypatch.setattr(wc, "run_wendy", lambda *a, **kw: "not json output")
+    with pytest.raises(RuntimeError, match="JSON"):
+        wc.list_cameras()
+
+
+def test_camera_id_caches_resolved_stable_id(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    command = fake_command(tmp_path, FAKE_RAW.format(layout=LAYOUT_LINE, frame=yuyv_frame()))
+    cam = wc.WendyCamera("wendy:by-id:usb-a", 8, 4, view_command=command, start_timeout=15)
+    calls = []
+
+    def fake_list(_device=None):
+        calls.append(1)
+        return [{"id": 2, "stable_id": "by-id:usb-a", "name": "C920"}]
+
+    monkeypatch.setattr(wc, "list_cameras", fake_list)
+    try:
+        assert cam.camera_id() == 2
+        assert cam.camera_id() == 2
+        assert len(calls) == 1
+    finally:
+        cam.release()
+
+
+def test_pump_stderr_handles_closed_stream_and_log_lock():
+    import io
+
+    cam = wc.WendyCamera.__new__(wc.WendyCamera)
+    cam._log = wc.deque(maxlen=40)
+    cam._log_lock = wc.threading.Lock()
+    closed = io.BytesIO(b"line\n")
+    closed.close()
+    # Must swallow ValueError/OSError on closed pipe without crashing a daemon thread.
+    cam._pump_stderr(closed, lambda _line: None)
+
+
+def test_read_timed_returns_paired_frame_and_timestamp(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    command = fake_command(tmp_path, FAKE_RAW.format(layout=LAYOUT_LINE, frame=yuyv_frame()))
+    cam = wc.WendyCamera("wendy:0", 8, 4, view_command=command, start_timeout=15)
+    try:
+        ok1, frame1, ts1 = cam.read_timed(timeout=5)
+        assert ok1 and frame1 is not None and frame1.flags.writeable and ts1 > 0
+        ok2, frame2, ts2 = cam.read_timed(timeout=5)
+        assert ok2 and frame2 is not None and ts2 > ts1
+    finally:
+        cam.release()
+
+
+def test_camera_latency_uses_read_timed_not_racy_frame_time():
+    import importlib.util
+    import threading
+    from pathlib import Path
+
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    from benelux_hack.latency import DICTIONARY, SLOT_MS, marker_bits
+
+    lat_path = Path(__file__).resolve().parents[1] / "scripts" / "camera_latency.py"
+    spec = importlib.util.spec_from_file_location("camera_latency_test", lat_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    bits = marker_bits(DICTIONARY)[0]
+    cells = np.array(bits, np.uint8) * 255
+    img = cv2.resize(cells, None, fx=30, fy=30, interpolation=cv2.INTER_NEAREST)
+    img = cv2.copyMakeBorder(img, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255)
+    bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+    # Frame A shows marker id 0 (slot midpoint at T0 + 50 ms) with arrival T0 + 150 ms (100 ms).
+    # Simulate a racing producer immediately advancing cap.frame_time to +950 ms!
+    t0_s = 1_764_000_000.0
+    arrival_a = t0_s + 0.150
+
+    class RacyCap:
+        def __init__(self):
+            self.frame_time = t0_s + 0.950  # already overwritten by a newer frame B!
+            self.calls = 0
+
+        def read_timed(self):
+            self.calls += 1
+            if self.calls == 1:
+                return True, bgr, arrival_a
+            time.sleep(0.05)
+            return False, None, 0.0
+
+        def read(self):
+            ok, f, _ = self.read_timed()
+            return ok, f
+
+    stats = mod.Stats("wendy:0")
+    mod._measure(RacyCap(), stats, seconds=0.08, start=threading.Barrier(1))
+    assert len(stats.arrival) == 1
+    # Expected arrival latency for marker 0 at +150 ms is 150 - 50 = 100 ms (NOT 900 ms!).
+    assert stats.arrival[0] == pytest.approx(100.0, abs=SLOT_MS / 10)
+
+
+def test_publish_ignores_stale_generation_and_reset_invalidates_before_kill(monkeypatch):
+    np = pytest.importorskip("numpy")
+    cam = wc.WendyCamera.__new__(wc.WendyCamera)
+    cam._cond = wc.threading.Condition()
+    cam._log = wc.deque(maxlen=40)
+    cam._log_lock = wc.threading.Lock()
+    cam._stop = wc.threading.Event()
+    cam._frame = None
+    cam.frame_time = 0.0
+    cam.frames = 0
+    cam._seq = 0
+    cam._returned = 0
+    cam._error = None
+    cam.layout = None
+    cam._gen = 0
+
+    events = []
+
+    class FakePipe:
+        def __init__(self, name):
+            self.name = name
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            events.append(f"close:{self.name}")
+
+    class FakeProc:
+        def __init__(self):
+            self.stdin = FakePipe("stdin")
+            self.stdout = FakePipe("stdout")
+            self.stderr = FakePipe("stderr")
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            events.append(f"kill:gen={cam._gen}")
+
+        def wait(self, timeout=None):
+            return 0
+
+    proc = FakeProc()
+    cam._procs = [proc]
+    stale_gen = cam._gen
+    cam._reset()
+    # Generation MUST be bumped BEFORE proc.kill(), and all three pipes must be closed.
+    assert events[0] == "kill:gen=1"
+    assert proc.stdin.closed and proc.stdout.closed and proc.stderr.closed
+
+    # Stale frame from abandoned generation MUST be rejected.
+    cam._publish(np.zeros((4, 8, 3), np.uint8), stale_gen)
+    assert cam.frames == 0 and cam._seq == 0 and cam._frame is None
+    # Frame from current generation is accepted and writable.
+    ro = np.zeros((4, 8, 3), np.uint8)
+    ro.setflags(write=False)
+    cam._publish(ro, cam._gen)
+    assert cam.frames == 1 and cam._frame.flags.writeable
+
+
+def test_ffmpeg_drains_stdout_before_stderr_eof_fails(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(wc, "pyav_available", lambda: False)
+
+    # Fake wendy sends 4 bytes of non-Annex-B stream and exits.
+    wendy_cmd = fake_command(
+        tmp_path,
+        "import sys; sys.stdout.buffer.write(b'FAKE'); sys.stdout.buffer.flush()\n",
+        name="fake_wendy_short.py",
+    )
+    # Fake ffmpeg writes size line, closes stderr IMMEDIATELY, sleeps 0.15 s (so stderr thread
+    # finishes first), then writes 1 complete 16x12 bgr24 frame to stdout and exits.
+    ffmpeg_script = textwrap.dedent(
+        """
+        import os, sys, time
+        sys.stdin.buffer.read()
+        sys.stderr.write("  Stream #0:0: Video: rawvideo, bgr24, 16x12\\n")
+        sys.stderr.flush()
+        os.close(2)
+        time.sleep(0.15)
+        sys.stdout.buffer.write(bytes([i % 256 for i in range(16 * 12 * 3)]))
+        sys.stdout.buffer.flush()
+        """
+    )
+    ffmpeg_cmd = fake_command(tmp_path, ffmpeg_script, name="fake_ffmpeg_drain.py")
+    monkeypatch.setattr(
+        wc.shutil, "which", lambda name: "fake-ffmpeg" if name == "ffmpeg" else None
+    )
+    monkeypatch.setattr(wc, "ffmpeg_command", lambda *_a, **_kw: ffmpeg_cmd)
+
+    cam = wc.WendyCamera("wendy:0", 16, 12, raw=False, view_command=wendy_cmd, start_timeout=10)
+    try:
+        ok, frame = cam.read(timeout=2)
+        assert ok and frame.shape == (12, 16, 3) and frame.flags.writeable
+        ok2, _ = cam.read(timeout=1)
+        assert not ok2
+    finally:
+        cam.release()
+
+
+def test_ffmpeg_stdin_failure_stops_wendy_producer(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(wc, "pyav_available", lambda: False)
+
+    # Fake wendy streams indefinitely until terminated.
+    wendy_script = textwrap.dedent(
+        """
+        import sys, time
+        chunk = b"X" * 4096
+        while True:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            time.sleep(0.01)
+        """
+    )
+    wendy_cmd = fake_command(tmp_path, wendy_script, name="fake_wendy_forever.py")
+    # Fake ffmpeg reads one chunk, writes 1 valid 16x12 bgr24 frame, waits briefly so startup
+    # succeeds, then exits abruptly while fake wendy is still streaming forever.
+    ffmpeg_script = textwrap.dedent(
+        """
+        import sys, time
+        sys.stdin.buffer.read(16)
+        sys.stderr.write("  Stream #0:0: Video: rawvideo, bgr24, 16x12\\n")
+        sys.stderr.flush()
+        sys.stdout.buffer.write(bytes(16 * 12 * 3))
+        sys.stdout.buffer.flush()
+        time.sleep(0.3)
+        """
+    )
+    ffmpeg_cmd = fake_command(tmp_path, ffmpeg_script, name="fake_ffmpeg_crash.py")
+    monkeypatch.setattr(
+        wc.shutil, "which", lambda name: "fake-ffmpeg" if name == "ffmpeg" else None
+    )
+    monkeypatch.setattr(wc, "ffmpeg_command", lambda *_a, **_kw: ffmpeg_cmd)
+
+    cam = wc.WendyCamera("wendy:0", 16, 12, raw=False, view_command=wendy_cmd, start_timeout=10)
+    try:
+        wendy_proc = cam._procs[0]
+        deadline = time.monotonic() + 3.0
+        while wendy_proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # Wendy producer MUST have been stopped automatically without calling cam.release()!
+        assert wendy_proc.poll() is not None
+        assert not cam.isOpened()
     finally:
         cam.release()

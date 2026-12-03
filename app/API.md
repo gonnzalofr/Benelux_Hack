@@ -8,39 +8,113 @@ same PR and tell the other person.
 
 - All target and touch positions are **normalised screen coordinates**: `x` and `y` from `0.0` to
   `1.0`, measured from the **top-left** corner of the tablet screen. `x` goes right, `y` goes down.
-- The page shows each photo stretched to fill the whole screen (`object-fit: fill`), so a grab point
-  in the photo and a point on the screen are the same thing.
+- The page shows each 16:10 photo fitted uniformly (`object-fit: contain`), so objects keep their
+  true proportions on every tablet (portrait or landscape) and circles never stretch into ovals.
+  The server maps the photo's grab point to the same uniform fit and rotation.
 - Pixels are only sent for debugging (`touch_px`, `screen_px`). Millimetres are Task A/C's job.
+- "Screen" means the page's **viewport** (`innerWidth` x `innerHeight` CSS px). It changes when
+  Safari's address bar shows or hides, so run the page **full screen**, like the calibration board
+  page (`scripts/board_server.py`): see "Full screen" below.
+
+## Full screen
+
+- The **first tap** on the page only asks for full screen (`requestFullscreen`, or
+  `webkitRequestFullscreen` on Safari). It is **not** sent as a trial tap. Every later tap is sent,
+  even if full screen was refused or left. Opened from the iPad home screen (the page has
+  `<meta name="apple-mobile-web-app-capable" content="yes">`) there is no address bar, and the
+  first tap is sent like any other.
+- So: before a robot run, tap the page once with a finger. Otherwise the robot's first tap is
+  used up going full screen and the loop waits for a tap that never comes.
+- A small grey line in the bottom-right corner shows the viewport in CSS px, `devicePixelRatio`
+  and `fullscreen` / `standalone` / `NOT full screen`. It must match what the calibration board
+  page reported for the same tablet, or camera-located targets will be offset.
 
 ## Flow
 
 1. Someone calls `POST /api/next` (C's robot loop, or the page itself in "finger mode").
-2. The page polls `GET /api/current` about 3 times a second and redraws when `trial_id` changes.
+   Finger mode is **off** by default, so the robot loop is the only caller. Turn it on with the
+   checkbox or by opening `/?finger=1`.
+2. The page polls `GET /api/current` about 3 times a second and redraws when `trial_id` or `run_id` changes.
 3. When the screen is touched, the page sends `POST /api/tap`.
 4. A and C read results with `GET /api/taps` or straight from `results/taps.csv`.
 
 ## Endpoints (server on the laptop, port 5000 by default)
 
 ### `GET /`
-Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
+Serves `app/static/index.html` (with `app/static/screen.js`). Open `http://LAPTOP-IP:5000/` on the
+tablet: it is the only URL the tablet needs (see "Screen mode" below).
 
 ### `GET /api/current`
-The trial being shown now.
+The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
+(the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
-{"trial_id": 3, "object": "mug", "image": "/static/images/mug.jpg", "target": {"x": 0.42, "y": 0.61}}
+{"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00",
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}}
 ```
 `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`.
 
+`run_id` is when this server started (ISO 8601 text). `trial_id` starts again at 1 when the
+server restarts, so compare `run_id` too: a new `run_id` means a restart (the page redraws, the
+robot loop should ignore rows of other runs). Treat it as an opaque string.
+
 ### `POST /api/next`
-Starts a new trial: picks an object from `app/objects.json` and returns it in the same shape as
-`GET /api/current`. Optional body `{"object": "mug"}` to choose one.
+Starts a new trial: picks a random object from `app/objects.json` (never repeating the same object
+twice in a row when picking randomly) and returns it in the same shape as `GET /api/current`.
+Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead
+of a random one (a number of degrees; anything else is HTTP 400).
+
+### Scene: background and light
+Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
+```json
+"scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}
+```
+- `bg`: the table top the page draws behind the object. One of `plain`, `white`, `black`, `green`,
+  `wood`, `metal`, `cloth`, `concrete` (CSS in `index.html`, list in `BACKGROUNDS` in `server.py`).
+- `light_deg`: where the light comes from, clockwise from the top of the screen (0 = top,
+  90 = right, 180 = bottom, 270 = left), 0 to 360. The shadow falls on the opposite side.
+- `light`: light strength, 0 (dim, soft shadow) to 1 (bright, dark sharp shadow).
+
+The server picks a random scene for every `POST /api/next`. Set `APP_RANDOM_SCENE=0` in `.env`
+for a fixed scene (`plain`, light from 315°, strength 0.6). The `POST /api/next` body can choose
+any part: `{"bg": "metal", "light_deg": 90, "light": 1}`. A bad value answers HTTP 400 with a
+message. The target is never moved by the scene: only the look changes.
+
+### `GET /api/settings` and `POST /api/settings`: manual or random
+Settings say what every new trial uses. `null` (or `""`) means **random**; a value means **fixed**.
+```json
+{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0},
+ "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."]}
+```
+`POST` changes only the settings it names, e.g. `{"bg": "wood"}`, or `{"bg": null}` to make it
+random again; it answers like `GET`. A bad name or value answers HTTP 400 and changes nothing.
+They live on the server (reset when it restarts) and every `POST /api/next` uses them, so the robot
+loop needs no change. A value in the `POST /api/next` body still wins over the settings.
+
+On the page: the ⚙ button opens a panel to set them. In the address: `/?bg=wood&object=mug&light=0.8`
+sets those (others stay as it is); `/?random=1` puts everything back to random.
+
+### Rotation
+The page turns the photo **clockwise by `angle` degrees around the screen centre** (CSS
+`rotate`). The server turns the grab point the same way, so `target` is always where the grab point
+is on screen now. The angle is random between `-APP_MAX_ANGLE` and `+APP_MAX_ANGLE` (`.env`,
+default 180; set `APP_MAX_ANGLE=0` to turn rotation off; a value that is not a number >= 0 makes
+`POST /api/next` answer HTTP 500 with a message). It is `0` when the object has no photo or
+before the page has sent its screen size.
+
+`aspect` is the screen width / height the target was computed for (`null` before the page has sent
+its screen size). If the page's screen later has another shape (reloaded, resized, address bar
+shown), the page scales the photo around the turn so its grab point still sits on `target`. When a
+trial starts before the page has sent its screen size (`aspect` is `null` and `angle` is `0`), the
+page shifts the uniformly-fitted photo without stretching it so its grab point still sits on
+`target`. `target` never changes during a trial, so the robot loop and the page always agree on it.
 
 ### `POST /api/tap`
 Sent by the page on every touch.
 ```json
 {
   "trial_id": 3,
+  "run_id": "2026-12-03T15:02:11+01:00",
   "touch": {"x": 0.44, "y": 0.60},
   "touch_px": {"x": 563, "y": 480},
   "screen_px": {"w": 1280, "h": 800},
@@ -51,22 +125,177 @@ Reply:
 ```json
 {"ok": true, "error": {"dx": 0.02, "dy": -0.01, "dist": 0.0224}}
 ```
-`error` = touch minus target, in normalised units. A tap with an old `trial_id` is still saved.
+`error` = touch minus target, in normalised units, against **the target of the tap's own
+trial** (`trial_id`), not the one shown now: a late tap for trial 3 that arrives after trial 4
+started is still scored against trial 3's target, object and angle. The server remembers the last
+1000 trials for this.
+A tap sent with `trial_id` 0 (the sender saw no target) is saved with empty target and error
+columns, and `error` is `null`, even if a trial has started since.
+A tap for a trial the server doesn't know (it restarted, the trial is more than 1000 trials old,
+or the optional `run_id` is not this server's) is saved with empty `object`, target, error and
+`angle_deg` columns; the reply has `error: null` and a `note` saying why:
+```json
+{"ok": true, "error": null, "note": "trial 7 is unknown to this server run (...): tap saved without target or error"}
+```
+`run_id` in the tap is optional (the robot loop's simulated tapper doesn't send it); the page
+sends the `run_id` of the trial it tapped.
+**One tap per trial:** a second tap with the same `trial_id` (not 0) and `run_id` is not saved; the
+reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
+The page also ignores touches until the next target.
+
+**Not in app mode:** while the screen mode (below) is `board`, `latency` or `blank`, every tap is
+refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}` and
+nothing is saved or marked as tapped (the page doesn't send them either).
 
 ### `GET /api/taps`
-All saved taps as a JSON list, newest last. Optional `?since=TRIAL_ID` returns only later trials.
+Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
+Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for `?since=-1`.
+
+## Screen mode: one URL for everything on the tablet
+
+The tablet opens `http://LAPTOP-IP:5000/` **once** and is tapped once for full screen. After that,
+scripts switch what that same page shows, without a reload (so full screen is kept):
+
+| mode | the page shows | taps |
+|---|---|---|
+| `app` (default) | the tap app above | sent as trial taps |
+| `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
+| `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
+| `blank` | black | ignored |
+
+The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
+The board, clock and blank views live in `app/static/screen.js`, as a layer over the app. A
+`calibration` mode (the 4-corner one proposed below) may be added later.
+Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`)
+or from Python with `benelux_hack.screen.set_screen("board")`.
+
+### `GET /api/screen`
+```json
+{"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
+ "modes": ["app", "board", "latency", "blank"],
+ "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
+```
+The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
+the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
+tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
+view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
+`standalone` or `browser` as in "Full screen" above.
+
+### `POST /api/screen`
+Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
+`version` goes up by one on every POST, even for the same mode (e.g. to redraw the board). An
+unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not saved: a server
+restart starts in `app`.
+
+### `GET /board.png?w=&h=`
+The board image for a viewport of `w` x `h` **physical** pixels (`200..8192` per side, up to
+36M pixels total, square >= 10 px), white around a board
+centred on it; pixel pitch from `TABLET_PPI` (`.env`, default 264). Header `X-Square-Mm`: the
+square size. With `save=1` plus `css_w`, `css_h`, `dpr` and `display` it also writes
+`results/board.json` exactly like `scripts/board_server.py` (`screen_px`, `mm_per_px`, `squares`,
+`margin_px`, `marker_ratio`, `square_mm`, `css_px`, `device_pixel_ratio`, `display`, `fullscreen`,
+`client`, `saved_at`). The page sends `save=1` only after it was tapped (it is the tablet), so a
+laptop tab showing the board saves nothing. Needs OpenCV (HTTP 500 with a message without it).
+
+### `GET /time` and `GET /api/latency_markers`
+`/time` is the laptop clock, `{"ms": 1796308701048.08}` (ms since the epoch); the clock view syncs
+to it over several requests and keeps the one with the shortest round trip.
+`/api/latency_markers` is `{"slot_ms": 100, "n": 50, "bits": [...]}`: each id's `DICT_4X4_50`
+marker as rows of 0/1 with its border, 1 = white (`src/benelux_hack/latency.py`).
 
 ## `results/taps.csv` (gitignored)
 
 One row per tap, columns in this order:
 
-`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time`
+`trial_id, object, target_x, target_y, touch_x, touch_y, dx, dy, dist, touch_px_x, touch_px_y, screen_w, screen_h, server_time, angle_deg, run_id, bg, light_deg, light`
 
-`server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
+`angle_deg` is the photo rotation of that trial. `run_id` is the tap's server run (the `run_id`
+sent with the tap, or this server's `run_id` when omitted; see `GET /api/current`), so rows with
+the same `trial_id` from different runs can be told apart. `bg`, `light_deg` and `light` are its
+scene (see "Scene" above; empty for trial 0 or unknown trials).
+New columns are only ever added at the end. If `taps.csv` has other columns (written by an
+older server), the server renames it to `taps-old-<date>-<time>.csv` (before the next trial or tap)
+and starts a new file.
+`GET /api/taps` returns these rows as they are in the CSV: every value is a string (empty for
+"none"). `server_time` is ISO 8601 with time zone. Coordinates are normalised as above.
 
 ## `app/objects.json`
 
 ```json
-[{"object": "mug", "image": "mug.jpg", "grab": {"x": 0.5, "y": 0.4}}]
+[{"object": "mug", "image": "mug.svg", "grab": {"x": 0.625, "y": 0.5}}]
 ```
-`image` is a file name inside `app/static/images/` (or `null`). `grab` is normalised.
+`image` is a file name inside `app/static/images/` (or `null`). `grab` is normalised and is the
+grab point **before** rotation. Pictures are top-down views, 16:10, object near the middle.
+
+---
+
+## PROPOSED: calibration mode (not implemented yet)
+
+> **Status: PROPOSED.** Owner: **Tuana** (the page; the server part with her teammate). Nothing in
+> this section exists yet, and the contract above stays as it is until it is built. When it is,
+> move this into the contract above in the same PR. Why: the setup is reassembled every time, so a
+> 4-corner calibration runs before every run
+> ([docs/SETUP_AND_CALIBRATION.md](../docs/SETUP_AND_CALIBRATION.md)). Today those taps are
+> ordinary trials, scored against whatever object was shown (#25 item 7).
+
+### Request a corner: `POST /api/next` with `calibration`
+
+```json
+{"calibration": true, "corner": 0}
+```
+
+- `corner`: `0` top-left, `1` top-right, `2` bottom-right, `3` bottom-left.
+- The target is the corner inset by about 100 CSS px of the full-screen viewport, sent normalised
+  like every coordinate. On the demo iPad (iPad A16 11-inch, landscape, 1180 x 820 CSS px =
+  2360 x 1640 physical px) that is `x` = 0.085 or 0.915 and `y` = 0.122 or 0.878, about 19 mm from
+  the edges, which keeps all four corners inside the Dobot's workspace box (docs/DOBOT.md) when
+  the iPad is centred 220 mm in front of the base.
+  Optional `"inset": {"x": 0.085, "y": 0.122}` (normalised) overrides it.
+- It is a normal trial: it takes the next `trial_id`, and the one-tap-per-trial rule applies.
+- Reply (and `GET /api/current` while it is shown): the usual shape plus three fields.
+
+```json
+{"trial_id": 12, "object": null, "image": null, "target": {"x": 0.085, "y": 0.122},
+ "calibration": true, "corner": 0, "calibration_id": "2026-12-03T15:02:11+01:00"}
+```
+
+`calibration_id` is the server time (ISO 8601) when corner 0 was requested; corners 1-3 reuse it.
+Normal trials return `"calibration": false` and no `corner` or `calibration_id`.
+
+### What the page shows
+
+- No photo: a plain dark screen with a thin white crosshair and a small ring centred exactly on
+  `target`, and "Calibration: corner 1 of 4" in small text well away from the corner.
+- No error display. Touches are ignored until the next target, as for normal trials.
+- Finger testing: with finger mode on, a "calibrate" button walks corners 0-3 itself (one
+  `POST /api/next` after each touch), then goes back to normal targets. With finger mode off (the
+  robot), the page never calls `/api/next`.
+
+### What the server stores
+
+- `POST /api/tap` is unchanged. If its `trial_id` is a calibration trial, the tap is written to
+  `results/calibration.csv` and **not** to `results/taps.csv`; the reply adds `"calibration": true`.
+- `results/calibration.csv` (gitignored), one row per corner tap, columns in this order:
+  `calibration_id, trial_id, corner, target_x, target_y, touch_x, touch_y, touch_px_x, touch_px_y, screen_w, screen_h, server_time`
+- `GET /api/taps` never returns calibration taps.
+- New `GET /api/calibration?id=latest` (or an exact id): that calibration's taps, numbers as
+  numbers (not strings), `complete` once all 4 corners are in:
+
+```json
+{"calibration_id": "2026-12-03T15:02:11+01:00", "complete": false,
+ "taps": [{"trial_id": 12, "corner": 0, "target": {"x": 0.085, "y": 0.122},
+           "touch": {"x": 0.087, "y": 0.119}, "screen_px": {"w": 1180, "h": 820}}]}
+```
+
+### How `scripts/run_tap_bench.py --calibrate` would use it
+
+Today `calibrate_via_app` (`src/benelux_hack/bench_app.py`) runs 4 ordinary trials
+(`POST /api/next`), ignores their targets and commands the guess frame's corners. With this mode:
+
+1. For corner k = 0..3: `POST /api/next {"calibration": true, "corner": k}`, command
+   `norm_to_mm(guess, target)` (so the arm aims at the crosshair), tap, then poll
+   `GET /api/calibration?id=<calibration_id>` until corner k's touch arrives.
+2. Fit `TabletFrame.from_taps(touches_px, commands, size_px)` exactly as today.
+3. Keep `calibration_id` and `screen_px` for the run. The run uses only the calibration it just
+   made, never an older one, and stops if a later tap's `screen_px` differs from the calibration's
+   (the viewport changed: recalibrate).

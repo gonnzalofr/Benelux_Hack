@@ -29,11 +29,28 @@ is excellent for flat objects on the glass (`ray_plane`) but cannot measure heig
 calibration error dominates every number above, so the calibration below matters more than the
 exact mounting. Mount both cameras rigidly: a bumped camera means re-running the `pose` step.
 
+## Requirements
+
+- **OpenCV >= 4.7** is required for `cv2.aruco.CharucoDetector`, `ArucoDetector`, and
+  `CharucoBoard`.
+- **`opencv-python-headless` caveat in the `lerobot` env:** `lerobot` installs
+  `opencv-python-headless`, which has no GUI backend (`cv2.imshow` fails on interactive steps
+  such as `focus`, `views`, and `locate`). On a laptop running interactive calibration windows,
+  uninstall `opencv-python-headless` first and install `opencv-python>=4.7` (or
+  `opencv-contrib-python>=4.7`) — do not keep both installed in the same environment.
+
 ## At the table
 
-1. `python scripts/board_server.py`, open `http://LAPTOP-IP:8060/` on the tablet and tap once for
-   full screen. It sizes the board to the tablet's viewport in physical pixels and, after that tap,
-   saves the viewport it really used to `results/board.json`: physical and CSS pixels,
+1. `python app/server.py`, open `http://LAPTOP-IP:5000/` on the tablet **once** and tap once for
+   full screen. That one page shows the tap app, the board, the latency clock or a blank screen,
+   switched from the laptop without touching the tablet (app/API.md "Screen mode"):
+   `python scripts/ipad_screen.py board` (and `app`, `latency`, `blank`).
+   `camera_calibrate.py focus|views|pose` switch it to the board themselves and back to the app
+   at the end; `camera_latency.py` switches it to the clock. (The old standalone pages,
+   `python scripts/board_server.py` on 8060 and `scripts/latency_page.py` on 8061, still work
+   without the app server; the scripts then warn that they could not switch the tablet.)
+   The board view sizes the board to the tablet's viewport in physical pixels and, once the page
+   was tapped, saves the viewport it really used to `results/board.json`: physical and CSS pixels,
    `devicePixelRatio` and whether it was full screen (or a Home Screen web app). Opening the page
    on the laptop without tapping saves nothing. The status line shows the square size in mm:
    check one square with a ruler (a wrong `TABLET_PPI` or iPad Display Zoom shows up here).
@@ -58,7 +75,9 @@ exact mounting. Mount both cameras rigidly: a bumped camera means re-running the
      press SPACE for each. Q quits. The views folder keeps a copy of `board.json`; `views` refuses
      to mix views of a different board.
    - `python scripts/camera_calibrate.py intrinsics --cam 1`: the lens model. Good if RMS < 0.5 px.
-     Views whose corners are too few or lie along one line are skipped (and counted).
+     Views whose corners are too few or lie along one line are skipped (and counted). The saved
+     `cam<id>_intrinsics.json` also records that camera's focus, so `pose` and `locate` reuse each
+     camera's own calibrated focus automatically when `--focus` is not passed.
    - Put the tablet flat where it stays, then `python scripts/camera_calibrate.py pose --cam 1`.
      It averages 10 frames, prints how far single-frame poses spread, and does not save if the
      reprojection error is over 0.5 px (`--max-rms`). The last frame is saved next to it to look
@@ -84,10 +103,11 @@ of `--cam 1`). It only ever talks to `WENDY_DEVICE` from `.env`, passed explicit
 
 1. Plug both C920s into the Jetson's USB ports (one per port, no hub).
 2. `python scripts/camera_calibrate.py list` (or `wendy device camera list --device <ours>`)
-   shows each camera with the spec to pass: `wendy:0`, `wendy:1`, or the stable form
+   shows each camera with the spec to pass: `wendy:0`, `wendy:2`, or the stable form
    `wendy:by-id:usb-046d_HD_Pro_Webcam_C920_<serial>-video-index0`, which survives re-plugging
-   and reboots. The JSON list has no id field, so `list` numbers cameras by their position;
-   check it against the ID column of `wendy device camera list` if in doubt.
+   and reboots. `wendy --json device camera list` reports each camera's real `id` (omitting `id`
+   only when it is `0`, so a camera without an `id` field is `wendy:0`); IDs are **not** list
+   positions (for example, two C920s can appear as `wendy:0` and `wendy:2`).
 3. Use it like a webcam index: `camera_calibrate.py focus --cam wendy:0`, then `views`,
    `intrinsics`, `pose`, and `locate --cams wendy:0,wendy:1` (or `CAMERAS=wendy:0,wendy:1` in
    `.env`). Results go to `results/cameras/camwendy0_*`, apart from any laptop webcam's.
@@ -109,7 +129,9 @@ and `pose` reprojection as usual; if they are worse than with the same camera on
 it into the laptop for calibration.
 
 **Latency.** `read()` always returns the newest frame (older ones are dropped), and
-`WendyCamera.frame_time` is when it reached the laptop; Wendy's stream carries no capture time.
+`WendyCamera.read_timed()` returns `(ok, frame, arrival_time)` from the same locked snapshot
+(`WendyCamera.frame_time` is also updated when each frame reaches the laptop; Wendy's stream
+carries no capture time).
 The C920s are captured as MJPEG, so Wendy has no raw frames for them at any size: they always
 come as H.264, software-encoded on the Jetson, with no B-frames and a delimiter before each frame.
 `WendyCamera` cuts the stream at those delimiters and decodes each frame the moment it arrives
@@ -134,9 +156,11 @@ and the link. For a live view or tracking, 1280x720 gives more fps and a bit les
 End to end, from the light leaving the tablet to the frame in Python, with a clock on the tablet:
 
 1. Close anything else using the cameras (e.g. `camera_view.py`; `netstat -ano | findstr 8092`).
-2. `python scripts/latency_page.py` (port `LATENCY_PORT`, default 8061), then open
-   `http://LAPTOP-IP:8061/` on the iPad, tap once for full screen, and lay it in view of both
-   cameras. The page shows ArUco marker `floor(laptop_ms / 100) % 50` from `DICT_4X4_50` (not the
+2. The iPad shows the clock on the app's one URL (`http://LAPTOP-IP:5000/`, opened once and tapped
+   once for full screen): `camera_latency.py` switches it to `latency` itself (or
+   `python scripts/ipad_screen.py latency`) and back to `app` at the end. Lay it in view of both
+   cameras. (Standalone alternative: `python scripts/latency_page.py`, port `LATENCY_PORT`,
+   default 8061, `http://LAPTOP-IP:8061/`.) The page shows ArUco marker `floor(laptop_ms / 100) % 50` from `DICT_4X4_50` (not the
    board's dictionary), synced to the laptop's clock over HTTP: the corner shows the sync round
    trip, and the clock is good to about half of it.
 3. `python scripts/camera_latency.py --cams wendy:0,wendy:1 --seconds 10` (or local indices).

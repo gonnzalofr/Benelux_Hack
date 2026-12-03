@@ -35,8 +35,24 @@ from .board import DICTIONARY, BoardSpec
 OBJECT_MARKER_IDS = range(90, 100)  # ids for markers stuck on objects (not used by the board)
 
 
+def _require_aruco(*attrs: str):
+    """Return cv2.aruco after checking OpenCV >= 4.7 exposes the required ArUco APIs."""
+    aruco = getattr(cv2, "aruco", None)
+    missing = [attr for attr in attrs if aruco is None or not hasattr(aruco, attr)]
+    if aruco is None or missing:
+        version = getattr(cv2, "__version__", "unknown")
+        detail = "cv2.aruco module" if aruco is None else ", ".join(missing)
+        raise RuntimeError(
+            f"OpenCV {version} is missing {detail}: install OpenCV >= 4.7 with ArUco support "
+            "(e.g. `pip install 'opencv-python>=4.7'` or `'opencv-contrib-python>=4.7'`; "
+            "see docs/CAMERAS.md)"
+        )
+    return aruco
+
+
 def _dictionary(name: str = DICTIONARY) -> cv2.aruco.Dictionary:
-    return cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, name))
+    aruco = _require_aruco("getPredefinedDictionary", name)
+    return aruco.getPredefinedDictionary(getattr(aruco, name))
 
 
 def n_board_markers(spec: BoardSpec) -> int:
@@ -50,7 +66,8 @@ def n_board_markers(spec: BoardSpec) -> int:
 
 def charuco_board(spec: BoardSpec) -> cv2.aruco.CharucoBoard:
     """The ChArUco board in mm (square/marker lengths are whole pixels times the pixel pitch)."""
-    return cv2.aruco.CharucoBoard(spec.squares, spec.square_mm, spec.marker_mm, _dictionary())
+    aruco = _require_aruco("CharucoBoard")
+    return aruco.CharucoBoard(spec.squares, spec.square_mm, spec.marker_mm, _dictionary())
 
 
 def board_image(spec: BoardSpec) -> np.ndarray:
@@ -83,7 +100,8 @@ def detect(
     Set refine_win=0 to keep OpenCV's raw corners.
     """
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    corners, ids, _, _ = cv2.aruco.CharucoDetector(charuco_board(spec)).detectBoard(gray)
+    aruco = _require_aruco("CharucoDetector")
+    corners, ids, _, _ = aruco.CharucoDetector(charuco_board(spec)).detectBoard(gray)
     if ids is None or len(ids) == 0:
         return np.zeros((0, 2)), np.zeros(0, int)
     if refine_win > 0:
@@ -142,24 +160,30 @@ class Intrinsics:
     rms: float  # calibration RMS reprojection error, px
     image_size: tuple[int, int]  # (width, height) px
     n_views: int = 0  # views the calibration actually used
+    focus: int | None = None  # fixed C920 focus used when calibrated, if known
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "K": np.asarray(self.K).tolist(),
             "dist": np.asarray(self.dist).ravel().tolist(),
             "rms": float(self.rms),
             "image_size": list(self.image_size),
             "n_views": int(self.n_views),
         }
+        if self.focus is not None:
+            data["focus"] = int(self.focus)
+        return data
 
     @classmethod
     def from_dict(cls, d: dict) -> Intrinsics:
+        raw_focus = d.get("focus")
         return cls(
             np.array(d["K"], float),
             np.array(d["dist"], float),
             float(d["rms"]),
             (int(d["image_size"][0]), int(d["image_size"][1])),
             int(d.get("n_views", 0)),
+            None if raw_focus is None else int(raw_focus),
         )
 
     def save(self, path: str | Path) -> None:
@@ -368,8 +392,10 @@ def _triangulate(observations: Sequence[Observation]) -> tuple[np.ndarray, np.nd
     X = vt[-1, :3] / vt[-1, 3]
 
     def check_in_front(X: np.ndarray) -> None:
+        if not np.all(np.isfinite(X)):
+            raise ValueError("triangulation produced a non-finite point")
         for k, (_, pose, _) in enumerate(observations):
-            if (pose.R @ X + pose.t)[2] <= 1.0:
+            if not ((pose.R @ X + pose.t)[2] > 1.0):
                 raise ValueError(f"the rays meet behind camera {k}: they see different things")
 
     for _ in range(5):  # Gauss-Newton on reprojection error (pixels, undistorted)
@@ -382,7 +408,7 @@ def _triangulate(observations: Sequence[Observation]) -> tuple[np.ndarray, np.nd
             dproj = np.array([[1 / c[2], 0, -c[0] / c[2] ** 2], [0, 1 / c[2], -c[1] / c[2] ** 2]])
             J += list(f[:, None] * (dproj @ pose.R))
         sv = np.linalg.svd(np.array(J), compute_uv=False)
-        if sv[-1] < 1e-3 * sv[0]:
+        if not np.all(np.isfinite(sv)) or sv[0] == 0 or sv[-1] < 1e-3 * sv[0]:
             raise ValueError("the rays are almost parallel: the cameras are too close together")
         step = np.linalg.lstsq(np.array(J), -np.array(r), rcond=None)[0]
         X = X + step
@@ -429,7 +455,7 @@ def triangulate_robust(
             except ValueError as error:
                 last_error = str(error)
                 continue
-            if errors.max() > max_reproj_px:
+            if not np.all(np.isfinite(errors)) or errors.max() > max_reproj_px:
                 last_error = f"the cameras disagree by {errors.max():.0f} px"
                 continue
             if best is None or errors.max() < best.reproj_px.max():
@@ -481,7 +507,8 @@ def detect_marker(
     corners) is the exact image of the marker's centre under perspective.
     """
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    corners, ids, _ = cv2.aruco.ArucoDetector(_dictionary(dictionary)).detectMarkers(gray)
+    aruco = _require_aruco("ArucoDetector")
+    corners, ids, _ = aruco.ArucoDetector(_dictionary(dictionary)).detectMarkers(gray)
     if ids is None:
         return None
     for c, i in zip(corners, ids.ravel(), strict=True):
@@ -490,6 +517,8 @@ def detect_marker(
             l1 = np.cross([*p[0], 1.0], [*p[2], 1.0])
             l2 = np.cross([*p[1], 1.0], [*p[3], 1.0])
             h = np.cross(l1, l2)
+            if not np.isfinite(h[2]) or abs(h[2]) < 1e-12:
+                continue
             return (float(h[0] / h[2]), float(h[1] / h[2]))
     return None
 

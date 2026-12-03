@@ -1,0 +1,730 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tap Bench Accuracy</title>
+<style>
+  /* Dark, quiet and high-contrast for a projector: readable from 3 m, no external assets.
+     Colours were checked for colour-blind separation and 3:1 contrast on --surface. */
+  :root {
+    --page: #08090a; --surface: #111214; --border: rgba(255, 255, 255, .08);
+    --border-strong: rgba(255, 255, 255, .16);
+    --text: #f7f8f8; --text-2: #8a8f98; --text-3: #62666d;
+    --grid: #1d1e21; --dot: #5d6270;
+    --accent: #7c84f6; --good: #40b57f; --warn: #e8a23a; --bad: #d9434a;
+    --success-text: #53c587;
+    --font: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; color: var(--text); font-family: var(--font);
+    -webkit-font-smoothing: antialiased; }
+  body { background:
+      radial-gradient(1100px 520px at 50% -12%, rgba(124, 132, 246, .16), transparent 62%),
+      var(--page); }
+  main { display: grid; grid-template-rows: auto auto minmax(300px, 1fr); gap: 16px; height: 100%;
+    max-width: 1680px; margin: 0 auto; padding: 18px max(16px, 2.4vw) 22px; }
+
+  /* Top bar */
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: clamp(14px, 1.15vw, 18px); }
+  .logo { width: 22px; height: 22px; border-radius: 6px;
+    background: linear-gradient(135deg, #a5abff, var(--accent) 55%, #4b52c8);
+    box-shadow: 0 0 18px rgba(124, 132, 246, .45); }
+  .brand b { font-weight: 600; letter-spacing: -.01em; }
+  .brand span { color: var(--text-3); }
+  .live { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px;
+    border: 1px solid var(--border); border-radius: 999px; background: rgba(255, 255, 255, .03);
+    color: var(--text-2); font-size: clamp(12px, 1vw, 15px); font-variant-numeric: tabular-nums; }
+  .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+  .live.on .pulse { background: var(--good); animation: pulse 1.8s ease-out infinite; }
+  .live.err .pulse { background: var(--bad); }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(64, 181, 127, .55); }
+    100% { box-shadow: 0 0 0 9px rgba(64, 181, 127, 0); }
+  }
+
+  /* Cards */
+  .card { position: relative; min-width: 0; border: 1px solid var(--border); border-radius: 14px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, .008)),
+      var(--surface);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 12px 40px rgba(0, 0, 0, .35); }
+  .label { color: var(--text-2); font-size: clamp(12px, 1vw, 16px); font-weight: 500; }
+  .top { display: grid; gap: 16px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, .6fr); }
+  .top .card { padding: clamp(16px, 1.6vw, 26px); }
+
+  /* With the tablet app's log there is a fourth card: the object of the last tap */
+  .top:has(.object:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, .7fr) minmax(0, .95fr) minmax(0, .62fr); }
+  .object { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .object[hidden] { display: none; }
+  .object-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .object-name { display: flex; align-items: baseline; gap: 10px; color: var(--text-2);
+    font-size: clamp(12px, 1vw, 15px); }
+  .object-name b { color: var(--text); font-size: clamp(20px, 1.9vw, 30px); font-weight: 600;
+    letter-spacing: -.02em; text-transform: capitalize; }
+  /* A copy of the tablet screen, zoomed on its middle; its shape is the tablet's, as tall as the
+     card allows */
+  .screen { position: relative; flex: 1 1 0; min-height: 90px; max-width: 100%; align-self: center;
+    aspect-ratio: 1.6; overflow: hidden; border-radius: 10px;
+    background: #0b0c0e; border: 1px solid var(--border-strong); }
+  /* Tablet table-top backgrounds from app/static/index.html (shown when taps.csv logs bg). */
+  .screen.bg-plain    { background: radial-gradient(circle at 50% 45%, #f4f1ec 0%, #dcd6cc 100%); }
+  .screen.bg-white    { background: #fafafa; }
+  .screen.bg-black    { background: #161616; }
+  .screen.bg-green    { background: #2f7a4f; }
+  .screen.bg-wood     { background:
+    repeating-linear-gradient(91deg, rgba(60, 30, 10, .10) 0 1px, transparent 1px 7px),
+    repeating-linear-gradient(89deg, #b5814c 0 22px, #a8733f 22px 36px, #bf8b55 36px 60px); }
+  .screen.bg-metal    { background:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, .10) 0 1px, rgba(0, 0, 0, .05) 1px 3px),
+    linear-gradient(135deg, #9aa0a6, #d9dcdf 45%, #8b9096); }
+  .screen.bg-cloth    { background:
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, .13) 0 2px, transparent 2px 6px),
+    repeating-linear-gradient(-45deg, rgba(0, 0, 0, .14) 0 2px, transparent 2px 6px),
+    #3d5d8f; }
+  .screen.bg-concrete { background:
+    radial-gradient(rgba(0, 0, 0, .13) 1px, transparent 1.6px) 0 0 / 7px 7px,
+    radial-gradient(rgba(255, 255, 255, .18) 1px, transparent 1.6px) 3px 4px / 11px 11px,
+    linear-gradient(160deg, #b0ada8, #96938e); }
+  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+    transform-origin: 50% 50%; }
+  .screen .light { position: absolute; inset: 0; pointer-events: none; }
+  .mark { position: absolute; border-radius: 50%; transform: translate(-50%, -50%);
+    pointer-events: none; }
+  .mark.ring { width: 16px; height: 16px; border: 2px solid var(--good);
+    box-shadow: 0 0 10px rgba(64, 181, 127, .7); }
+  .mark.hit { width: 8px; height: 8px; background: var(--bad); box-shadow: 0 0 0 2px #0b0c0e; }
+  /* Crisp edge on textured/light/green table tops so target and tap stay readable on any scene. */
+  .screen.has-bg .mark.ring { border-color: #00c853;
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .92), inset 0 0 0 1px rgba(255, 255, 255, .7),
+      0 0 8px rgba(0, 0, 0, .45); }
+  .screen.has-bg .mark.hit { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .92); }
+  .object-key { display: flex; gap: 12px; color: var(--text-3); font-size: clamp(11px, .9vw, 13px); }
+  .object-key span { display: inline-flex; align-items: center; gap: 6px; }
+  .object-key .mark { position: static; transform: none; display: inline-block; }
+  .object-key .mark.ring { width: 10px; height: 10px; box-shadow: none; }
+  .object-key .mark.hit { width: 7px; height: 7px; box-shadow: none; }
+  .hero-row { display: flex; align-items: baseline; gap: .2em; margin-top: 6px; }
+  .big { font-size: clamp(72px, 9.5vw, 168px); font-weight: 600; line-height: .9;
+    letter-spacing: -.045em;
+    background: linear-gradient(180deg, #ffffff 30%, #a9aebb);
+    -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .big.fresh { animation: fresh .45s ease-out; }
+  @keyframes fresh { from { opacity: .35; transform: translateY(6px); } }
+  .unit { margin-left: .15em; font-size: clamp(22px, 2.4vw, 40px); font-weight: 500;
+    color: var(--text-3); }
+  .chip { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; padding: 5px 12px;
+    border-radius: 999px; border: 1px solid var(--border); background: rgba(255, 255, 255, .03);
+    font-size: clamp(12px, 1vw, 15px); color: var(--text); }
+  .chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+  .chip.good i { background: var(--good); box-shadow: 0 0 10px var(--good); }
+  .chip.warn i { background: var(--warn); box-shadow: 0 0 10px var(--warn); }
+  .chip.bad i { background: var(--bad); box-shadow: 0 0 10px var(--bad); }
+
+  /* Correction: uncorrected vs corrected error, same taps */
+  .compare { display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
+  .compare-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .better { font-size: clamp(34px, 3.8vw, 64px); font-weight: 600; letter-spacing: -.035em;
+    line-height: 1; }
+  .better small { display: block; margin-top: 6px; font-size: clamp(12px, 1vw, 15px);
+    font-weight: 500; letter-spacing: 0; color: var(--success-text); }
+  .bars { display: grid; gap: 12px; }
+  .bar { display: grid; grid-template-columns: minmax(80px, auto) 1fr auto; align-items: center;
+    gap: 12px; font-size: clamp(13px, 1.05vw, 17px); color: var(--text-2); }
+  .bar b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; min-width: 4.5em;
+    text-align: right; }
+  .track { height: 10px; border-radius: 999px; background: rgba(255, 255, 255, .05); overflow: hidden; }
+  .fill { height: 100%; width: 0; border-radius: 999px; transition: width .6s cubic-bezier(.2, .8, .2, 1); }
+  .fill.raw { background: #4a4e5a; }
+  .fill.corr { background: linear-gradient(90deg, #5f67e6, var(--accent));
+    box-shadow: 0 0 14px rgba(124, 132, 246, .5); }
+
+  /* Taps */
+  .count { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
+  .count b { display: block; font-size: clamp(34px, 3.8vw, 64px); font-weight: 600;
+    letter-spacing: -.035em; line-height: 1; margin-top: 6px; }
+  .count p { margin: 0; color: var(--text-2); font-size: clamp(12px, 1vw, 15px); }
+  .count p strong { color: var(--text); font-weight: 600; }
+
+  /* Chart */
+  .chart-card { display: grid; grid-template-rows: auto 1fr; padding: clamp(14px, 1.4vw, 22px)
+    clamp(14px, 1.4vw, 22px) 10px; }
+  .chart-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px 24px;
+    flex-wrap: wrap; padding-bottom: 6px; }
+  .title { font-size: clamp(15px, 1.25vw, 20px); font-weight: 600; letter-spacing: -.01em; }
+  .subtitle { margin-top: 2px; color: var(--text-3); font-size: clamp(12px, .95vw, 15px); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--text-2);
+    font-size: clamp(12px, .95vw, 15px); }
+  .legend span { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .k { display: inline-block; }
+  .k.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
+  .k.line { width: 16px; height: 2px; border-radius: 2px; background: var(--accent); }
+  .k.target { width: 16px; border-top: 2px dashed var(--good); }
+  .k.bump { width: 2px; height: 14px; background: var(--bad); }
+  .plot { position: relative; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+  .flag { position: absolute; top: 6px; display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 11px; border-radius: 999px; white-space: nowrap; pointer-events: none;
+    border: 1px solid var(--border-strong); background: rgba(17, 18, 20, .88);
+    backdrop-filter: blur(6px); font-size: clamp(12px, 1vw, 15px); color: var(--text); }
+  .flag i { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+  .flag em { font-style: normal; color: var(--text-2); }
+  .flag em.ok::before { content: "✓ "; color: var(--good); }
+  .tip { position: absolute; z-index: 2; min-width: 150px; padding: 10px 12px; border-radius: 10px;
+    pointer-events: none; border: 1px solid var(--border-strong); background: rgba(22, 23, 26, .96);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5); font-size: 13px; color: var(--text-2); }
+  .tip .v { color: var(--text); font-size: 18px; font-weight: 600; }
+  .tip .row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .tip .row b { margin-left: auto; color: var(--text); font-weight: 600; }
+  .tip .row i { width: 12px; height: 2px; border-radius: 2px; background: var(--accent); }
+
+  @media (max-width: 900px) {
+    main { height: auto; grid-template-rows: auto auto 460px; }
+    .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr 1fr; }
+    .top .hero { grid-column: 1 / -1; }
+    .screen { flex: none; width: 100%; } /* the page scrolls here: the screen sets its own height */
+  }
+  @media (max-width: 520px) {
+    .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .live.on .pulse, .big.fresh { animation: none; }
+    .fill { transition: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><b>Tap bench</b>
+      <span>/ self-calibrating accuracy</span></div>
+    <div class="live" id="live"><span class="pulse" aria-hidden="true"></span>
+      <span id="status">Waiting for taps…</span></div>
+  </header>
+
+  <section class="top">
+    <article class="card hero">
+      <div class="label">Last tap error</div>
+      <div class="hero-row"><span class="big" id="last">–</span><span class="unit">mm</span></div>
+      <div class="chip" id="chip"><i aria-hidden="true"></i><span id="chipText">Waiting for the first tap</span></div>
+    </article>
+
+    <!-- The object of the last tap, as the tablet showed it: the picture, its target and where the
+         tap landed. Hidden without the tablet app's log (e.g. a simulator run). -->
+    <article class="card object" id="replay" hidden>
+      <div class="object-head">
+        <div class="label">Object</div>
+        <div class="object-key"><span><i class="mark ring"></i>target</span><span><i class="mark hit"></i>tap</span></div>
+      </div>
+      <div class="object-name"><b id="objName">–</b><span id="objMeta"></span></div>
+      <div class="screen" id="screen" role="img" aria-label="The last target and tap on the tablet">
+        <img id="objImg" alt="" hidden>
+        <div class="light" id="objLight" aria-hidden="true"></div>
+        <i class="mark ring" id="ringMark"></i><i class="mark hit" id="hitMark"></i>
+      </div>
+    </article>
+
+    <article class="card compare">
+      <div class="compare-head">
+        <div class="label">Correction, last 20 taps</div>
+        <div class="better" id="better">–<small id="betterNote">less error</small></div>
+      </div>
+      <div class="bars">
+        <div class="bar" title="touch minus command: the error without the correction (arm, tablet mounting, calibration and touch noise)"><span>Uncorrected</span><div class="track"><div class="fill raw" id="rawBar"></div></div><b id="raw">–</b></div>
+        <div class="bar"><span>Corrected</span><div class="track"><div class="fill corr" id="recentBar"></div></div><b id="recent">–</b></div>
+      </div>
+    </article>
+
+    <article class="card count">
+      <div><div class="label">Taps</div><b id="taps">0</b></div>
+      <p><strong id="hits">–</strong> of the last 20 within 1 mm</p>
+    </article>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-head">
+      <div>
+        <div class="title">Error per tap</div>
+        <div class="subtitle">Distance from the target, in mm. The line is a rolling mean of 5 taps that restarts after a bump.</div>
+      </div>
+      <div class="legend">
+        <span><i class="k dot"></i>Each tap</span>
+        <span><i class="k line"></i>Rolling mean</span>
+        <span><i class="k target"></i>1 mm target</span>
+        <span><i class="k bump"></i>Bump</span>
+      </div>
+    </div>
+    <div class="plot" id="plotBox">
+      <canvas id="plot" role="img" aria-label="Error per tap in millimetres"></canvas>
+      <div id="flags"></div>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+  </section>
+</main>
+<script>
+// Data source: ?csv=<url> wins; on a Hugging Face Space, the public results dataset; else the
+// local chart server's /trials.csv (scripts/live_chart.py).
+const DATASET_CSV =
+  "https://huggingface.co/datasets/VitruvianHackathon/tap-bench-results/resolve/main/trials.csv";
+const params = new URLSearchParams(location.search);
+const CSV_URL = params.get("csv") ||
+  (location.hostname.endsWith("hf.space") ? DATASET_CSV : "trials.csv");
+const POLL_MS = Number(params.get("poll")) || (CSV_URL === "trials.csv" ? 500 : 15000);
+// The tablet app's own log (results/taps.csv, served by scripts/live_chart.py) names the object of
+// each trial; it shares trial_id with trials.csv. Only next to the local chart server, or ?taps=.
+const TAPS_URL = params.get("taps") || (CSV_URL === "trials.csv" ? "taps.csv" : null);
+const ROLL = 5;            // taps in the rolling mean (short, so the line follows a recovery)
+const TARGET_MM = 1.0;    // the line the arm should get under
+// A tap this far above the rolling mean marks a bump. 2 mm was tuned on the simulator: check it
+// after the first real run and override it with ?bump=<mm> (docs/LIVE_CHART.md).
+const BUMP_JUMP_MM = Number(params.get("bump")) > 0 ? Number(params.get("bump")) : 2.0;
+const BUMP_GAP = 10;      // taps before the first bump mark, and between two marks
+const RECENT = 20;        // taps in the "uncorrected" and "corrected" means
+
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+let errors = []; // error_mm per tap: how far the touch landed from the target, with the correction
+let raw = [];    // per tap: how far it landed from the command sent, i.e. the uncorrected error
+let hover = null; // tap index under the pointer, for the readout
+let layout = null; // the plot's x mapping from the last draw, so hover can invert it
+let csvText = null; // the tap log as last read, to redraw only when it changed
+let ids = [];    // trial_id per tap, to look each one up in the tablet app's log
+let times = [];  // when each tap was logged (Unix seconds), to check that lookup
+let tapsText = null; // the tablet app's log as last read
+let tablet = new Map(); // trial_id -> [{object, angle, target, touch, aspect, at}] from tablet app
+let pictures = {}; // object name -> picture file name, from the app's objects.json
+
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) return { errors: [], raw: [], ids: [], times: [] };
+  const head = lines[0].split(",");
+  const err = head.indexOf("error_mm");
+  if (err < 0) throw new Error("no error_mm column");
+  // An empty or missing cell (a half-written row) is NaN, not 0: Number("") would be a perfect tap.
+  const num = (s) => (s === undefined || s.trim() === "" ? NaN : Number(s));
+  // A row with fewer cells than the header is still being written (it may be cut mid-number).
+  const rows = lines.slice(1).map((l) => l.split(",").map(num))
+    .filter((c) => c.length >= head.length && Number.isFinite(c[err]));
+  // The command already includes the correction, and the touch is mapped to the arm frame through
+  // the tablet calibration, so touch minus command is the error without the correction: the arm,
+  // the tablet mounting, the calibration and the touch noise together (not the arm alone).
+  const [tx, ty, cx, cy] = ["touch_x_mm", "touch_y_mm", "command_x_mm", "command_y_mm"]
+    .map((name) => head.indexOf(name));
+  const hasRaw = Math.min(tx, ty, cx, cy) >= 0;
+  const id = head.indexOf("trial_id");
+  const time = head.indexOf("time");
+  return {
+    errors: rows.map((c) => c[err]),
+    raw: hasRaw ? rows.map((c) => Math.hypot(c[tx] - c[cx], c[ty] - c[cy])) : [],
+    ids: rows.map((c) => (id >= 0 ? c[id] : NaN)),
+    times: rows.map((c) => (time >= 0 ? c[time] : NaN)),
+  };
+}
+
+// Known tablet backgrounds (app/server.py BACKGROUNDS); anything else falls back to dark.
+const BACKGROUNDS = new Set([
+  "plain", "white", "black", "green", "wood", "metal", "cloth", "concrete",
+]);
+
+// The tablet app's log: one row per saved touch. The app appends across runs and a restarted app
+// counts trial_id from 1 again, so we keep every row per trial_id and match by timestamp.
+function parseTaps(text) {
+  const byTrial = new Map();
+  const lines = (text || "").trim().split(/\r?\n/);
+  if (lines.length < 2) return byTrial;
+  const head = lines[0].split(",");
+  const at = (cells, name) => cells[head.indexOf(name)];
+  const num = (s) => (s === undefined || s.trim() === "" ? NaN : Number(s));
+  for (const line of lines.slice(1)) {
+    const c = line.split(",");
+    const id = num(at(c, "trial_id"));
+    if (c.length < head.length || !(id > 0) || !at(c, "object")) continue;
+    const bg = (at(c, "bg") || "").trim();
+    const rawAngle = num(at(c, "angle_deg"));
+    const rows = byTrial.get(id) ?? [];
+    rows.push({
+      object: at(c, "object"),
+      angle: Number.isFinite(rawAngle) ? rawAngle : 0,
+      target: [num(at(c, "target_x")), num(at(c, "target_y"))],
+      touch: [num(at(c, "touch_x")), num(at(c, "touch_y"))],
+      aspect: num(at(c, "screen_w")) / num(at(c, "screen_h")),
+      at: Date.parse(at(c, "server_time")) / 1000, // NaN if missing
+      bg: BACKGROUNDS.has(bg) ? bg : null,
+      lightDeg: num(at(c, "light_deg")),
+      light: num(at(c, "light")),
+    });
+    byTrial.set(id, rows);
+  }
+  return byTrial;
+}
+
+// The tablet app's row for tap i. Both logs stamp the same tap within a fraction of a second, so
+// require both timestamps to be valid and within SAME_TAP_S: simulator runs, logs without times,
+// and older runs with the same trial_id show no object.
+const SAME_TAP_S = 30;
+function objectOf(i) {
+  const t = times[i];
+  const rows = tablet.get(ids[i]);
+  if (!rows || !Number.isFinite(t)) return undefined;
+  let best;
+  let bestGap = SAME_TAP_S;
+  for (const tap of rows) {
+    if (!Number.isFinite(tap.at)) continue;
+    const gap = Math.abs(t - tap.at);
+    if (gap <= bestGap) {
+      best = tap;
+      bestGap = gap;
+    }
+  }
+  return best;
+}
+
+// The last tap on a small copy of the tablet: the picture turned like it was on screen, the green
+// ring on the target and a red dot where the tap landed (all in the app's 0..1 screen units).
+// The copy is zoomed on the screen's middle, where the objects and their targets are; the marks
+// keep their size, and a tap that lands outside the zoomed view sits on its edge.
+const ZOOM = 1.6;
+const zoomed = (v) => Math.min(98, Math.max(2, 50 + ZOOM * (v * 100 - 50)));
+
+function updateReplay() {
+  const tap = errors.length ? objectOf(errors.length - 1) : undefined;
+  $("replay").hidden = !tap;
+  if (!tap) return;
+  $("objName").textContent = tap.object;
+  const meta = [];
+  if (tap.angle) meta.push(`turned ${Math.round(tap.angle)}°`);
+  if (tap.bg) meta.push(tap.bg);
+  $("objMeta").textContent = meta.join(" · ");
+  const screen = $("screen");
+  screen.className = tap.bg ? `screen has-bg bg-${tap.bg}` : "screen";
+  screen.style.aspectRatio = Number.isFinite(tap.aspect) && tap.aspect > 0 ? tap.aspect : 1.6;
+  const file = pictures[tap.object];
+  const img = $("objImg");
+  img.hidden = !file;
+  if (file && img.getAttribute("src") !== `images/${file}`) img.src = `images/${file}`;
+  img.style.transform = `scale(${ZOOM}) rotate(${tap.angle}deg)`;
+  if (Number.isFinite(tap.lightDeg) && Number.isFinite(tap.light)) {
+    const a = (tap.lightDeg * Math.PI) / 180;
+    const strength = Math.min(1, Math.max(0, tap.light));
+    const lampX = 50 + 60 * Math.sin(a), lampY = 50 - 60 * Math.cos(a);
+    $("objLight").style.background =
+      `radial-gradient(circle at ${lampX.toFixed(1)}% ${lampY.toFixed(1)}%, `
+      + `rgba(255,250,235,${(0.35 * strength).toFixed(2)}) 0%, `
+      + `rgba(0,0,0,0) 45%, `
+      + `rgba(0,0,0,${(0.45 * (1 - strength) + 0.1).toFixed(2)}) 110%)`;
+    // Shadow falls opposite the lamp; turn it back by tap.angle because CSS applies filter before
+    // transform (matching app/static/index.html), scaled down for this thumbnail.
+    const s = a - (tap.angle * Math.PI) / 180;
+    const dx = -Math.sin(s) * 5, dy = Math.cos(s) * 5;
+    const blur = 5 - 2.5 * strength;
+    const darkness = 0.15 + 0.45 * strength;
+    img.style.filter = `drop-shadow(${dx.toFixed(1)}px ${dy.toFixed(1)}px `
+      + `${blur.toFixed(1)}px rgba(0,0,0,${darkness.toFixed(2)}))`;
+  } else {
+    $("objLight").style.background = "";
+    img.style.filter = "";
+  }
+  for (const [id, [x, y]] of [["ringMark", tap.target], ["hitMark", tap.touch]]) {
+    $(id).hidden = !(Number.isFinite(x) && Number.isFinite(y));
+    $(id).style.left = `${zoomed(x)}%`;
+    $(id).style.top = `${zoomed(y)}%`;
+  }
+}
+
+async function loadPictures() {
+  try {
+    const res = await fetch("objects.json", { cache: "no-store" });
+    if (res.ok) {
+      for (const o of await res.json()) if (o.object && o.image) pictures[o.object] = o.image;
+    }
+  } catch {
+    // No picture list: the replay still shows the object name, the target and the tap.
+  }
+  updateReplay();
+}
+
+const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+const fmt = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
+const tone = (v) => (v < TARGET_MM ? "good" : v < 2 * TARGET_MM ? "warn" : "bad");
+const TONE_TEXT = { good: "On target", warn: "Close: under 2 mm", bad: "Off target" };
+
+// Rolling mean. It restarts after each bump, so the line shows the new pose being learned
+// instead of averaging it with the taps from before the bump.
+function rolling(a, marks = []) {
+  return a.map((_, i) => {
+    const bump = marks.filter((m) => m < i).pop();
+    const from = Math.max(0, i - ROLL + 1, bump === undefined ? 0 : bump + 1);
+    return mean(a.slice(from, i + 1));
+  });
+}
+
+function bumps(a, roll) {
+  const marks = [];
+  for (let i = BUMP_GAP; i < a.length; i++) {
+    const last = marks[marks.length - 1];
+    if (a[i] - roll[i - 1] > BUMP_JUMP_MM && (last === undefined || i - last > BUMP_GAP)) {
+      marks.push(i);
+    }
+  }
+  return marks;
+}
+
+// Taps after the bump at `i` until the rolling mean is under the target line again (null: not yet).
+function recovery(i, roll, end) {
+  for (let j = i + 1; j < end; j++) if (roll[j] < TARGET_MM) return j - i;
+  return null;
+}
+
+function updateStats(isNew) {
+  const n = errors.length;
+  $("taps").textContent = n;
+  if (!n) { // a new run restarted the log: clear the old run's numbers
+    for (const id of ["last", "raw", "recent", "hits"]) $(id).textContent = "–";
+    $("better").firstChild.textContent = "–";
+    $("rawBar").style.width = $("recentBar").style.width = "0";
+    $("chip").className = "chip";
+    $("chipText").textContent = "Waiting for the first tap";
+    return;
+  }
+  const last = errors[n - 1];
+  $("last").textContent = fmt(last);
+  if (isNew) { // replay the small "fresh" animation on every new tap
+    $("last").classList.remove("fresh"); void $("last").offsetWidth; $("last").classList.add("fresh");
+  }
+  $("chip").className = `chip ${tone(last)}`;
+  $("chipText").textContent = TONE_TEXT[tone(last)];
+
+  // Same taps with and without the correction: what the learning is worth right now.
+  const recentTaps = errors.slice(-RECENT);
+  const recent = mean(recentTaps);
+  const rawTaps = raw.slice(-RECENT).filter(Number.isFinite);
+  const arm = rawTaps.length ? mean(rawTaps) : NaN;
+  $("raw").textContent = `${fmt(arm)} mm`;
+  $("recent").textContent = `${fmt(recent)} mm`;
+  const scale = Math.max(arm || 0, recent);
+  $("rawBar").style.width = arm > 0 ? `${(arm / scale) * 100}%` : "0";
+  $("recentBar").style.width = scale > 0 ? `${(recent / scale) * 100}%` : "0";
+  const better = n >= ROLL && arm > 0 ? Math.round((1 - recent / arm) * 100) : null;
+  $("better").firstChild.textContent = better === null ? "–" : `${better}%`;
+  $("betterNote").textContent = better !== null && better < 0 ? "more error" : "less error";
+  const hits = recentTaps.filter((v) => v < TARGET_MM).length;
+  $("hits").textContent = `${hits} / ${recentTaps.length}`;
+}
+
+function draw() {
+  const canvas = $("plot");
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  $("flags").replaceChildren();
+  $("tip").hidden = true; // shown again below when the pointer is on a tap
+
+  const fontPx = Math.max(12, Math.min(16, w / 80));
+  const pad = { l: fontPx * 3.6, r: 18, t: fontPx * 3.4, b: fontPx * 2.4 };
+  const n = Math.max(errors.length, 20);
+  const yMax = Math.max(3, Math.ceil(Math.max(...errors, 0) + 0.5));
+  const X = (i) => pad.l + (i / Math.max(n - 1, 1)) * (w - pad.l - pad.r);
+  const Y = (v) => h - pad.b - (Math.min(v, yMax) / yMax) * (h - pad.t - pad.b);
+  g.font = `${fontPx}px ${css("--font")}`;
+  layout = { l: pad.l, r: pad.r, n, w };
+
+  // Grid: solid hairlines, labels on the left.
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-3"); g.lineWidth = 1;
+  g.textAlign = "right"; g.textBaseline = "middle";
+  // At most about 6 gridlines, even when one wild tap (a miss of tens of mm) sets the scale.
+  const yStep = [1, 2, 5, 10, 20, 50, 100].find((s) => yMax / s <= 6) ?? Math.ceil(yMax / 6);
+  for (let v = 0; v <= yMax; v += yStep) {
+    const y = Math.round(Y(v)) + 0.5;
+    g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
+    g.fillText(`${v} mm`, pad.l - 10, y);
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  const step = Math.max(10, Math.ceil(n / 8 / 10) * 10);
+  for (let i = 0; i < n; i += step) g.fillText(String(i), X(i), h - pad.b + 10);
+
+  // 1 mm target: a dashed threshold (named in the legend, so no label to collide with the data).
+  g.strokeStyle = css("--good"); g.globalAlpha = .8; g.setLineDash([6, 6]); g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(pad.l, Y(TARGET_MM)); g.lineTo(w - pad.r, Y(TARGET_MM)); g.stroke();
+  g.setLineDash([]); g.globalAlpha = 1;
+  if (!errors.length) return;
+
+  const marks = bumps(errors, rolling(errors));
+  const roll = rolling(errors, marks);
+
+  // Bumps: a red hairline, and a flag saying how many taps the arm took to get back under 1 mm.
+  const rows = []; // right edge of the last flag in each row
+  marks.forEach((i, k) => {
+    g.strokeStyle = css("--bad"); g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(X(i), pad.t - 4); g.lineTo(X(i), h - pad.b); g.stroke();
+    const back = recovery(i, roll, marks[k + 1] ?? errors.length);
+    const flag = document.createElement("div");
+    flag.className = "flag";
+    const dot = document.createElement("i");
+    const note = document.createElement("em");
+    if (back === null) note.textContent = "recovering…";
+    else {
+      note.textContent = `back under ${TARGET_MM} mm in ${back} tap${back === 1 ? "" : "s"}`;
+      note.className = "ok";
+    }
+    flag.append(dot, "Bump", note);
+    $("flags").append(flag);
+    // Start the flag at the line, or end it there when it would run off the right edge. Bumps
+    // close together get their flags on separate rows instead of on top of each other.
+    const width = flag.offsetWidth;
+    const left = X(i) - 6 + width > w - 4 ? X(i) + 6 - width : X(i) - 6;
+    let row = rows.findIndex((end) => left > end + 8);
+    if (row < 0) row = rows.length;
+    rows[row] = left + width;
+    flag.style.left = `${left}px`;
+    flag.style.top = `${6 + row * (flag.offsetHeight + 6)}px`;
+  });
+
+  // Every tap as a dot.
+  g.fillStyle = css("--dot");
+  const r = Math.max(2, Math.min(3.5, (w - pad.l - pad.r) / n / 2));
+  errors.forEach((v, i) => { g.beginPath(); g.arc(X(i), Y(v), r, 0, 2 * Math.PI); g.fill(); });
+
+  // Rolling mean: a soft wash underneath, then the line with a faint glow.
+  const path = new Path2D();
+  roll.forEach((v, i) => (i ? path.lineTo(X(i), Y(v)) : path.moveTo(X(i), Y(v))));
+  const area = new Path2D(path);
+  area.lineTo(X(roll.length - 1), Y(0)); area.lineTo(X(0), Y(0)); area.closePath();
+  const wash = g.createLinearGradient(0, pad.t, 0, h - pad.b);
+  wash.addColorStop(0, "rgba(124, 132, 246, .22)"); wash.addColorStop(1, "rgba(124, 132, 246, 0)");
+  g.fillStyle = wash; g.fill(area);
+  g.save();
+  g.strokeStyle = css("--accent"); g.lineWidth = 2.5; g.lineJoin = "round"; g.lineCap = "round";
+  g.shadowColor = "rgba(124, 132, 246, .6)"; g.shadowBlur = 12;
+  g.stroke(path);
+  g.restore();
+
+  // The newest point: an end-dot with a surface ring and a halo.
+  const last = roll.length - 1;
+  g.fillStyle = "rgba(124, 132, 246, .18)";
+  g.beginPath(); g.arc(X(last), Y(roll[last]), 11, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = css("--surface");
+  g.beginPath(); g.arc(X(last), Y(roll[last]), 7, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = css("--accent");
+  g.beginPath(); g.arc(X(last), Y(roll[last]), 5, 0, 2 * Math.PI); g.fill();
+
+  // Hover readout: a crosshair on the nearest tap, and the tooltip.
+  const tip = $("tip");
+  if (hover === null || hover >= errors.length) return;
+  g.strokeStyle = css("--border-strong"); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(Math.round(X(hover)) + .5, pad.t - 4); g.lineTo(Math.round(X(hover)) + .5, h - pad.b); g.stroke();
+  g.fillStyle = css("--surface");
+  g.beginPath(); g.arc(X(hover), Y(errors[hover]), 6, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = css("--text");
+  g.beginPath(); g.arc(X(hover), Y(errors[hover]), 4, 0, 2 * Math.PI); g.fill();
+  const head = document.createElement("div");
+  const obj = objectOf(hover);
+  head.textContent = obj ? `Tap ${hover} · ${obj.object}` : `Tap ${hover}`;
+  const value = document.createElement("div");
+  value.className = "v"; value.textContent = `${fmt(errors[hover])} mm`;
+  const row = document.createElement("div");
+  row.className = "row";
+  const key = document.createElement("i");
+  const meanValue = document.createElement("b");
+  meanValue.textContent = `${fmt(roll[hover])} mm`;
+  row.append(key, "Rolling mean", meanValue);
+  tip.replaceChildren(head, value, row);
+  tip.hidden = false;
+  const left = X(hover) + 14 + tip.offsetWidth > w ? X(hover) - 14 - tip.offsetWidth : X(hover) + 14;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${Math.max(pad.t, Math.min(Y(errors[hover]) - tip.offsetHeight / 2, h - pad.b - tip.offsetHeight))}px`;
+}
+
+// Hover (mouse) or tap and drag (touch): snap to the nearest tap.
+function onPointer(ev) {
+  if (!errors.length || !layout) return;
+  const { l, r, n, w } = layout;
+  const x = ev.clientX - ev.currentTarget.getBoundingClientRect().left;
+  const i = Math.round(((x - l) / (w - l - r)) * Math.max(n - 1, 1));
+  const next = Math.max(0, Math.min(errors.length - 1, i));
+  if (next !== hover) { hover = next; draw(); }
+}
+$("plot").addEventListener("pointermove", onPointer);
+$("plot").addEventListener("pointerdown", onPointer);
+$("plot").addEventListener("pointerleave", () => { hover = null; draw(); });
+
+function setStatus(text, state) {
+  $("status").textContent = text;
+  $("live").className = `live ${state}`;
+}
+
+const TAPS_TIMEOUT_MS = 3000;
+
+// A file's text, or null while it does not exist yet (404). Optional timeoutMs aborts a hung read.
+async function fetchText(url, timeoutMs) {
+  const sep = url.includes("?") ? "&" : "?";
+  const ctrl = timeoutMs ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(`${url}${sep}t=${Date.now()}`, {
+      cache: "no-store",
+      signal: ctrl?.signal,
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function poll() {
+  try {
+    const text = await fetchText(CSV_URL);
+    if (text === null) {
+      setStatus("Waiting for the first tap", "");
+    } else {
+      if (text !== csvText) {
+        csvText = text;
+        const next = parseCsv(text);
+        const grew = next.errors.length > errors.length;
+        ({ errors, raw, ids, times } = next);
+        updateStats(grew);
+        updateReplay();
+        draw();
+      }
+      setStatus(`Live · ${errors.length} taps · ${new Date().toLocaleTimeString()}`, "on");
+    }
+  } catch (err) {
+    setStatus(`Can't read the tap log (${err.message}), retrying`, "err");
+  }
+  setTimeout(poll, POLL_MS);
+}
+
+// Poll the optional tablet log independently so a slow or hung request never blocks the chart.
+async function pollTaps() {
+  try {
+    const taps = await fetchText(TAPS_URL, TAPS_TIMEOUT_MS);
+    if (taps !== tapsText) {
+      tapsText = taps;
+      tablet = parseTaps(taps);
+      updateReplay();
+      draw();
+    }
+  } catch {
+    // The tablet app's log only adds object names: ignore transient errors/timeouts and retry.
+  }
+  setTimeout(pollTaps, POLL_MS);
+}
+
+window.addEventListener("resize", draw);
+draw();
+if (TAPS_URL) {
+  loadPictures();
+  pollTaps();
+}
+poll();
+</script>
+</body>
+</html>
