@@ -1,3 +1,7 @@
+import sys
+import threading
+import types
+
 import pytest
 
 from benelux_hack import dobot
@@ -270,6 +274,81 @@ def test_port_argument_works_without_dobot_port(monkeypatch):
         DobotArm.from_config(tablet=None)
 
 
-def test_workspace_error_shows_the_bounds_that_were_checked():
-    with pytest.raises(WorkspaceError, match=r"\[149, 301\]"):
-        Workspace().check(148.5, 0.0, 10.0, z_floor=0.0, slack=1.0)
+def test_start_pose_box_is_strict_but_the_floor_allows_arrival_tolerance():
+    device = FakeDevice(start=(149.5, 0.0, 0.0, 0.0))  # half a mm outside the box side
+    with make_arm(device) as arm:
+        with pytest.raises(DobotError, match="outside"):
+            arm.move_to(200.0, 0.0, 0.0)
+    assert device.moves == []
+    device = FakeDevice(start=(220.0, 10.0, TABLET.tap_z - 0.3, 0.0))  # a hair below the press z
+    with make_arm(device) as arm:
+        arm.move_to(220.0, 10.0, TABLET.hover_z)
+    assert device.moves == [(220.0, 10.0, TABLET.hover_z)]
+
+
+def test_tablet_z_outside_the_plausible_range_is_refused():
+    for surface in (50.0, -500.0):  # lost minus sign, cm typed as mm
+        with pytest.raises(ValueError, match="DOBOT_TABLET_Z"):
+            TabletSetup(surface_z=surface)
+
+
+def test_stop_lifts_even_when_the_stylus_is_pressed_in_below_the_floor():
+    device = FakeDevice()
+    with pytest.raises(KeyboardInterrupt), make_arm(device) as arm:
+        arm.move_to(220.0, 10.0, TABLET.hover_z - 5.0)
+        device.position = [220.0, 10.0, TABLET.tap_z - 3.0, 0.0]  # pressed 3 mm too deep
+        raise KeyboardInterrupt
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)
+
+
+def test_approach_stops_just_above_the_glass_without_pressing():
+    device = FakeDevice()
+    with make_arm(device) as arm:
+        arm.approach(220.0, 10.0)
+        with pytest.raises(ValueError):
+            arm.approach(220.0, 10.0, gap_mm=0.0)
+    above = TABLET.surface_z + dobot.APPROACH_GAP_MM
+    assert device.moves[:2] == [(220.0, 10.0, TABLET.hover_z), (220.0, 10.0, above)]
+    assert min(z for _, _, z in device.moves) > TABLET.surface_z
+    assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z)  # leaving the block lifts it back
+
+
+class FakePydobot:
+    """Stands in for pydobot's Dobot: records the order of what it is asked to send."""
+
+    def __init__(self):
+        self.sent = []
+        self.lock = threading.Lock()
+        self.ser = types.SimpleNamespace(reset_input_buffer=lambda: self.sent.append("flush"))
+
+    def __getattr__(self, name):
+        if name.startswith("_set_") or name in ("_get_pose", "speed"):
+            return lambda *args: self.sent.append((name, *args))
+        raise AttributeError(name)
+
+    def _send_command(self, msg):
+        self.sent.append(("raw", msg.id, msg.ctrl))
+
+
+def test_startup_clears_the_queue_and_sets_slow_speeds_before_starting_it():
+    fake = FakePydobot()
+    dobot.start_quietly(fake, 25.0, 25.0)
+    names = [entry[0] for entry in fake.sent]
+    assert names[:2] == ["_set_queued_cmd_stop_exec", "_set_queued_cmd_clear"]
+    assert names.index("_set_queued_cmd_start_exec") > names.index("speed")
+    assert ("speed", 25.0, 25.0) in fake.sent
+    assert ("_set_ptp_joint_params", 25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0) in fake.sent
+
+
+def test_halt_force_stops_the_move_in_progress(monkeypatch):
+    message = types.ModuleType("pydobot.message")
+    message.Message = types.SimpleNamespace  # only id, ctrl and params are set
+    monkeypatch.setitem(sys.modules, "pydobot.message", message)
+    device = dobot.PydobotDevice.__new__(dobot.PydobotDevice)
+    device._dobot = fake = FakePydobot()
+    device.halt()
+    assert fake.sent[1] == ("raw", dobot.FORCE_STOP_CMD_ID, 0x01)
+    assert [entry[0] for entry in fake.sent[2:]] == [
+        "_set_queued_cmd_clear",
+        "_set_queued_cmd_start_exec",
+    ]

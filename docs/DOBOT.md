@@ -60,10 +60,15 @@ you to home the arm or move it by hand into the box.
 | Move timeout | 30 s per move, 90 s for homing, then `DobotError` | `move_timeout_s`, `home_timeout_s` |
 
 - Every target, and all three points of a tap, are checked before anything is sent.
+- The arm only moves from a pose inside the box. The z floor allows the 1 mm arrival tolerance
+  (a tap presses to exactly the floor); the box sides do not.
+- `DOBOT_TABLET_Z` must be between -80 and 0 mm, which catches typos such as a lost minus sign.
+  A wrong but plausible value can only be caught by eye: see step 5 below.
 - Each move waits until the pose arrives within 1 mm, so only one move is ever queued.
-- **Stop path:** leaving the `with` block normally, on an error or on Ctrl+C halts and clears the
-  Dobot's command queue, waits for the move in progress to finish (halting cannot cut it short),
-  lifts the stylus straight up to hover height if it is lower, and closes the port (`try/finally`).
+- **Stop path:** leaving the `with` block normally, on an error or on Ctrl+C force-stops the move
+  in progress and clears the Dobot's command queue, waits until the arm is at rest, lifts the
+  stylus straight up to hover height if it is lower, and closes the port (`try/finally`). The lift
+  works even if the stylus is pressed in deeper than the floor.
   A session that sent no motion command never lifts: reading the pose with the stylus held on the
   glass leaves it there.
 - The pen holder's rotation `r` is kept at whatever it was when the arm connected.
@@ -82,12 +87,17 @@ The tap z is never guessed: you measure it on the real setup, after homing.
    re-homing), it says so and prints the pose anyway.
 4. Repeat at the four corners of the area you will tap. If the values differ by more than about
    1 mm, level the tablet. Use the **highest** z as `DOBOT_TABLET_Z` in `.env`.
-5. Dry-run one tap, then run it:
+5. Dry-run one tap, then run it. **Do this every time `DOBOT_TABLET_Z` changes, before any
+   bench run:**
 
    ```bash
    python scripts/dobot_check.py --tap 220 0        # prints the waypoints; nothing moves
-   python scripts/dobot_check.py --tap 220 0 --yes  # one slow tap
+   python scripts/dobot_check.py --tap 220 0 --yes  # stops 3 mm above the glass and asks first
    ```
+
+   With `--yes` the stylus first stops 3 mm above the measured surface. If it touches the glass,
+   or hangs far above it, answer anything but `y`: the stylus lifts back to hover and nothing is
+   pressed. Only `y` makes the one slow tap.
 
 6. If the touch does not register, first check the stylus is grounded (see the stylus risk in
    [PROJECT_PLAN.md](PROJECT_PLAN.md)), then raise `DOBOT_PRESS_MM` by 0.5 mm at a time.
@@ -97,15 +107,19 @@ settings in DobotStudio (they change what point the pose refers to).
 
 ## What pydobot (1.3.2) does and does not do
 
-- `Dobot(port, verbose=False)` opens the port at 115200 baud, starts and clears the command queue,
+- `Dobot(port, verbose=False)` (which `dobot.py` does not call, see below) opens the port at
+  115200 baud, starts and clears the command queue,
   sets its own **fast** speed defaults and reads the pose. It sends no motion command;
   `DobotArm` lowers the speed straight after.
 - `move_to(x, y, z, r, wait=False)` queues a straight-line (MOVL) move. Its `wait=True` polls with
   no timeout, so an alarm would hang forever; `DobotArm` polls the pose with a timeout instead.
 - `pose()` returns `(x, y, z, r, j1, j2, j3, j4)`; `speed(velocity=100., acceleration=100.)`;
   `close()`.
-- **Missing:** homing (added in `dobot.py`), reading and clearing alarms, and a force-stop of the
-  move in progress. Halting stops and clears the queue; the move already running may finish.
+- **Missing:** homing and force-stop (both added in `dobot.py` as raw packets, ids 31 and 242),
+  and reading and clearing alarms.
+- **Startup order.** `Dobot(port)` starts the arm's command queue before clearing it, so a command
+  left in the queue (e.g. from DobotStudio) could run, and it queues fast speeds. `dobot.py` opens
+  the port itself and does stop, clear, slow speeds, start instead.
   If the arm's LED turns red (alarm, e.g. a target out of reach), the next move times out with a
   `DobotError`: clear the alarm in DobotStudio or power-cycle, then home again.
 - Ctrl+C inside a pydobot call leaves its internal lock held; `dobot.py` releases it before the

@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,8 +39,14 @@ UNCALIBRATED_Z_FLOOR = 0.0
 MAX_PRESS_MM = 5.0
 MIN_HOVER_MM = 5.0
 MAX_HOVER_MM = 60.0
+# A tablet lying on the table sits below z = 0 on the pen holder. A DOBOT_TABLET_Z outside this
+# range is a typo (a lost minus sign, cm instead of mm), not a measurement.
+TABLET_Z_RANGE = (-80.0, 0.0)
+APPROACH_GAP_MM = 3.0  # the test tap stops this far above the surface for a visual check
 
-HOME_CMD_ID = 31  # Dobot protocol SetHOMECmd; pydobot has the id but no method for it
+# Dobot protocol ids that pydobot has no method for; dobot.py sends these packets itself.
+HOME_CMD_ID = 31  # SetHOMECmd
+FORCE_STOP_CMD_ID = 242  # SetQueuedCmdForceStopExec: stops the move in progress, not just the queue
 
 
 class DobotError(RuntimeError):
@@ -70,17 +77,15 @@ class Workspace:
     z: tuple[float, float] = (-80.0, 150.0)
     max_reach: float = 310.0
 
-    def check(self, x: float, y: float, z: float, z_floor: float, slack: float = 0.0) -> None:
-        """Raise WorkspaceError unless (x, y, z) is inside, with every bound widened by `slack`."""
+    def check(self, x: float, y: float, z: float, z_floor: float) -> None:
+        """Raise WorkspaceError unless (x, y, z) is inside the box, above `z_floor` and in reach."""
         z_range = (max(self.z[0], z_floor), self.z[1])
         for axis, value, (low, high) in (("x", x, self.x), ("y", y, self.y), ("z", z, z_range)):
-            if not low - slack <= value <= high + slack:
-                raise WorkspaceError(
-                    f"{axis}={value:.1f} mm is outside [{low - slack:g}, {high + slack:g}]"
-                )
+            if not low <= value <= high:
+                raise WorkspaceError(f"{axis}={value:.1f} mm is outside [{low:g}, {high:g}]")
         reach = math.hypot(x, y)
-        if reach > self.max_reach + slack:
-            raise WorkspaceError(f"reach {reach:.1f} mm is beyond {self.max_reach + slack:g} mm")
+        if reach > self.max_reach:
+            raise WorkspaceError(f"reach {reach:.1f} mm is beyond {self.max_reach:g} mm")
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,12 @@ class TabletSetup:
     def __post_init__(self) -> None:
         if not math.isfinite(self.surface_z):  # nan would pass every comparison below
             raise ValueError(f"tablet height {self.surface_z} is not a finite number (mm)")
+        low, high = TABLET_Z_RANGE
+        if not low <= self.surface_z <= high:
+            raise ValueError(
+                f"tablet surface z {self.surface_z} mm is outside [{low:g}, {high:g}]: "
+                "re-measure DOBOT_TABLET_Z (docs/DOBOT.md)"
+            )
         if not 0.0 <= self.press_mm <= MAX_PRESS_MM:
             raise ValueError(f"press depth {self.press_mm} mm is outside [0, {MAX_PRESS_MM}]")
         if not MIN_HOVER_MM <= self.hover_mm <= MAX_HOVER_MM:
@@ -278,6 +289,23 @@ class DobotArm:
         self.sleep(self.press_s)
         self.move_to(*lift)
 
+    def approach(self, x: float, y: float, gap_mm: float = APPROACH_GAP_MM) -> Pose:
+        """Stop `gap_mm` above the measured surface at (x, y), so a person can check DOBOT_TABLET_Z.
+
+        A wrong tablet height is the one mistake the workspace check cannot catch. Look before the
+        first tap after (re-)measuring: the stylus should hang just above the glass, not touch it.
+        """
+        if self.tablet is None:
+            raise DobotError("no tablet height: measure it and set DOBOT_TABLET_Z (docs/DOBOT.md)")
+        if not 0.0 < gap_mm < self.tablet.hover_mm:
+            raise ValueError(f"gap {gap_mm} mm must be in (0, {self.tablet.hover_mm})")
+        above = (x, y, self.tablet.surface_z + gap_mm)
+        for point in ((x, y, self.tablet.hover_z), above):
+            self.check(*point)
+        self._lift_to_hover()
+        self.move_to(x, y, self.tablet.hover_z)
+        return self.move_to(*above)
+
     def home(self) -> Pose:
         """Run the Magician's homing routine (big, firmware-planned motion; not box-checked)."""
         device = self._connected()
@@ -298,10 +326,14 @@ class DobotArm:
         return self._device
 
     def _start_pose(self) -> Pose:
-        """The current pose, if it is inside the workspace (else a move could cut through it)."""
+        """The current pose, if it is inside the workspace (else a move could cut through it).
+
+        The box is strict. Only the z floor allows the arrival tolerance: a tap presses to exactly
+        the floor, and the arm may report a hair below it before the lift.
+        """
         start = self.pose()
         try:
-            self.workspace.check(start.x, start.y, start.z, self.z_floor, self.tolerance_mm)
+            self.workspace.check(start.x, start.y, start.z, self.z_floor - self.tolerance_mm)
         except WorkspaceError as error:
             raise DobotError(
                 f"start pose {_fmt(start)} is outside the workspace ({error}). Home the arm "
@@ -310,10 +342,18 @@ class DobotArm:
         return start
 
     def _lift_to_hover(self) -> None:
-        """If the stylus is below hover height, lift it straight up (x and y unchanged)."""
-        if self.tablet is None or self.pose().z >= self.tablet.hover_z - self.tolerance_mm:
+        """If the stylus is below hover height, lift it straight up (x and y unchanged).
+
+        Only the lift's target is checked, not the current z: if the stylus is pressed in deeper
+        than it should be, going straight up is exactly what is needed. x and y must be inside the
+        box, so the vertical line between the two points is too.
+        """
+        if self.tablet is None:
             return
-        now = self._start_pose()  # also checks the lift itself: same x, y, z up to hover
+        now = self.pose()
+        if now.z >= self.tablet.hover_z - self.tolerance_mm:
+            return
+        self.check(now.x, now.y, self.tablet.hover_z)
         self._send_move(now.x, now.y, self.tablet.hover_z)
         self._wait_until_at((now.x, now.y, self.tablet.hover_z), self.move_timeout_s)
 
@@ -356,14 +396,23 @@ class PydobotDevice:
 
     def __init__(self, port: str) -> None:
         try:
+            import serial
             from pydobot import Dobot
         except ImportError as error:
             raise ImportError(
                 "pydobot is missing: pip install --no-deps pydobot (see docs/DOBOT.md)"
             ) from error
-        # Opens the port, starts and clears the queue, sets pydobot's own (fast) speed defaults
-        # and reads the pose. It sends no motion command.
-        self._dobot = Dobot(port=port)
+        # Not Dobot(port): its __init__ starts the queue before clearing it (so commands left in
+        # the arm's queue could run) and queues fast speeds. Same fields, safer order instead.
+        dobot = Dobot.__new__(Dobot)
+        dobot._on, dobot.verbose, dobot.lock = True, False, threading.Lock()
+        dobot.ser = serial.Serial(port, baudrate=115200)  # 8N1, as pydobot opens it
+        try:
+            start_quietly(dobot, DEFAULT_SPEED, DEFAULT_ACCELERATION)
+        except BaseException:
+            dobot.ser.close()
+            raise
+        self._dobot = dobot
 
     def pose(self) -> tuple[float, ...]:
         return self._dobot.pose()
@@ -376,13 +425,8 @@ class PydobotDevice:
         self._dobot.speed(velocity, acceleration)
 
     def home(self) -> int:
-        from pydobot.message import Message
-
-        msg = Message()
-        msg.id = HOME_CMD_ID
-        msg.ctrl = 0x03  # write + queued
-        msg.params = bytearray(struct.pack("<I", 0))  # reserved
-        return _queue_index(self._dobot._send_command(msg))
+        params = struct.pack("<I", 0)  # reserved
+        return _queue_index(send_raw(self._dobot, HOME_CMD_ID, ctrl=0x03, params=params))
 
     def queue_index(self) -> int:
         return self._dobot._get_queued_cmd_current_index()
@@ -393,7 +437,7 @@ class PydobotDevice:
         if self._dobot.lock.locked():
             self._dobot.lock.release()
         self._dobot.ser.reset_input_buffer()
-        self._dobot._set_queued_cmd_stop_exec()
+        send_raw(self._dobot, FORCE_STOP_CMD_ID, ctrl=0x01)  # stops the move in progress too
         self._dobot._set_queued_cmd_clear()
         self._dobot._set_queued_cmd_start_exec()  # so the lift-to-hover move can still run
 
@@ -401,6 +445,32 @@ class PydobotDevice:
         if self._dobot.lock.locked():
             self._dobot.lock.release()
         self._dobot.close()
+
+
+def start_quietly(dobot: Any, velocity: float, acceleration: float) -> None:
+    """Bring a freshly opened pydobot `Dobot` up without running anything left in its queue.
+
+    Stop the queue, clear it, queue slow speeds (pydobot's setters are queued commands), and only
+    then start it, so the first thing the arm executes is the slow speed.
+    """
+    dobot._set_queued_cmd_stop_exec()
+    dobot._set_queued_cmd_clear()
+    v, a = velocity, acceleration
+    dobot._set_ptp_joint_params(v, v, v, v, a, a, a, a)
+    dobot.speed(velocity, acceleration)
+    dobot._set_queued_cmd_start_exec()
+    dobot._get_pose()  # proves the arm answers
+
+
+def send_raw(dobot: Any, cmd_id: int, ctrl: int, params: bytes = b"") -> Any:
+    """Send one Dobot protocol packet through pydobot (ctrl 0x01 = write, 0x03 = write + queued)."""
+    from pydobot.message import Message
+
+    msg = Message()
+    msg.id = cmd_id
+    msg.ctrl = ctrl
+    msg.params = bytearray(params)
+    return dobot._send_command(msg)
 
 
 def _queue_index(response: Any) -> int:

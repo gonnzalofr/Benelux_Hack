@@ -4,7 +4,7 @@
     python scripts/dobot_check.py --home           # print what homing does; nothing moves
     python scripts/dobot_check.py --home --yes     # run the homing routine
     python scripts/dobot_check.py --tap 220 0      # print the tap plan; nothing moves
-    python scripts/dobot_check.py --tap 220 0 --yes
+    python scripts/dobot_check.py --tap 220 0 --yes  # stops 3 mm above the glass, asks, then taps
 
 The port comes from DOBOT_PORT and the tablet height from DOBOT_TABLET_Z (.env, see
 docs/DOBOT.md). Ctrl+C at any point halts the queue, lifts the stylus and closes the port.
@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack.dobot import (  # noqa: E402
+    APPROACH_GAP_MM,
     DobotArm,
     TabletSetup,
     WorkspaceError,
@@ -49,7 +50,8 @@ def main() -> int:
 
     if args.home:
         print("Homing: the firmware moves every joint to its limit and back to the home pose.")
-        print("The path is not workspace-checked. Clear the area and lift the stylus first.")
+        print("The path is not workspace-checked. Clear the area and lift the stylus first,")
+        print("and keep a hand on the power switch at the back of the base.")
     elif args.tap:
         x, y = args.tap
         if tablet is None:
@@ -64,7 +66,12 @@ def main() -> int:
             return 1
         print(f"Tap at x={x:.1f} y={y:.1f} mm, speed {arm.speed}, acceleration {arm.acceleration}:")
         print(f"  0. if the stylus is below z={tablet.hover_z:.1f}, lift it straight up")
-        for step, (wx, wy, wz) in enumerate(waypoints, start=1):
+        print(f"  1. move to ({x:.1f}, {y:.1f}, {tablet.hover_z:.1f}), then down to ", end="")
+        print(
+            f"z={tablet.surface_z + APPROACH_GAP_MM:.1f} ({APPROACH_GAP_MM:g} mm above the glass)"
+        )
+        print("     and wait for you to confirm the stylus is not touching")
+        for step, (wx, wy, wz) in enumerate(waypoints, start=2):
             print(f"  {step}. move to ({wx:.1f}, {wy:.1f}, {wz:.1f})")
     if (args.home or args.tap) and not args.yes:
         print("Nothing moved. Add --yes to run it.")
@@ -75,10 +82,24 @@ def main() -> int:
         if args.home:
             arm.home()
         elif args.tap:
+            if not tablet_height_looks_right(arm, *args.tap):
+                print("Not tapping. Re-measure DOBOT_TABLET_Z (docs/DOBOT.md).")
+                return 1  # leaving the `with` block lifts the stylus back to hover
             arm.tap(*args.tap)
         if args.home or args.tap:
             print(f"Pose after:  {format_pose(arm)}")
     return 0
+
+
+def tablet_height_looks_right(arm: DobotArm, x: float, y: float) -> bool:
+    """Stop just above the glass and let the person check it before the first press."""
+    arm.approach(x, y)
+    print(f"The stylus should hang about {APPROACH_GAP_MM:g} mm above the glass, not touch it.")
+    try:
+        answer = input("Does it? Type y to tap, anything else to stop: ")
+    except EOFError:  # no one at the keyboard
+        return False
+    return answer.strip().lower() == "y"
 
 
 def format_pose(arm: DobotArm) -> str:
