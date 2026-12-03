@@ -41,7 +41,8 @@ same PR and tell the other person.
 ## Endpoints (server on the laptop, port 5000 by default)
 
 ### `GET /`
-Serves `app/static/index.html`. Open `http://LAPTOP-IP:5000/` on the tablet.
+Serves `app/static/index.html` (with `app/static/screen.js`). Open `http://LAPTOP-IP:5000/` on the
+tablet: it is the only URL the tablet needs (see "Screen mode" below).
 
 ### `GET /api/current`
 The trial being shown now. The page adds its screen size in pixels: `GET /api/current?w=1280&h=800`
@@ -142,9 +143,65 @@ sends the `run_id` of the trial it tapped.
 reply is HTTP 409 `{"ok": false, "message": "..."}` (an omitted `run_id` counts as this server's).
 The page also ignores touches until the next target.
 
+**Not in app mode:** while the screen mode (below) is `board`, `latency` or `blank`, every tap is
+refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}` and
+nothing is saved or marked as tapped (the page doesn't send them either).
+
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
 Trial-0 taps (no target, empty `dx`/`dy`/`dist`) are left out unless you ask for `?since=-1`.
+
+## Screen mode: one URL for everything on the tablet
+
+The tablet opens `http://LAPTOP-IP:5000/` **once** and is tapped once for full screen. After that,
+scripts switch what that same page shows, without a reload (so full screen is kept):
+
+| mode | the page shows | taps |
+|---|---|---|
+| `app` (default) | the tap app above | sent as trial taps |
+| `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
+| `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
+| `blank` | black | ignored |
+
+The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
+The board, clock and blank views live in `app/static/screen.js`, as a layer over the app. A
+`calibration` mode (the 4-corner one proposed below) may be added later.
+Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`)
+or from Python with `benelux_hack.screen.set_screen("board")`.
+
+### `GET /api/screen`
+```json
+{"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
+ "modes": ["app", "board", "latency", "blank"],
+ "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
+```
+The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
+the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
+tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
+view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
+`standalone` or `browser` as in "Full screen" above.
+
+### `POST /api/screen`
+Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
+`version` goes up by one on every POST, even for the same mode (e.g. to redraw the board). An
+unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not saved: a server
+restart starts in `app`.
+
+### `GET /board.png?w=&h=`
+The board image for a viewport of `w` x `h` **physical** pixels (`200..8192` per side, up to
+36M pixels total, square >= 10 px), white around a board
+centred on it; pixel pitch from `TABLET_PPI` (`.env`, default 264). Header `X-Square-Mm`: the
+square size. With `save=1` plus `css_w`, `css_h`, `dpr` and `display` it also writes
+`results/board.json` exactly like `scripts/board_server.py` (`screen_px`, `mm_per_px`, `squares`,
+`margin_px`, `marker_ratio`, `square_mm`, `css_px`, `device_pixel_ratio`, `display`, `fullscreen`,
+`client`, `saved_at`). The page sends `save=1` only after it was tapped (it is the tablet), so a
+laptop tab showing the board saves nothing. Needs OpenCV (HTTP 500 with a message without it).
+
+### `GET /time` and `GET /api/latency_markers`
+`/time` is the laptop clock, `{"ms": 1796308701048.08}` (ms since the epoch); the clock view syncs
+to it over several requests and keeps the one with the shortest round trip.
+`/api/latency_markers` is `{"slot_ms": 100, "n": 50, "bits": [...]}`: each id's `DICT_4X4_50`
+marker as rows of 0/1 with its border, 1 = white (`src/benelux_hack/latency.py`).
 
 ## `results/taps.csv` (gitignored)
 

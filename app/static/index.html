@@ -73,6 +73,12 @@
     #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #333;
                 background: rgba(255,255,255,.65); padding: 2px 6px; border-radius: 6px;
                 pointer-events: none; }
+    /* Screen modes (screen.js): board, latency clock or blank cover the whole app. */
+    #screenLayer { position: fixed; inset: 0; z-index: 10; background: #fff; overflow: hidden; }
+    #screenLayer.blank { background: #000; }
+    #boardImg, #clock { position: fixed; left: 0; top: 0; image-rendering: pixelated; }
+    #boardHint, #clockInfo { position: fixed; bottom: 4px; left: 8px; font: 13px system-ui;
+                             color: #555; background: #fff; }
   </style>
 </head>
 <body class="bg-plain">
@@ -115,6 +121,12 @@
       <button id="apply"><b>Apply</b></button>
     </div>
     <div class="note">Used from the next target. In finger mode, Apply shows a new target right away.</div>
+  </div>
+  <!-- Screen mode layer: scripts switch the tablet to the calibration board, the latency clock
+       or a blank screen (POST /api/screen, see app/API.md). Hidden in "app" mode. -->
+  <div id="screenLayer" hidden>
+    <div id="boardView" hidden><img id="boardImg" alt="ChArUco board"><div id="boardHint"></div></div>
+    <div id="clockView" hidden><canvas id="clock"></canvas><div id="clockInfo">syncing</div></div>
   </div>
 
   <script>
@@ -289,6 +301,8 @@
     async function onTouch(ev) {
       // Not full screen yet: this first tap only goes full screen (enterFullscreen, on "click").
       if (!fullscreenAsked && displayMode() === "browser") return;
+      // The board, latency clock or blank screen is showing: not a trial tap (screen.js).
+      if (window.currentScreenMode && window.currentScreenMode() !== "app") return;
       // One tap per trial (see API.md): skip double taps and taps before a target is shown.
       if (tapped || !trial.target) return;
       tapped = true;
@@ -505,5 +519,7 @@
     })();
     // TODO (Tuana): bigger photos, a nicer target marker.
   </script>
+  <!-- Screen modes (board / latency / blank), switched by the server: see screen.js. -->
+  <script src="/static/screen.js"></script>
 </body>
 </html>

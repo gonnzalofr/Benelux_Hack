@@ -27,6 +27,7 @@ Set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md), or p
 - [Dobot on the Jetson](docs/DOBOT_ON_JETSON.md): the arm plugged into the Jetson, driven from the
   laptop over HTTP (a Wendy app), and how to switch back.
 - [Live chart](docs/LIVE_CHART.md): the demo's accuracy chart and publishing runs to Hugging Face.
+- [Cameras](docs/CAMERAS.md): the two-camera layout, calibration on the tablet and locating objects.
 - [GPU VLM grab-point service](docs/GPU_VLM.md): Qwen2.5-VL server on the cloud L4 VM, stdlib client and CLI.
 - [Pitch architecture figure](docs/pitch/README.md): offline interactive isometric diagram for the demo pitch.
 - [Review of approach](docs/REVIEW_OF_APPROACH.md): critical review of the design, top demo risks and remaining priorities.

@@ -152,6 +152,8 @@ def run(
     if args.calibrate:
         frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
         print("Calibrated the tablet frame from 4 corner taps.")
+        if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
+            print(f"Saved it to {frame.save()}")
     corrector = make_corrector(
         args.corrector,
         frame,
