@@ -15,6 +15,7 @@ import json
 import math
 import random
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -55,6 +56,10 @@ current = {"trial_id": 0, "object": None, "image": None, "target": None}
 # Trials that already got their tap. One tap per trial: a quick double tap is ignored.
 tapped_trials: set[int] = set()
 
+# Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
+# change the trial or the tap list at a time, so two fast requests can't mix each other up.
+lock = threading.Lock()
+
 
 def load_objects() -> list[dict]:
     """Read app/objects.json: the photos and their grab points."""
@@ -93,13 +98,14 @@ def next_trial():
     if not choices:
         return jsonify({"ok": False, "message": f"unknown object {wanted!r}"}), 400
     obj = random.choice(choices)
-    current.update(
-        trial_id=current["trial_id"] + 1,
-        object=obj["object"],
-        image=f"/static/images/{obj['image']}" if obj.get("image") else None,
-        target={"x": obj["grab"]["x"], "y": obj["grab"]["y"]},
-    )
-    return jsonify(current)
+    with lock:
+        current.update(
+            trial_id=current["trial_id"] + 1,
+            object=obj["object"],
+            image=f"/static/images/{obj['image']}" if obj.get("image") else None,
+            target={"x": obj["grab"]["x"], "y": obj["grab"]["y"]},
+        )
+        return jsonify(current)
 
 
 @app.post("/api/tap")
@@ -108,27 +114,31 @@ def tap():
     data = request.get_json(force=True)
     touch = data["touch"]
     trial_id = data.get("trial_id")
-    if trial_id and trial_id in tapped_trials:
-        # Second tap for the same trial (double tap or stylus bounce): don't save it.
-        return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
-    if trial_id:
-        tapped_trials.add(trial_id)
-    # A tap might arrive for an old trial; it is still saved, against the current target.
-    # TODO (server owner): keep a history of targets so old trial_ids use their own target.
-    target = current["target"] or {"x": None, "y": None}
-    if current["target"] is None:
-        # No target shown yet (trial 0): save the touch, but there is no error to compute.
-        dx = dy = dist = None
-    else:
-        dx = touch["x"] - target["x"]
-        dy = touch["y"] - target["y"]
-        dist = math.hypot(dx, dy)
+    with lock:
+        if trial_id and trial_id in tapped_trials:
+            # Second tap for the same trial (double tap or stylus bounce): don't save it.
+            return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
+        if trial_id:
+            tapped_trials.add(trial_id)
+        # Read the shared trial once, so a /api/next in the middle can't change it under us.
+        target = current["target"]
+        object_name = current["object"]
+        if not trial_id or target is None:
+            # trial_id 0 = the sender saw no target: save the touch, but there is no error.
+            target, object_name = {"x": None, "y": None}, None
+            dx = dy = dist = None
+        else:
+            # A tap might arrive for an old trial; it is still saved, against the current target.
+            # TODO (server owner): keep a history of targets so old trial_ids use their own target.
+            dx = touch["x"] - target["x"]
+            dy = touch["y"] - target["y"]
+            dist = math.hypot(dx, dy)
     touch_px = data.get("touch_px", {})
     screen_px = data.get("screen_px", {})
     save_tap(
         {
             "trial_id": trial_id,
-            "object": current["object"],
+            "object": object_name,
             "target_x": target["x"],
             "target_y": target["y"],
             "touch_x": touch["x"],
@@ -149,10 +159,10 @@ def tap():
 
 @app.get("/api/taps")
 def taps():
-    """All saved taps (optionally only trials after ?since=TRIAL_ID)."""
+    """Saved taps of trials after ?since=TRIAL_ID (default 0, so trial-0 taps need ?since=-1)."""
     if not TAPS_FILE.exists():
         return jsonify([])
-    since = request.args.get("since", type=int, default=-1)
+    since = request.args.get("since", type=int, default=0)
     with TAPS_FILE.open(newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
     return jsonify(rows)

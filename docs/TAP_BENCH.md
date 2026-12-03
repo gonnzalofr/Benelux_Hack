@@ -121,7 +121,7 @@ right = arm -y) is inside the frame's affine map. The pixel size is only a unit:
 pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever unit is used.
 
 **Before a real run:**
-- Untick **finger mode** on the page. It calls `/api/next` by itself 0.8 s after every touch, which
+- Leave **finger mode** off (the default; don't open the page with `?finger=1`). It calls `/api/next` by itself 0.8 s after every touch, which
   steals the loop's trials (the script warns when trial ids jump).
 - Open the page full screen and keep it that way: the touch is normalised by the browser viewport,
   so showing or hiding the address bar changes the mapping. Calibrate after the last layout change.
