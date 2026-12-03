@@ -5,10 +5,20 @@ Benelux Hackathon – Embodied AI track (northstar)
 
 **Getting started:** set up your laptop with the [laptop setup checklist](docs/LAPTOP_SETUP.md),
 or paste the [local agent prompt](docs/LOCAL_AGENT_PROMPT.md) into your AI coding session.
+Then copy `.env.example` to `.env`, fill it in, and check everything with
+`python scripts/doctor.py` (read-only; nothing moves).
+
+## Layout
+
+- `src/benelux_hack/`: shared code. `config.py` reads ports and hosts from `.env`; `safety.py`
+  has `safe_robot()` (torque off on exit, error or Ctrl+C) and the conservative motion default.
+- `scripts/`: command-line tools, starting with `doctor.py`.
+- `tests/`: pytest, run in CI.
 
 - [Hackathon day brief](docs/BRIEF.md): the challenge, judging criteria, the two arms and the suggested workflow.
 - [Proposed ideas](docs/PROPOSED_IDEAS.md): project starting points from the organisers.
 - [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
+- [Jetson (WendyOS)](docs/JETSON.md): connecting, internet, and what deploying apps still needs.
 
 ## Contributing
 
