@@ -98,6 +98,19 @@
       }
     }
 
+    // Camera markers: open the page as /?markers=1 to draw four ArUco markers in the screen corners
+    // so a camera can find the screen (docs/CAMERA.md). Run scripts/make_markers.py once to create the PNGs.
+    // Size and position must match benelux_hack.screen_camera.marker_layout (20% of the short side).
+    if (new URLSearchParams(location.search).has("markers")) {
+      const side = 0.2 * Math.min(window.innerWidth, window.innerHeight);
+      [["0", "left", "top"], ["1", "right", "top"], ["2", "right", "bottom"], ["3", "left", "bottom"]].forEach(([id, h, v]) => {
+        const img = document.createElement("img");
+        img.src = "/static/markers/m" + id + ".png";
+        img.style.cssText = "position:fixed;pointer-events:none;width:" + side + "px;height:" + side + "px;" + h + ":0;" + v + ":0";
+        document.body.appendChild(img);
+      });
+    }
+
     $("stage").addEventListener("pointerdown", onTouch);
     setInterval(poll, 300);
     poll();
