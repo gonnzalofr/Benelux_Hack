@@ -3,9 +3,10 @@
     python scripts/sim_tap_bench.py                          # 200 taps, bump at tap 100
     python scripts/sim_tap_bench.py --delay 0.5              # slow, to watch a live chart
     python scripts/sim_tap_bench.py --calibrate --plot curve.png
+    python scripts/sim_tap_bench.py --trials 600 --bump-at 300 --window 50   # slow learning
 
 Runs every corrector on the same targets and bump, prints their errors and logs the chosen one
-(`--log`, default affine) to results/trials.csv, the file the live chart reads.
+(`--log`, default map) to results/trials.csv, the file the live chart reads.
 """
 
 from __future__ import annotations
@@ -21,8 +22,11 @@ from benelux_hack.bench import (  # noqa: E402
     DEFAULT_LOG,
     AffineCorrector,
     Corrector,
+    MapCorrector,
     MeanOffsetCorrector,
     NoCorrection,
+    ResidualMap,
+    TabletFrame,
     TrialLog,
     calibrate,
     run_trial,
@@ -34,7 +38,14 @@ RECOVERED_MM = 1.0
 WINDOW = 5  # taps averaged when deciding the error is back under RECOVERED_MM
 
 
-def make_corrector(name: str, centre: tuple[float, float]) -> Corrector:
+CORRECTORS = ("none", "offset", "affine", "map")
+
+
+def make_corrector(name: str, frame: TabletFrame) -> Corrector:
+    w, h = frame.size_px
+    centre = frame.to_mm((w / 2, h / 2))
+    if name == "map":
+        return MapCorrector(AffineCorrector(centre=centre), ResidualMap(*frame.bounds_mm()))
     if name == "affine":
         return AffineCorrector(centre=centre)
     if name == "offset":
@@ -49,7 +60,7 @@ def run(name: str, args: argparse.Namespace, log: TrialLog | None) -> list[float
     if args.calibrate:
         frame = calibrate(tablet.tap, frame)
     w, h = frame.size_px
-    corrector = make_corrector(name, frame.to_mm((w / 2, h / 2)))
+    corrector = make_corrector(name, frame)
     targets = random.Random(args.seed + 1)  # same targets for every corrector
 
     def tap(command: tuple[float, float]) -> tuple[float, float]:
@@ -123,16 +134,19 @@ def main() -> int:
     parser.add_argument(
         "--calibrate", action="store_true", help="fit the tablet frame from 4 corner taps first"
     )
-    parser.add_argument("--log", choices=("affine", "offset", "none"), default="affine")
+    parser.add_argument("--log", choices=CORRECTORS, default="map")
     parser.add_argument("--out", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--delay", type=float, default=0.0, help="seconds between logged taps")
+    parser.add_argument(
+        "--window", type=int, default=0, help="also print the mean error per WINDOW taps"
+    )
     parser.add_argument("--plot", type=Path, help="save a learning-curve PNG (needs matplotlib)")
     args = parser.parse_args()
     if not 0 < args.bump_at <= args.trials - 20:
         parser.error("--bump-at must leave at least 20 taps before the end")
 
     curves = {}
-    for name in ("none", "offset", "affine"):
+    for name in CORRECTORS:
         if name == args.log:
             with TrialLog(args.out) as log:
                 curves[name] = run(name, args, log)
@@ -144,6 +158,13 @@ def main() -> int:
     for name, summary in summaries.items():
         print(f"{name:<10}" + "".join(f"{cell(v):>16}" for v in summary.values()))
     print(f"Mean error in mm; bump at tap {args.bump_at}. Logged '{args.log}' to {args.out}")
+    if args.window:
+        starts = range(0, args.trials, args.window)
+        print(f"\nMean error per {args.window} taps")
+        print(f"{'taps':<10}" + "".join(f"{name:>10}" for name in curves))
+        for k in starts:
+            row = "".join(f"{mean(c[k : k + args.window]):>10.2f}" for c in curves.values())
+            print(f"{k:>4}-{min(k + args.window, args.trials) - 1:<5}" + row)
 
     if args.plot:
         try:
