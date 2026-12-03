@@ -1528,7 +1528,8 @@ def test_resume_runs_pending_final_evaluation_at_step_cap(tmp_path, monkeypatch)
     assert res1["interrupted"] is True
     assert torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)["step"] == 3
 
-    # Resume at step cap --max-steps 3: must finish pending eval at step 3 without a 4th step!
+    # Resume at step cap --max-steps 3: must finish pending eval at step 3 without a 4th step,
+    # and log step 3's committed learning rate (not step 4's rate assigned before interrupt).
     monkeypatch.undo()
     res2 = train_mod.train(
         train_mod.build_parser().parse_args(
@@ -1538,8 +1539,10 @@ def test_resume_runs_pending_final_evaluation_at_step_cap(tmp_path, monkeypatch)
     assert res2["steps"] == 3
     assert res2["loss_history"] == []
     with (out_dir / "eval_log.csv").open(newline="", encoding="utf-8") as handle:
-        steps = [int(row["step"]) for row in csv.DictReader(handle)]
-    assert steps == [2, 3]
+        rows = list(csv.DictReader(handle))
+    assert [int(row["step"]) for row in rows] == [2, 3]
+    expected_step3_lr = train_mod._lr_for_progress(3e-4, 3 / 5, 3, 1)
+    assert float(rows[-1]["lr"]) == pytest.approx(expected_step3_lr, rel=1e-5)
 
     # A second resume at --max-steps 3 must now be a clean no-op (no duplicate row).
     res3 = train_mod.train(
@@ -1579,3 +1582,172 @@ def test_printed_upload_hint_quotes_paths_with_spaces(tmp_path, capsys):
     tokens = shlex.split(cmd_lines[0])
     out_idx = tokens.index("--out")
     assert tokens[out_idx + 1] == str(out_dir)
+
+
+def test_resume_adopts_better_same_run_generation_at_same_best_step(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "same_step_better"
+    score_1 = {
+        suite: train_mod.SuiteSummary(1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_1)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "4", "--eval-every", "4")
+        )
+    )
+    # Simulate an interrupt during replay that saved step 3 while best_step is already 4 (1.0 mm).
+    ckpt = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=True)
+    ckpt["step"] = 3
+    ckpt["last_eval_step"] = 2
+    torch.save(ckpt, out_dir / "latest.pt")
+
+    # Next replay commits a strictly better 0.5 mm generation at step 4, then interrupts before
+    # latest.pt is updated.
+    score_05 = {
+        suite: train_mod.SuiteSummary(0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 0.5)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_05)
+    real_sync = train_mod._sync_top_level_best
+
+    def interrupt_after_05_commit(path, gen):
+        if gen.best_score < 0.75:
+            raise KeyboardInterrupt
+        return real_sync(path, gen)
+
+    monkeypatch.setattr(train_mod, "_sync_top_level_best", interrupt_after_05_commit)
+    res_int = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "4")
+        )
+    )
+    assert res_int["interrupted"] is True
+    best_05 = train_mod.resolve_best_generation(out_dir, expected_step=4)
+
+    # Resuming with a 0.8 mm replay must adopt the verified 0.5 mm threshold and keep best_05!
+    monkeypatch.undo()
+    score_08 = {
+        suite: train_mod.SuiteSummary(0.8, 0.8, 0.8, 0.8, 2.0, 1.0, 0.8)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_08)
+    res_final = train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "4")
+        )
+    )
+    assert res_final["best_score"] == pytest.approx(0.5)
+    assert train_mod.resolve_best_generation(out_dir, expected_step=4).generation_dir == (
+        best_05.generation_dir
+    )
+
+
+def test_resume_prunes_uncommitted_pending_eval_csv_row(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    train_mod = _load_train_module()
+
+    out_dir = tmp_path / "prune_pending_row"
+    real_sample = train_mod.sample_training_batch
+    calls = {"n": 0}
+
+    def interrupt_on_step_4(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise KeyboardInterrupt
+        return real_sample(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "sample_training_batch", interrupt_on_step_4)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "5", "--eval-every", "2")
+        )
+    )
+    # Simulate Ctrl+C right after flushing step 3's CSV row before replacing latest.pt.
+    eval_csv = out_dir / "eval_log.csv"
+    with eval_csv.open("a", newline="", encoding="utf-8") as handle:
+        csv.writer(handle).writerow(
+            [3, "1.0", "5.0", "1e-4", "5.0", "5", "5", "", "5", "5", "", "5", "5", "", 0]
+        )
+
+    monkeypatch.undo()
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "3", "--eval-every", "2")
+        )
+    )
+    with eval_csv.open(newline="", encoding="utf-8") as handle:
+        steps = [int(row["step"]) for row in csv.DictReader(handle)]
+    assert steps == [2, 3]
+
+
+def test_upload_only_publishes_verified_newer_same_run_generation_when_latest_lags(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    import types
+
+    train_mod = _load_train_module()
+    out_dir = tmp_path / "upload_lagging"
+    score_5 = {
+        suite: train_mod.SuiteSummary(5.0, 5.0, 5.0, 5.0, None, 0.0, 5.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_5)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--max-steps", "2", "--eval-every", "2")
+        )
+    )
+
+    score_1 = {
+        suite: train_mod.SuiteSummary(1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0)
+        for suite in train_mod.SUITES
+    }
+    monkeypatch.setattr(train_mod, "evaluate_neural_batched", lambda *a, **kw: score_1)
+    real_sync = train_mod._sync_top_level_best
+
+    def interrupt_step4(path, gen):
+        if gen.step == 4:
+            raise KeyboardInterrupt
+        return real_sync(path, gen)
+
+    monkeypatch.setattr(train_mod, "_sync_top_level_best", interrupt_step4)
+    train_mod.train(
+        train_mod.build_parser().parse_args(
+            _tiny_train_argv(out_dir, "--resume", "--max-steps", "4", "--eval-every", "2")
+        )
+    )
+
+    monkeypatch.undo()
+    commits: list[dict[str, object]] = []
+
+    class FakeCommitOpAdd:
+        def __init__(self, path_in_repo: str, path_or_fileobj: str) -> None:
+            self.path_in_repo = path_in_repo
+            self.path_or_fileobj = path_or_fileobj
+
+    class FakeHfApi:
+        def create_repo(self, **kwargs):
+            return None
+
+        def create_commit(self, **kwargs):
+            commits.append(kwargs)
+
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = FakeHfApi  # type: ignore[attr-defined]
+    fake_mod.CommitOperationAdd = FakeCommitOpAdd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    rc = train_mod.main(
+        ["--upload-only", "--out", str(out_dir), "--hf-repo", "your-org/your-model"]
+    )
+    assert rc == 0
+    assert len(commits) == 1
+    assert "step 4" in str(commits[0]["commit_message"])

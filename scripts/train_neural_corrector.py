@@ -1081,6 +1081,49 @@ def _validate_best_generation(out_dir: Path, expected_best_step: int | None) -> 
     return True
 
 
+def _select_best_generation_for_checkpoint(
+    out_dir: Path,
+    *,
+    best_score: float,
+    best_step: int | None,
+    saved_run_id: Any,
+) -> tuple[BestGeneration | None, bool]:
+    """Select the verified best generation for a checkpoint (shared by resume and --upload-only).
+
+    Returns `(generation, recovered_better)` where `recovered_better` is True when a verified
+    generation from the same run has a strictly better score than `latest.pt` recorded
+    (regardless of optimizer step, so replay reusing a step number still recovers it).
+    Corrupt, stale, or unrelated generations return `(None, False)`.
+    """
+    try:
+        restored_gen = resolve_best_generation(out_dir)
+    except Exception:
+        return None, False
+
+    same_run_better = (
+        isinstance(saved_run_id, str)
+        and bool(saved_run_id)
+        and restored_gen.run_id == saved_run_id
+        and restored_gen.best_score < best_score
+    )
+    if same_run_better:
+        return restored_gen, True
+
+    exact_match = (
+        math.isfinite(best_score)
+        and (best_step is None or restored_gen.step == best_step)
+        and (
+            not isinstance(saved_run_id, str)
+            or not saved_run_id
+            or restored_gen.run_id is None
+            or restored_gen.run_id == saved_run_id
+        )
+    )
+    if exact_match:
+        return restored_gen, False
+    return None, False
+
+
 def _reconcile_eval_log(eval_csv_path: Path, max_step: int) -> bool:
     """Keep only eval_log.csv rows with step <= max_step so resumed logs stay aligned."""
     if not eval_csv_path.is_file() or eval_csv_path.stat().st_size == 0:
@@ -1341,41 +1384,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         resumed = True
 
         # Recover or validate the active best generation from best_pointer.json.
-        # Preserve a verified newer generation from the same run when latest.pt lagged behind
-        # the pointer switch, while still rejecting corrupt, stale, or unrelated generations.
-        try:
-            restored_gen: BestGeneration | None = resolve_best_generation(out_dir)
-        except Exception:
-            restored_gen = None
-
-        same_run_newer = (
-            restored_gen is not None
-            and isinstance(saved_run_id, str)
-            and restored_gen.run_id == saved_run_id
-            and (best_step is None or restored_gen.step > best_step)
-            and restored_gen.best_score < best_score
+        # Adopt any verified strictly better generation from the same run even if latest.pt
+        # lagged or replay reused its step number; keep rejecting corrupt or unrelated sets.
+        restored_gen, recovered_better = _select_best_generation_for_checkpoint(
+            out_dir,
+            best_score=best_score,
+            best_step=best_step,
+            saved_run_id=saved_run_id,
         )
-        exact_match = (
-            restored_gen is not None
-            and math.isfinite(best_score)
-            and (best_step is None or restored_gen.step == best_step)
-            and (
-                not isinstance(saved_run_id, str)
-                or restored_gen.run_id is None
-                or restored_gen.run_id == saved_run_id
-            )
-        )
-        if same_run_newer and restored_gen is not None:
-            best_score = restored_gen.best_score
-            best_step = restored_gen.step
-            best_generation_valid = True
-            _sync_top_level_best(out_dir, restored_gen)
-            print(
-                f"Recovered verified best generation at step {best_step} ({best_score:.3f} mm) "
-                f"ahead of latest.pt step {step}.",
-                flush=True,
-            )
-        elif exact_match and restored_gen is not None:
+        if restored_gen is not None:
+            if recovered_better:
+                best_score = restored_gen.best_score
+                print(
+                    f"Recovered verified best generation at step {restored_gen.step} "
+                    f"({best_score:.3f} mm) ahead of latest.pt step {step}.",
+                    flush=True,
+                )
             best_step = restored_gen.step
             best_generation_valid = True
             _sync_top_level_best(out_dir, restored_gen)
@@ -1421,8 +1445,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # Append to eval_log.csv only when a checkpoint was actually restored, pruning any rows
-    # ahead of the restored step so the log and latest.pt always stay aligned.
-    append_csv = resumed and _reconcile_eval_log(eval_csv_path, step)
+    # ahead of the last committed evaluation step so pending evaluations never duplicate rows.
+    append_csv = resumed and _reconcile_eval_log(eval_csv_path, last_eval_step)
     csv_file = eval_csv_path.open("a" if append_csv else "w", newline="", encoding="utf-8")
     csv_writer = csv.writer(csv_file)
     if not append_csv:
@@ -1544,7 +1568,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         model.train()
 
     rolling_losses: list[float] = []
-    cur_lr = args.lr if resumed_lr is None else resumed_lr
+    committed_lr = args.lr if resumed_lr is None else resumed_lr
     in_optimizer_step = False
     interrupted = False
     try:
@@ -1563,9 +1587,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if args.max_steps is not None
                 else min(1.0, total_elapsed / max(1.0, budget_s))
             )
-            cur_lr = _lr_for_progress(args.lr, progress, next_step, warmup_steps)
+            step_lr = _lr_for_progress(args.lr, progress, next_step, warmup_steps)
             for group in optimizer.param_groups:
-                group["lr"] = cur_lr
+                group["lr"] = step_lr
 
             batch = sample_training_batch(
                 args.batch_size,
@@ -1594,10 +1618,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     f"non-finite gradient norm at step {next_step}: {float(grad_norm)!r}"
                 )
 
-            # Only commit `step` once optimizer.step() completes cleanly.
+            # Only commit `step` and `committed_lr` once optimizer.step() completes cleanly.
             in_optimizer_step = True
             optimizer.step()
             step = next_step
+            committed_lr = step_lr
             in_optimizer_step = False
 
             loss_val = float(loss.detach().item())
@@ -1607,7 +1632,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if step % args.eval_every == 0:
                 avg_loss = statistics.fmean(rolling_losses)
                 rolling_losses.clear()
-                run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
+                run_eval(
+                    step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, committed_lr
+                )
 
         # Run final evaluation if an interrupted unevaluated step is pending at the step cap
         # or if new steps completed since startup without being evaluated yet.
@@ -1623,7 +1650,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 avg_loss = loss_history[-1]
             else:
                 avg_loss = float("nan")
-            run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, cur_lr)
+            run_eval(step, prior_elapsed_s + (time.monotonic() - run_start), avg_loss, committed_lr)
     except KeyboardInterrupt:
         interrupted = True
         if in_optimizer_step:
@@ -1644,6 +1671,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"\nInterrupted at step {step}; saving latest checkpoint before exit...",
                 flush=True,
             )
+            for group in optimizer.param_groups:
+                group["lr"] = committed_lr
             save_checkpoint(
                 latest_path,
                 model=model,
@@ -1657,7 +1686,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 pending_eval_loss=(
                     statistics.fmean(rolling_losses) if rolling_losses else pending_eval_loss
                 ),
-                last_lr=cur_lr,
+                last_lr=committed_lr,
                 run_id=run_id,
             )
         else:
@@ -1716,11 +1745,19 @@ def upload_only(out_dir: Path, repo_id: str) -> int:
         ckpt = torch.load(latest_path, map_location="cpu", weights_only=True)
         best_score = float(ckpt.get("best_score", float("inf")))
         raw_best_step = ckpt.get("best_step")
-        if not math.isfinite(best_score) or raw_best_step is None:
+        best_step = None if raw_best_step is None else int(raw_best_step)
+        gen, _ = _select_best_generation_for_checkpoint(
+            out_dir,
+            best_score=best_score,
+            best_step=best_step,
+            saved_run_id=ckpt.get("run_id"),
+        )
+        if gen is None:
             raise ValueError(
-                f"refusing to upload: {latest_path} records no committed best generation yet"
+                f"refusing to upload: no verified best generation in {out_dir} "
+                f"matches {latest_path}"
             )
-        expected_step = int(raw_best_step)
+        expected_step = gen.step
     print(f"Uploading verified best generation from {out_dir} to {repo_id}...", flush=True)
     push_artifacts_to_hf(out_dir, repo_id, expected_step=expected_step)
     print(f"Uploaded: https://huggingface.co/{repo_id}", flush=True)
