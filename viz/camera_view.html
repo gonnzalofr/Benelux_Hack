@@ -9,8 +9,8 @@
   :root {
     --page: #08090a; --surface: #111214; --surface-2: #17181b; --border: rgba(255, 255, 255, .08);
     --border-strong: rgba(255, 255, 255, .16);
-    --text: #f7f8f8; --text-2: #8a8f98; --text-3: #62666d;
-    --good: #40b57f; --warn: #e8a23a; --bad: #d9434a; --accent: #7c84f6;
+    --text: #f7f8f8; --text-2: #9ca2ad; --text-3: #7c818c;
+    --good: #40b57f; --warn: #e8a23a; --bad: #d9434a; --accent: #7c84f6; --focus: #a5abff;
     --font: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
     --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
     color-scheme: dark;
@@ -18,6 +18,9 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--page); color: var(--text); font-family: var(--font);
     -webkit-font-smoothing: antialiased; }
+  body { background:
+      radial-gradient(1000px 460px at 50% -10%, rgba(124, 132, 246, .12), transparent 62%),
+      var(--page); }
   main { max-width: 1900px; margin: 0 auto; padding: 12px max(14px, 1.4vw) 18px; display: grid;
     gap: 10px; }
   button { font: inherit; }
@@ -25,8 +28,9 @@
     flex-wrap: wrap; }
   .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; }
   .logo { width: 20px; height: 20px; border-radius: 6px;
-    background: linear-gradient(135deg, #a5abff, var(--accent) 55%, #4b52c8); }
-  .brand b { font-weight: 600; } .brand span { color: var(--text-3); }
+    background: linear-gradient(135deg, #a5abff, var(--accent) 55%, #4b52c8);
+    box-shadow: 0 0 14px rgba(124, 132, 246, .4); }
+  .brand b { font-weight: 600; letter-spacing: -.01em; } .brand span { color: var(--text-3); }
   .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
     border: 1px solid var(--border); background: rgba(255, 255, 255, .03); font-size: 13px;
@@ -36,21 +40,28 @@
   .pill.bad i { background: var(--bad); }
   .pill b { font-weight: 600; }
   .btn { font-size: 12.5px; color: var(--text-2); background: var(--surface-2);
-    border: 1px solid var(--border-strong); border-radius: 8px; padding: 5px 10px; cursor: pointer; }
-  .btn:hover:not(:disabled) { color: var(--text); border-color: rgba(255, 255, 255, .3); }
+    border: 1px solid var(--border-strong); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+    transition: color .14s ease, background .14s ease, border-color .14s ease, transform .08s ease; }
+  .btn:hover:not(:disabled) { color: var(--text); border-color: rgba(255, 255, 255, .3);
+    background: #1f2127; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:focus-visible, .known input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   .btn:disabled { opacity: .4; cursor: default; }
-  .btn.on { color: var(--text); border-color: var(--accent); background: rgba(124, 132, 246, .16); }
+  .btn.on { color: var(--text); border-color: var(--accent); background: rgba(124, 132, 246, .18); }
   kbd { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); margin-left: 4px; }
 
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); gap: 10px;
     align-items: start; }
   @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
-  .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+  .card { border: 1px solid var(--border); border-radius: 12px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .03), rgba(255, 255, 255, .006)), var(--surface);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 10px 30px rgba(0, 0, 0, .28);
     min-width: 0; overflow: hidden; }
-  .card h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-2); padding: 10px 12px 0; }
+  .card h2 { margin: 0; font-size: 12.5px; font-weight: 600; letter-spacing: .01em; color: var(--text-2);
+    padding: 9px 12px; border-bottom: 1px solid var(--border); }
   .cams { display: grid; gap: 10px; }
   .tile .head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 8px 10px 8px 12px; font-size: 13px; flex-wrap: wrap; }
+    padding: 8px 10px 8px 12px; font-size: 13px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
   .tile .name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
   .tile .swatch { width: 10px; height: 10px; border-radius: 3px; }
   .tile .acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -71,7 +82,7 @@
   .why { padding: 6px 12px; font-size: 12px; color: var(--warn); border-top: 1px solid var(--border); }
   .why:empty { display: none; }
   .tag { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
-    color: var(--text-2); white-space: nowrap; }
+    color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .tag.warn { color: var(--warn); border-color: rgba(232, 162, 58, .4); }
   .tag.bad { color: var(--bad); border-color: rgba(217, 67, 74, .45); }
   .tag.good { color: var(--good); border-color: rgba(64, 181, 127, .4); }
@@ -83,83 +94,101 @@
   #scene.drag { cursor: grabbing; }
   .controls { position: absolute; top: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px;
     justify-content: flex-end; max-width: 78%; }
-  .controls .btn, .controls label { background: rgba(17, 18, 20, .88); }
+  .controls .btn, .controls label { background: rgba(17, 18, 20, .86); backdrop-filter: blur(8px); }
   .controls label { font-size: 12px; color: var(--text-2); border: 1px solid var(--border-strong);
-    border-radius: 8px; padding: 5px 9px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+    border-radius: 8px; padding: 5px 9px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: color .14s ease, border-color .14s ease; }
+  .controls label:hover { color: var(--text); border-color: rgba(255, 255, 255, .3); }
+  .controls label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
   .controls input { margin: 0; accent-color: var(--accent); }
-  .hint { position: absolute; left: 12px; bottom: 9px; font-size: 11.5px; color: var(--text-3); }
-  .armsrc { position: absolute; left: 12px; top: 10px; font-size: 11.5px; color: var(--text-3); }
+  .hint, .armsrc { position: absolute; font-size: 11.5px; color: var(--text-2);
+    background: rgba(17, 18, 20, .8); backdrop-filter: blur(6px);
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 9px;
+    font-variant-numeric: tabular-nums; pointer-events: none; }
+  .hint { left: 10px; bottom: 10px; max-width: calc(100% - 20px); }
+  .armsrc { left: 10px; top: 10px; }
+  @media (max-width: 720px) {
+    .controls { top: 44px; left: 10px; right: 10px; max-width: none; justify-content: flex-start; }
+  }
   .lower { display: grid; grid-template-columns: 1fr 1.7fr; gap: 10px; }
   @media (max-width: 1250px) { .lower { grid-template-columns: 1fr; } }
   .log { max-height: 230px; overflow: auto; padding: 8px 12px 10px; font-size: 12.5px; }
   .log div { padding: 3px 0; color: var(--text-2); display: flex; gap: 10px; }
-  .log time { color: var(--text-3); font-family: var(--mono); font-size: 11.5px; flex: none; }
+  .log time { color: var(--text-3); font-family: var(--mono); font-size: 11.5px; flex: none;
+    font-variant-numeric: tabular-nums; }
   .log .warn { color: var(--warn); } .log .bad { color: var(--bad); }
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { color: var(--text-3); font-weight: 500; }
   td.warn { color: var(--warn); } td.good { color: var(--good); }
   .empty { padding: 12px; color: var(--text-3); font-size: 12.5px; }
-  .place { padding: 8px 12px 12px; display: grid; gap: 9px; font-size: 12.5px; color: var(--text-2); }
+  .place { padding: 10px 12px 12px; display: grid; gap: 9px; font-size: 12.5px; color: var(--text-2); }
   .place b { display: block; font-size: 19px; color: var(--text); font-weight: 600;
     font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
   .place .warn b { color: var(--warn); } .place .bad b { color: var(--bad); }
   .scale { display: flex; margin-top: 2px; } .scale span { flex: 1; height: 10px; }
   .scale span:first-child { border-radius: 3px 0 0 3px; } .scale span:last-child { border-radius: 0 3px 3px 0; }
-  .scale-l { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); }
-  .known { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 10px 4px;
-    font-size: 12px; color: var(--text-2); }
+  .scale-l { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3);
+    font-variant-numeric: tabular-nums; }
+  .known { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 10px 6px;
+    font-size: 12px; color: var(--text-2); border-bottom: 1px solid var(--border); }
   .known input { width: 62px; font: inherit; font-size: 12px; color: var(--text); background: var(--surface-2);
-    border: 1px solid var(--border-strong); border-radius: 6px; padding: 3px 6px; }
-  .known input[type=checkbox] { width: auto; }
+    border: 1px solid var(--border-strong); border-radius: 6px; padding: 3px 6px;
+    font-variant-numeric: tabular-nums; }
+  .known input[type=checkbox] { width: auto; accent-color: var(--accent); }
   #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: var(--surface-2);
     border: 1px solid var(--border-strong); border-radius: 10px; padding: 9px 14px; font-size: 13px;
-    display: none; max-width: 90vw; z-index: 5; }
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .45); display: none; max-width: 90vw; z-index: 5; }
   body.demo .diag { display: none !important; }
   body.demo .lower { grid-template-columns: 1fr; }
+  @media (prefers-reduced-motion: reduce) {
+    .btn, .controls label { transition: none; }
+    .btn:active:not(:disabled) { transform: none; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <div class="topbar">
-    <div class="brand"><div class="logo"></div><b>Camera field view</b><span>tap bench · live</span></div>
-    <div class="pills"><span id="pills"><span class="pill"><i></i>connecting…</span></span>
-      <button class="btn" id="snap" title="Save every camera's full-resolution frame and the scene">Snapshot<kbd>S</kbd></button>
-      <button class="btn" id="demo" title="Hide the diagnostics for the projector">Demo<kbd>D</kbd></button>
+  <header class="topbar">
+    <div class="brand"><div class="logo" aria-hidden="true"></div><b>Camera field view</b><span>tap bench · live</span></div>
+    <div class="pills"><span id="pills" role="status" aria-live="polite" aria-atomic="true"><span class="pill"><i aria-hidden="true"></i>connecting…</span></span>
+      <button type="button" class="btn" id="snap" title="Save every camera's full-resolution frame and the scene">Snapshot<kbd>S</kbd></button>
+      <button type="button" class="btn" id="demo" aria-pressed="false" title="Hide the diagnostics for the projector">Demo<kbd>D</kbd></button>
     </div>
-  </div>
+  </header>
   <div class="layout">
     <div style="display:grid;gap:10px;align-content:start"><div class="cams" id="cams"></div>
-      <div class="card diag"><h2>Events</h2><div class="log" id="log"></div></div></div>
+      <section class="card diag" aria-label="System events"><h2>Events</h2><div class="log" id="log"></div></section></div>
     <div style="display:grid;gap:10px">
-      <div class="card view3d">
-        <canvas id="scene"></canvas>
+      <section class="card view3d" aria-label="3D field view">
+        <canvas id="scene" role="img" aria-label="3D camera field and Dobot workspace view"></canvas>
         <div class="armsrc" id="armsrc"></div>
-        <div class="controls">
-          <button class="btn" data-view="persp">3D<kbd>1</kbd></button><button class="btn" data-view="top">Top<kbd>2</kbd></button>
-          <button class="btn" data-view="front">From the arm<kbd>3</kbd></button><span id="camviews"></span>
+        <div class="controls" role="toolbar" aria-label="3D camera view controls">
+          <button type="button" class="btn on" data-view="persp" aria-pressed="true">3D<kbd>1</kbd></button><button type="button" class="btn" data-view="top" aria-pressed="false">Top<kbd>2</kbd></button>
+          <button type="button" class="btn" data-view="front" aria-pressed="false">From the arm<kbd>3</kbd></button><span id="camviews"></span>
           <label class="diag"><input type="checkbox" id="t-err" checked>error map<kbd>E</kbd></label>
           <label><input type="checkbox" id="t-foot" checked>footprints<kbd>F</kbd></label>
           <label><input type="checkbox" id="t-rays" checked>rays</label>
           <label class="diag"><input type="checkbox" id="t-trail">camera trails</label>
         </div>
         <div class="hint">drag to orbit · shift- or right-drag to pan · wheel to zoom · screen frame, mm</div>
-      </div>
+      </section>
       <div class="lower">
-        <div class="card diag"><h2>Camera placement</h2><div class="place" id="place"></div></div>
-        <div class="card"><h2>Objects (markers 90–99)</h2>
+        <section class="card diag" aria-label="Camera placement quality"><h2>Camera placement</h2><div class="place" id="place"></div></section>
+        <section class="card" aria-label="Detected objects"><h2>Objects (markers 90–99)</h2>
           <div class="known diag">
             <label><input type="checkbox" id="k-on"> check against a known point</label>
-            x <input id="k-x" type="number" step="0.5"> y <input id="k-y" type="number" step="0.5">
-            h <input id="k-h" type="number" step="0.5" value="0">
-            <button class="btn" id="k-centre" title="The board corner nearest its centre, on the glass">board centre</button>
+            x <input id="k-x" type="number" step="0.5" aria-label="Known point x in mm"> y <input id="k-y" type="number" step="0.5" aria-label="Known point y in mm">
+            h <input id="k-h" type="number" step="0.5" value="0" aria-label="Known point height in mm">
+            <button type="button" class="btn" id="k-centre" title="The board corner nearest its centre, on the glass">board centre</button>
           </div>
-          <div id="objects"></div></div>
+          <div class="table-wrap"><div id="objects"></div></div></section>
       </div>
     </div>
   </div>
 </main>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 "use strict";
 const CAM_COLORS = ["#7c84f6", "#3fb6c6", "#d58ad8", "#9bc25b"];
@@ -196,7 +225,12 @@ function toast(error, data) {
 }
 document.getElementById("snap").onclick = () => post("/api/snapshot");
 const demoBtn = document.getElementById("demo");
-demoBtn.onclick = () => { document.body.classList.toggle("demo"); demoBtn.classList.toggle("on"); draw(); };
+demoBtn.onclick = () => {
+  const on = document.body.classList.toggle("demo");
+  demoBtn.classList.toggle("on", on);
+  demoBtn.setAttribute("aria-pressed", String(on));
+  draw();
+};
 
 function fmt(v, d = 1) { return v == null || !isFinite(v) ? "–" : v.toFixed(d); }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -217,15 +251,16 @@ function render() { renderPills(); renderTiles(); renderPlacement(); renderObjec
 function renderPills() {
   const out = S.cameras.map((c, i) => {
     const [lvl, txt] = poseState(c);
-    return `<span class="pill ${lvl}"><i></i><b style="color:${CAM_COLORS[i % 4]}">${esc(short(c.name))}</b>${esc(txt)}</span>`;
+    return `<span class="pill ${lvl}"><i aria-hidden="true"></i><b style="color:${CAM_COLORS[i % 4]}">${esc(short(c.name))}</b>${esc(txt)}</span>`;
   });
   const n = S.objects.length;
-  out.push(`<span class="pill ${n ? "good" : ""}"><i></i>${n} object${n === 1 ? "" : "s"} located</span>`);
+  out.push(`<span class="pill ${n ? "good" : ""}"><i aria-hidden="true"></i>${n} object${n === 1 ? "" : "s"} located</span>`);
   document.getElementById("pills").innerHTML = out.join(" ");
   const cv = document.getElementById("camviews");
   if (cv.dataset.n !== String(S.cameras.length)) {
-    cv.innerHTML = S.cameras.map((c, i) => `<button class="btn" data-view="cam${i}">through ${esc(short(c.name))}<kbd>${i + 4}</kbd></button>`).join(" ");
+    cv.innerHTML = S.cameras.map((c, i) => `<button type="button" class="btn" data-view="cam${i}" aria-pressed="false">through ${esc(short(c.name))}<kbd>${i + 4}</kbd></button>`).join(" ");
     cv.dataset.n = S.cameras.length;
+    syncViewButtons();
   }
   document.getElementById("armsrc").textContent = `Dobot: ${S.arm.source}`;
 }
@@ -238,10 +273,10 @@ function renderTiles() {
     if (!t) {
       const el = document.createElement("div");
       el.className = "card tile";
-      el.innerHTML = `<div class="head"><span class="name"><span class="swatch" style="background:${CAM_COLORS[i % 4]}"></span>${esc(c.name)}</span>
+      el.innerHTML = `<div class="head"><span class="name"><span class="swatch" aria-hidden="true" style="background:${CAM_COLORS[i % 4]}"></span>${esc(c.name)}</span>
           <span class="acts"><span class="tags"></span>
-          <button class="btn lock diag" title="Keep this pose while the tablet shows the tap app or the arm is in the way">Lock pose</button>
-          <button class="btn save diag">Save as calibration pose</button></span></div>
+          <button type="button" class="btn lock diag" title="Keep this pose while the tablet shows the tap app or the arm is in the way">Lock pose</button>
+          <button type="button" class="btn save diag">Save as calibration pose</button></span></div>
         <div class="frame"><div class="none">waiting for frames…</div><img alt="" src="/cam/${i}.mjpg"><svg preserveAspectRatio="none"></svg></div>
         <div class="stats diag"></div><div class="why diag"></div>`;
       box.appendChild(el);
@@ -386,18 +421,30 @@ const canvas = document.getElementById("scene");
 const ctx = canvas.getContext("2d");
 const view = { yaw: -2.2, pitch: 0.62, dist: 1250, target: [113, -79, 40], fov: 50 };
 let fromCam = -1;
+let activeView = "persp";
+
+function syncViewButtons() {
+  document.querySelectorAll(".controls button[data-view]").forEach((btn) => {
+    const active = btn.dataset.view === activeView;
+    btn.classList.toggle("on", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
 
 function setView(name) {
   fromCam = -1;
+  activeView = name;
   const sm = S ? S.screen_mm : [227, 158];
   view.target = [sm[0] / 2, -sm[1] / 2 - 40, 40];
   if (name === "top") Object.assign(view, { yaw: -Math.PI / 2, pitch: 1.5, dist: 1300 });
   else if (name === "front") Object.assign(view, { yaw: -Math.PI / 2, pitch: 0.42, dist: 1150 });
   else if (name === "persp") Object.assign(view, { yaw: -2.2, pitch: 0.62, dist: 1250 });
   else if (name.startsWith("cam")) fromCam = +name.slice(3);
+  syncViewButtons();
   draw();
 }
-document.querySelector(".controls").addEventListener("click", e => { const b = e.target.closest("button"); if (b) setView(b.dataset.view); });
+document.querySelector(".controls").addEventListener("click", e => { const b = e.target.closest("button"); if (b && b.dataset.view) setView(b.dataset.view); });
+syncViewButtons();
 ["t-err", "t-foot", "t-rays", "t-trail"].forEach(id => document.getElementById(id).addEventListener("change", draw));
 const toggle = id => { const el = document.getElementById(id); el.checked = !el.checked; draw(); };
 document.addEventListener("keydown", e => {
@@ -411,7 +458,7 @@ document.addEventListener("keydown", e => {
 
 let drag = null;
 canvas.addEventListener("contextmenu", e => e.preventDefault());
-canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 }; canvas.setPointerCapture(e.pointerId); canvas.classList.add("drag"); fromCam = -1; });
+canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 }; canvas.setPointerCapture(e.pointerId); canvas.classList.add("drag"); fromCam = -1; activeView = null; syncViewButtons(); });
 canvas.addEventListener("pointerup", () => { drag = null; canvas.classList.remove("drag"); });
 canvas.addEventListener("pointermove", e => {
   if (!drag) return;

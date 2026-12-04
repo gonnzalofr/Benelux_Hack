@@ -5,7 +5,7 @@
     python scripts/camera_view.py --cams 0                    # a webcam on this laptop
     python scripts/camera_view.py --results ../Benelux_Hack/results   # another checkout's files
 
-http://127.0.0.1:8090/ shows each camera (detected ChArUco corners, the screen outline and axes
+http://127.0.0.1:8080/ shows each camera (detected ChArUco corners, the screen outline and axes
 from the live pose, object markers and where their 3D position reprojects) next to a 3D view of
 the field: the tablet, the board, every camera's frustum and the patch of table it sees, and
 the objects with markers 90-99, triangulated from all cameras that see them.
@@ -24,7 +24,6 @@ without intrinsics a nominal C920 lens is assumed and the page flags it.
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import json
 import math
 import shutil
@@ -58,6 +57,7 @@ from benelux_hack.camera_scene import (  # noqa: E402
     nominal_intrinsics,
 )
 from benelux_hack.cameras import camera_indices, camera_slug  # noqa: E402
+from benelux_hack.preflight import is_loopback_host as _is_loopback_host  # noqa: E402
 from benelux_hack.vision import (  # noqa: E402
     CameraPose,
     Intrinsics,
@@ -67,7 +67,7 @@ from benelux_hack.vision import (  # noqa: E402
 )
 
 PAGE = config.REPO_ROOT / "viz" / "camera_view.html"
-DEFAULT_PORT = 8090
+DEFAULT_PORT = 8080  # avoids colliding with VLM tunnel port 8090 (preflight.CAMERA_VIEW_PORT)
 PREVIEW_WIDTH = 960  # JPEG width sent to the page; overlays use full-resolution pixels
 IPAD_11_PX = (2360, 1640)
 MAX_POST_BYTES = 65536
@@ -342,15 +342,6 @@ def _safe_release(cap) -> None:
         pass
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def camera_worker(hub: Hub, name: str, opener) -> None:
     """Read, process and publish one camera until stopped; reopen it if it goes silent."""
     track = hub.scene.tracks[name]
@@ -409,7 +400,11 @@ def camera_worker(hub: Hub, name: str, opener) -> None:
 
 
 def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingHTTPServer:
+    loopback_bound = _is_loopback_host(host)
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             path = urlsplit(self.path).path
             if path in ("/", "/index.html"):
@@ -445,28 +440,65 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 )
                 return
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if loopback_bound:
+                try:
+                    host_parts = urlsplit(f"//{host_hdr}")
+                    host_port = host_parts.port
+                except ValueError:
+                    self._send_json(
+                        {"ok": False, "message": "invalid Host header"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if (
+                    not host_hdr
+                    or host_hdr.endswith(":")
+                    or host_parts.netloc != host_hdr
+                    or host_parts.username is not None
+                    or host_parts.password is not None
+                    or host_parts.path
+                    or host_parts.query
+                    or host_parts.fragment
+                    or (host_port is not None and not (1 <= host_port <= 65535))
+                ):
+                    self._send_json(
+                        {"ok": False, "message": "invalid Host header"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
+                if not _is_loopback_host(host_parts.hostname or ""):
+                    self._send_json(
+                        {"ok": False, "message": "Host must be localhost"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
             origin = self.headers.get("Origin")
             if origin is not None:
-                host_hdr = (self.headers.get("Host") or "").strip().lower()
-                if urlsplit(origin).netloc.lower() != host_hdr:
+                try:
+                    origin_netloc = urlsplit(origin).netloc.lower()
+                except ValueError:
+                    self._send_json(
+                        {"ok": False, "message": "invalid Origin header"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if origin_netloc != host_hdr:
                     self._send_json(
                         {"ok": False, "message": "cross-origin POST refused"},
                         HTTPStatus.FORBIDDEN,
                     )
                     return
-            try:
-                raw_len = self.headers.get("Content-Length")
-                length = int(raw_len) if raw_len is not None else 0
-            except ValueError:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                length = 0
+            elif not (raw_len.isascii() and raw_len.isdigit()):
                 self._send_json(
                     {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
                 )
                 return
-            if length < 0:
-                self._send_json(
-                    {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
-                )
-                return
+            else:
+                length = int(raw_len)
             if length > MAX_POST_BYTES:
                 self._send_json(
                     {
@@ -536,7 +568,7 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     head = f"Content-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
                     self.wfile.write(head.encode() + jpeg + b"\r\n--frame\r\n")
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 pass
             finally:
                 with hub.cond:

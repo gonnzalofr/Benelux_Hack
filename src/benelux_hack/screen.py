@@ -19,13 +19,32 @@ import urllib.error
 import urllib.request
 
 from benelux_hack import config
+from benelux_hack.preflight import open_http, validate_http_url
 
 MODES = ("app", "board", "latency", "blank", "centre")
+MAX_RESPONSE_BYTES = 1_048_576
+_MAX_ERROR_BODY_BYTES = 65_536
 
 
 def default_url() -> str:
     """APP_URL from env or .env, else the app on this laptop (as bench_app.default_url)."""
-    return config.get("APP_URL") or f"http://127.0.0.1:{config.get('APP_PORT') or 5000}"
+    explicit = config.get("APP_URL")
+    if explicit:
+        return validate_http_url("APP_URL", explicit)
+    raw_port = config.get("APP_PORT")
+    if raw_port is None:
+        return "http://127.0.0.1:5000"
+    try:
+        port = int(raw_port)
+    except ValueError as error:
+        raise ValueError(f"APP_PORT={raw_port!r} must be an integer between 1 and 65535") from error
+    if not (1 <= port <= 65535):
+        raise ValueError(f"APP_PORT={port} must be between 1 and 65535")
+    return f"http://127.0.0.1:{port}"
+
+
+def _base_url(server: str | None) -> str:
+    return validate_http_url("APP_URL", server) if server is not None else default_url()
 
 
 class ScreenError(RuntimeError):
@@ -39,24 +58,39 @@ def _request(url: str, body: dict | None, timeout: float) -> dict:
         headers={"Content-Type": "application/json"},
     )  # fmt: skip
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as reply:
-            return json.loads(reply.read())
+        with open_http(req, timeout=timeout) as reply:
+            raw = reply.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
         try:
-            message = json.loads(error.read()).get("message", "")
+            detail = error.read(_MAX_ERROR_BODY_BYTES)
+        finally:
+            error.close()
+        try:
+            parsed_err = json.loads(detail)
+            message = str(parsed_err.get("message", "")) if isinstance(parsed_err, dict) else ""
         except ValueError:
             message = ""
         raise ScreenError(f"{url}: HTTP {error.code} {message}".strip()) from error
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise ScreenError(
             f"app server not reachable at {url} ({error}): start `python app/server.py` "
             "or set APP_URL"
         ) from error
 
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ScreenError(f"{url}: response exceeds limit of {MAX_RESPONSE_BYTES} bytes")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ScreenError(f"{url}: invalid JSON response ({error})") from error
+    if not isinstance(parsed, dict):
+        raise ScreenError(f"{url}: expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
 
 def get_screen(server: str | None = None, timeout: float = 2.0) -> dict:
     """The server's screen state: mode, version, and `shown` (what the page last reported)."""
-    return _request(f"{(server or default_url()).rstrip('/')}/api/screen", None, timeout)
+    return _request(f"{_base_url(server)}/api/screen", None, timeout)
 
 
 def _wait_confirmed(state: dict, base: str, wait: float, timeout: float) -> dict:
@@ -103,7 +137,7 @@ def set_screen(
     """
     if mode not in MODES:
         raise ScreenError(f"unknown screen mode {mode!r}: use one of {', '.join(MODES)}")
-    base = (server or default_url()).rstrip("/")
+    base = _base_url(server)
     state = _request(f"{base}/api/screen", {"mode": mode}, timeout)
     if wait > 0:
         _wait_confirmed(state, base, wait, timeout)
@@ -112,10 +146,10 @@ def set_screen(
 
 def try_set_screen(mode: str, wait: float = 2.0, server: str | None = None) -> bool:
     """set_screen for scripts that also work without the app: warn instead of failing."""
-    base = (server or default_url()).rstrip("/")
     try:
+        base = _base_url(server)
         state = set_screen(mode, server=base, wait=0.0)
-    except ScreenError as error:
+    except (ScreenError, ValueError) as error:
         print(f"warning: could not switch the tablet to {mode!r}: {error}", file=sys.stderr)
         return False
     if wait > 0:

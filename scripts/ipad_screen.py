@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(get_screen(args.server), indent=2))
             return 0
         state = set_screen(args.mode, server=args.server, wait=args.wait)
-    except ScreenError as error:
+    except (ScreenError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.wait > 0 and not state["confirmed"]:

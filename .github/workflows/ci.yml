@@ -41,7 +41,7 @@ jobs:
       - name: Pytest (only if tests/ exists)
         if: hashFiles('tests/**') != ''
         run: |
-          python -m pip install --disable-pip-version-check pytest
+          python -m pip install --disable-pip-version-check pytest flask numpy pillow
           python -m pytest -q
 
       # The same script as the local pre-commit hook, so a clone without the hook is still checked.

@@ -464,3 +464,134 @@ def test_real_tablet_reads_tablet_ppi(monkeypatch, tmp_path):
         monkeypatch.setenv("TABLET_PPI", bad)
         with pytest.raises(ValueError, match=pattern):
             real_tablet()
+
+
+@pytest.mark.parametrize(
+    "affine",
+    [
+        Affine(1.0, 2.0, 0.0, 2.0, 4.0, 0.0),  # det == 0
+        Affine(0.0, 0.0, 1.0, 0.0, 0.0, 2.0),  # zero matrix
+        Affine(float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0),
+        Affine(float("inf"), 0.0, 0.0, 0.0, 1.0, 0.0),
+    ],
+)
+def test_affine_inverse_rejects_singular_or_non_finite_transform(affine):
+    with pytest.raises(ValueError, match="singular|finite"):
+        affine.inverse()
+
+
+def test_tablet_frame_from_dict_and_save_validate_and_write_atomically(tmp_path):
+    from benelux_hack.bench import TabletFrame
+
+    valid = IPAD_11.frame()
+    saved = valid.save(tmp_path / "tablet_frame.json")
+    loaded = TabletFrame.load(saved)
+    assert loaded == valid
+
+    # Non-finite coefficients refuse to serialize (allow_nan=False).
+    bad_frame = TabletFrame(Affine(float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0), (100, 100))
+    with pytest.raises(ValueError):
+        bad_frame.save(tmp_path / "bad_frame.json")
+    assert not (tmp_path / "bad_frame.json").exists()
+
+    # Corrupt dicts are rejected cleanly with ValueError.
+    good_d = valid.to_dict()
+    bad_dicts = [
+        {"px_to_mm": {**good_d["px_to_mm"], "a": float("nan")}, "size_px": [2360, 1640]},
+        {"px_to_mm": {**good_d["px_to_mm"], "b": True}, "size_px": [2360, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [0, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [2360, -10]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [True, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [2360]},
+    ]
+    for bad in bad_dicts:
+        with pytest.raises(ValueError):
+            TabletFrame.from_dict(bad)
+
+
+@pytest.mark.parametrize("bad_alpha", [0.0, -0.1, 1.5, float("nan"), float("inf"), True, False])
+def test_mean_offset_corrector_rejects_invalid_alpha(bad_alpha):
+    with pytest.raises(ValueError, match="alpha"):
+        MeanOffsetCorrector(alpha=bad_alpha)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        ({"centre": (float("nan"), 0.0)}, "centre"),
+        ({"centre": (True, 0.0)}, "centre"),
+        ({"scale_mm": 0.0}, "scale_mm"),
+        ({"scale_mm": -10.0}, "scale_mm"),
+        ({"scale_mm": float("nan")}, "scale_mm"),
+        ({"scale_mm": True}, "scale_mm"),
+        ({"forgetting": 0.0}, "forgetting"),
+        ({"forgetting": 1.05}, "forgetting"),
+        ({"forgetting": float("nan")}, "forgetting"),
+        ({"forgetting": True}, "forgetting"),
+        ({"prior": 0.0}, "prior"),
+        ({"prior": -5.0}, "prior"),
+        ({"prior": float("inf")}, "prior"),
+        ({"prior": True}, "prior"),
+        ({"jump_mm": True}, "jump_mm"),
+        ({"max_correction_mm": True}, "max_correction_mm"),
+        ({"max_outlier_mm": False}, "max_outlier_mm"),
+    ],
+)
+def test_affine_corrector_rejects_invalid_hyperparameters(kwargs, pattern):
+    params = {"centre": CENTRE_MM, **kwargs}
+    with pytest.raises(ValueError, match=pattern):
+        AffineCorrector(**params)
+
+
+def test_bench_huge_int_overflow_raises_value_error():
+    huge = 10**400
+    with pytest.raises(ValueError, match="scale_mm"):
+        AffineCorrector(centre=CENTRE_MM, scale_mm=huge)
+    with pytest.raises(ValueError, match="alpha"):
+        MeanOffsetCorrector(alpha=huge)
+    with pytest.raises(ValueError, match="max_correction_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_correction_mm=huge)
+
+
+def test_tablet_frame_save_overwrites_retries_permission_error_and_cleans_up_tmp(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from benelux_hack.bench import TabletFrame
+
+    target = tmp_path / "tablet_frame.json"
+    first = IPAD_11.frame(centre_mm=(210.0, -5.0))
+    second = IPAD_11.frame(centre_mm=(225.0, 10.0))
+
+    # Overwrite existing file cleanly with no leftover temp files.
+    first.save(target)
+    second.save(target)
+    assert TabletFrame.load(target) == second
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]
+
+    # Transient Windows PermissionError on os.replace retries and succeeds.
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError("file briefly held by reader")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    first.save(target)
+    assert calls["n"] == 3
+    assert TabletFrame.load(target) == first
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]
+
+    # Persistent failure preserves the existing file and unlinks temp file.
+    def always_fail(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", always_fail)
+    with pytest.raises(OSError, match="replace failed"):
+        second.save(target)
+    assert TabletFrame.load(target) == first
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]

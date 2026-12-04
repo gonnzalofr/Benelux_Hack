@@ -182,9 +182,12 @@ def default_port() -> int:
     if value is None:
         return DEFAULT_PORT
     try:
-        return int(value)
+        port = int(value)
     except ValueError:
         raise SystemExit(f"CHART_PORT must be a number, got {value!r}") from None
+    if not (1 <= port <= 65535):
+        raise SystemExit(f"CHART_PORT must be between 1 and 65535, got {port}")
+    return port
 
 
 def main(argv: list[str] | None = None) -> int:

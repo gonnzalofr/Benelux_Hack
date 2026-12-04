@@ -20,7 +20,7 @@ it), but calibrate at 1080p. The preview is published before detection runs, so 
 never delays the picture.
 
 `--cams` defaults to CAMERAS in `.env`, `--device` to WENDY_DEVICE. The page is
-http://127.0.0.1:8090/ (`--host`, `--port`). Lens models and saved poses are read from
+http://127.0.0.1:8080/ (`--host`, `--port`; avoids the VLM tunnel on `8090`). Lens models and saved poses are read from
 `<results>/cameras/cam<slug>_intrinsics.json` and `_pose.json` (the names
 `camera_calibrate.py` writes). Without intrinsics a nominal C920 lens is assumed and the page says
 "lens guessed". The Dobot is drawn from `results/tablet_frame.json` (the 4-corner fit) when it is

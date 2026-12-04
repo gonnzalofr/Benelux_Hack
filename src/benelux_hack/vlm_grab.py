@@ -20,9 +20,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from benelux_hack import config
+from benelux_hack.preflight import open_http, validate_http_url
 
 DEFAULT_VLM_PORT = 8090
 DEFAULT_TIMEOUT_S = 30.0
@@ -89,14 +89,8 @@ class GrabPrediction:
 
 
 def _validate_http_url(raw_url: str) -> str:
-    """Validate that a base URL uses http(s) with a host and no query or fragment."""
-    cleaned = raw_url.strip().rstrip("/")
-    parts = urlsplit(cleaned)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError(f"VLM URL must use http:// or https:// with a host, got {raw_url!r}")
-    if parts.query or parts.fragment:
-        raise ValueError(f"VLM base URL must not include a query or fragment, got {raw_url!r}")
-    return cleaned
+    """Validate that a base URL uses http(s) with a host, valid port, and no creds/query/frag."""
+    return validate_http_url("VLM URL", raw_url)
 
 
 def _validate_timeout(timeout_s: float) -> float:
@@ -794,7 +788,7 @@ class VLMGrabClient:
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as reply:
+            with open_http(request, timeout=self.timeout_s) as reply:
                 raw = reply.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             try:
