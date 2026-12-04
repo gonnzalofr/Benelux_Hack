@@ -33,6 +33,41 @@ and shadow. Hovering the chart shows each tap's object too.
   and were logged within 30 s of each other. So a simulator run, or a tablet log from an older run,
   shows no object instead of a wrong one, and the card stays hidden.
 
+## Reliability, screen map and speed
+
+Three panels read the same `trials.csv`, so they work for the simulator, the real bench and a
+static copy alike (no extra columns needed):
+
+- **Reliability** (top right): the tap count, the share of taps under 1 mm and under 2 mm (last 20
+  and all), taps over 5 mm, and **lost attempts**. The log has no retry or timeout column, but
+  `run_tap_bench.py` uses up one `trial_id` per retried attempt, so a jump in `trial_id` between two
+  rows counts as that many attempts that never logged a tap. Another client calling the app's
+  `/api/next` (e.g. finger mode) also makes jumps; a new run counting from 1 again does not count.
+  Skipped outliers can't be seen in the log: the gate depends on the corrector's prediction.
+- **Where it lands on the screen**: the iPad's real screen outline (227.1 x 157.8 mm, landscape)
+  in the arm's mm frame, drawn as seen from the arm (screen top away from it: right is arm -y, down
+  is arm -x, the frame `tablet_probe.py` and the simulator measure). The log has no tablet frame,
+  so the outline is centred on the middle of all targets. Each of the last 60 taps is an arrow from
+  its target to its touch, the newest 10 bold and older ones faded, coloured like the chart
+  (green under 1 mm, amber 1–2 mm, red 2 mm and over). Arrows are magnified (the factor is shown,
+  e.g. `arrows ×20`) or millimetre errors would be invisible. The accent arrow from the screen's
+  middle and the text below are the mean offset of the last 20 taps, in words and in arm x / y.
+  Hover an arrow for its tap, error and x / y.
+  - **Corrected / Uncorrected** switches the arrows between `touch - target` (`error_mm`) and
+    `touch - command` drawn from the target: where the same taps would land without the
+    correction, the same quantity as the Uncorrected bar. Both use the same magnification, so a
+    judge sees a fan of long same-direction arrows shrink to short random ones. `?map=uncorrected`
+    starts on that view; a log without `command_*` columns greys the button out.
+- **Speed**: seconds per tap (mean gap between the last 10 logged taps, from `time`), taps per
+  minute, and run time (first tap to last). A gap over 3x the run's median gap (and at least 1 s)
+  counts as a pause (Pause for Bump, a retry, the operator), not a slow tap: it is left out of
+  s/tap and taps/min, shown as a grey bar, and still counted in the run time. The card's tooltip
+  says this with the current threshold.
+
+On a short laptop screen (under 860 px tall, e.g. 1366 x 768 or 1920 x 1080 at 150 %) the speed
+bars and note are hidden so everything stays on one screen; under 1100 px wide the map and speed go
+under the chart and the page scrolls.
+
 ## For the demo
 
 - Press F11 in the browser for full screen. The layout scales to any screen size.

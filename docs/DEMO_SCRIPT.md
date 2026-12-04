@@ -100,7 +100,7 @@ breaking preflight; watch the live chart on `:8050` on the laptop instead. Use a
    explicitly:
    - **Safe `DOBOT_Z_MIN` rule:** `DOBOT_Z_MIN` is a workspace floor (**NOT** a contact stop — on a
      missed touch the probe can descend all the way to `floor_z`). Because the 5-point probe spans
-     only ±50 mm while 4-corner calibration and tapping reach **~94.5 mm** along the iPad's long
+     only ±50 mm while 4-corner calibration and tapping reach **~83.5 mm** along the iPad's long
      axis, evaluate the fitted plane over the full intended calibration/tap area and set
      `DOBOT_Z_MIN` to `floor(min_tap_area_z - DOBOT_PRESS_MM)` (within `-140` to `-20` mm — down to
      `-140` mm as needed, never arbitrarily 5–10 mm below the glass, and do not assume the probe's
@@ -319,3 +319,15 @@ Our Dobot tap bench learns its own aim: the touchscreen measures every miss and 
 corrector re-aims after each tap. In simulation it recovers from a bump within a few taps; real
 taps on the arm are next. {northstar} {imec NL and partners} #beneluxroboticshackhton
 ```
+
+## One-command demo: with or without the cameras
+
+```
+.venv\Scripts\python.exe scripts\demo.py            # safe: the app's targets, 3 +- 0.5 s "detect" wait
+.venv\Scripts\python.exe scripts\demo.py --camera   # the cameras find each target (app target on a miss)
+```
+
+Both use the same arm settings. If the camera run looks bad, run it again without `--camera`:
+nothing else changes. Each run writes `results/demo_live.csv`, which the live chart
+(`scripts/live_chart.py --csv results/demo_live.csv`, port 8050) reads; the previous run is moved
+to `results/demo_runs/` first. Extra flags go straight to `run_tap_bench.py` (e.g. `--trials 20`).

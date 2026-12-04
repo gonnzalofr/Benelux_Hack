@@ -135,7 +135,7 @@ python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --ou
 
 It taps near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`, centred at
 `(220, 0)`; it does not read `results/tablet_anchor.json`: iPad (A16)
-11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 19 mm from each edge),
+11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 30 mm from each edge),
 one ordinary app trial each, fits the frame by least squares, then runs 5 trials. (`--tapper sim`
 keeps the 10.1" simulated tablet.)
 

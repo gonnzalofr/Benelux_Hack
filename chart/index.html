@@ -160,12 +160,79 @@
   .fill.corr { background: linear-gradient(90deg, #5f67e6, var(--accent));
     box-shadow: 0 0 14px rgba(124, 132, 246, .5); }
 
-  /* Taps */
+  /* Reliability: tap count, share within 1 / 2 mm, far misses and lost attempts */
   .count { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
-  .count b { display: block; font-size: clamp(34px, 3.8vw, 64px); font-weight: 600;
-    letter-spacing: -.035em; line-height: 1; margin-top: 6px; }
-  .count p { margin: 0; color: var(--text-2); font-size: clamp(12px, 1vw, 15px); }
-  .count p strong { color: var(--text); font-weight: 600; }
+  .total { display: flex; align-items: baseline; gap: 8px; margin-top: 6px; color: var(--text-3);
+    font-size: clamp(12px, 1vw, 15px); }
+  .total b { font-size: clamp(34px, 3.8vw, 64px); font-weight: 600; letter-spacing: -.035em;
+    line-height: 1; color: var(--text); font-variant-numeric: tabular-nums; }
+  .rel { width: 100%; border-collapse: collapse; font-size: clamp(12px, 1vw, 16px);
+    font-variant-numeric: tabular-nums; }
+  .rel th { padding: 0 0 4px 8px; text-align: right; color: var(--text-3); font-weight: 500;
+    font-size: clamp(11px, .85vw, 13px); }
+  .rel td { padding: 4px 0 4px 8px; text-align: right; color: var(--text); font-weight: 600;
+    border-top: 1px solid var(--border); white-space: nowrap; }
+  .rel th:first-child, .rel td:first-child { padding-left: 0; text-align: left; color: var(--text-2);
+    font-weight: 500; }
+  .rel tr[title] td:first-child { text-decoration: underline dotted var(--text-3);
+    text-underline-offset: 3px; }
+
+  /* Lower row: the chart, and beside it the screen map and the speed card */
+  .lower { display: grid; gap: 16px; min-height: 0;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, .62fr); }
+  .side { display: flex; flex-direction: column; gap: 16px; min-height: 0; min-width: 0; }
+  .side .card { padding: clamp(14px, 1.4vw, 22px); }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .sub { margin-top: 2px; color: var(--text-3); font-size: clamp(11px, .85vw, 13px); }
+
+  /* Screen map: the iPad outline in arm mm, an arrow per tap from target to touch */
+  .map-card { flex: 1 1 auto; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .seg { display: inline-flex; flex: none; padding: 2px; border-radius: 999px;
+    border: 1px solid var(--border-strong); background: rgba(255, 255, 255, .03); }
+  .seg button { font: inherit; font-size: clamp(11px, .85vw, 13px); padding: 4px 10px; border: 0;
+    border-radius: 999px; background: none; color: var(--text-2); cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: rgba(124, 132, 246, .2); color: var(--text); }
+  .seg button:disabled { cursor: not-allowed; opacity: .45; }
+  .map-box { position: relative; flex: 1 1 0; min-height: 150px; }
+  .map-box svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .map-empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
+    color: var(--text-3); font-size: clamp(12px, 1vw, 15px); }
+  .map-empty[hidden] { display: none; }
+  .scr { fill: rgba(255, 255, 255, .025); stroke: var(--border-strong); stroke-width: 1.5px; }
+  .scr-mid { stroke: var(--grid); stroke-width: 1px; }
+  .org { fill: var(--dot); }
+  .arr line { stroke: currentColor; stroke-linecap: round; }
+  .arr polygon, .arr circle { fill: currentColor; }
+  .arr .hit { stroke: transparent; stroke-width: 12px; pointer-events: stroke; }
+  .arr.good { color: var(--good); } .arr.warn { color: var(--warn); }
+  .arr.bad { color: var(--bad); }   .arr.bias { color: var(--accent);
+    filter: drop-shadow(0 0 6px rgba(124, 132, 246, .7)); }
+  .newest { fill: none; stroke: var(--text); stroke-width: 1.5px; }
+  .map-foot { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
+    gap: 4px 16px; }
+  .bias { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; color: var(--text-2);
+    font-size: clamp(12px, .95vw, 15px); font-variant-numeric: tabular-nums; }
+  .bias b { color: var(--text); font-size: clamp(16px, 1.4vw, 22px); font-weight: 600; }
+  .bias small { color: var(--text-3); font-size: clamp(11px, .85vw, 13px); }
+  .key { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--text-2);
+    font-size: clamp(11px, .85vw, 13px); }
+  .key span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .key i { width: 14px; height: 3px; border-radius: 2px; }
+
+  /* Speed: seconds per tap, taps per minute, run time, and the last intervals as bars */
+  .speed { display: flex; flex-direction: column; gap: 8px; }
+  .speed .label { cursor: help; text-decoration: underline dotted var(--text-3);
+    text-underline-offset: 3px; align-self: flex-start; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .stats div { display: flex; flex-direction: column; gap: 4px; color: var(--text-3);
+    font-size: clamp(11px, .85vw, 13px); }
+  .stats b { color: var(--text); font-size: clamp(22px, 2.1vw, 36px); font-weight: 600;
+    letter-spacing: -.03em; line-height: 1; font-variant-numeric: tabular-nums; }
+  .spark { display: block; width: 100%; height: 34px; }
+  .spark .tap { fill: var(--accent); opacity: .75; }
+  .spark .tap.now { opacity: 1; }
+  .spark .pause { fill: var(--text-3); opacity: .45; }
+  .speed p { margin: 0; color: var(--text-3); font-size: clamp(11px, .85vw, 13px); }
 
   /* Chart */
   .chart-card { display: grid; grid-template-rows: auto 1fr; padding: clamp(14px, 1.4vw, 22px)
@@ -209,14 +276,33 @@
   .tip .row b { margin-left: auto; color: var(--text); font-weight: 600; }
   .tip .row i { width: 12px; height: 2px; border-radius: 2px; background: var(--accent); }
 
+  /* Narrower than a laptop: the page scrolls, the chart gets a fixed height and the screen map
+     and speed card go under it, the map at the screen's own shape. */
+  @media (max-width: 1100px) {
+    main { height: auto; grid-template-rows: auto; }
+    .lower { grid-template-columns: 1fr; }
+    .chart-card { height: 460px; }
+    .map-box { flex: none; aspect-ratio: 1.45; min-height: 0; }
+  }
   @media (max-width: 900px) {
-    main { height: auto; grid-template-rows: auto auto 460px; }
     .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr 1fr; }
     .top .hero { grid-column: 1 / -1; }
     .screen { flex: none; width: 100%; } /* the page scrolls here: the screen sets its own height */
   }
   @media (max-width: 520px) {
     .top, .top:has(.object:not([hidden])) { grid-template-columns: 1fr; }
+  }
+  /* A short laptop screen (e.g. 1366 x 768, or 1920 x 1080 at 150 %): keep everything on one
+     screen. The speed bars and note go (the card's tooltip still explains the pause rule). */
+  @media (min-width: 1101px) and (max-height: 860px) {
+    main { gap: 12px; padding-top: 12px; padding-bottom: 12px; }
+    .top .card { padding: 14px 18px; }
+    .big { font-size: clamp(56px, min(9.5vw, 13vh), 168px); }
+    .side { gap: 12px; }
+    .side .card { padding: 12px 16px; }
+    .map-card { gap: 6px; }
+    .map-box { min-height: 110px; }
+    .speed .spark, .speed p { display: none; }
   }
   @media (prefers-reduced-motion: reduce) {
     .live.on .pulse, .big.fresh { animation: none; }
@@ -270,11 +356,21 @@
     </article>
 
     <article class="card count">
-      <div><div class="label">Taps</div><b id="taps">0</b></div>
-      <p><strong id="hits">–</strong> of the last 20 within 1 mm</p>
+      <div><div class="label">Reliability</div>
+        <div class="total"><b id="taps">0</b><span>taps</span></div></div>
+      <table class="rel">
+        <thead><tr><th scope="col"><span hidden>Measure</span></th><th scope="col">Last 20</th><th scope="col">All</th></tr></thead>
+        <tbody>
+          <tr><td>Under 1 mm</td><td id="hits">–</td><td id="in1">–</td></tr>
+          <tr><td>Under 2 mm</td><td id="last2">–</td><td id="in2">–</td></tr>
+          <tr title="Taps that landed more than 5 mm from the target: usually a bump, a stray touch or a wrong target"><td>Over 5 mm</td><td id="farLast">–</td><td id="far">–</td></tr>
+          <tr id="lostRow" title="Trial ids the log skipped. run_tap_bench.py uses up one id per retried attempt (a timeout or no touch), so each skipped id is an attempt that never logged a tap. Another client calling the app's /api/next also skips ids."><td>Lost attempts</td><td></td><td id="lost">–</td></tr>
+        </tbody>
+      </table>
     </article>
   </section>
 
+  <section class="lower">
   <section class="card chart-card">
     <div class="chart-head">
       <div>
@@ -295,6 +391,49 @@
       <div id="flags"></div>
       <div class="tip" id="tip" hidden></div>
     </div>
+  </section>
+
+  <div class="side">
+    <!-- Where on the screen the arm is off, and which way: one arrow per tap from the target to
+         the touch, magnified, on the iPad's outline in the arm's mm frame. -->
+    <section class="card map-card">
+      <div class="card-head">
+        <div><div class="label">Where it lands on the screen</div>
+          <div class="sub" id="mapSub" title="Drawn as seen from the arm: the screen's top edge is the one away from the arm. The outline is the real 227.1 x 157.8 mm screen, centred on the middle of the targets.">Arrow from target to touch</div></div>
+        <div class="seg" role="group" aria-label="Arrows show">
+          <button type="button" id="mapCorr" aria-pressed="true" title="Touch minus target (error_mm): what the bench achieves">Corrected</button>
+          <button type="button" id="mapRaw" aria-pressed="false" title="Touch minus command, drawn from the target: where the same taps would land without the correction">Uncorrected</button>
+        </div>
+      </div>
+      <div class="map-box">
+        <svg id="map" viewBox="0 0 243 174" preserveAspectRatio="xMidYMid meet" role="img"
+          aria-label="The iPad screen with an arrow from each target to where the tap landed"></svg>
+        <div class="map-empty" id="mapEmpty">Waiting for taps with target and touch positions</div>
+      </div>
+      <div class="map-foot">
+        <div class="bias"><span id="biasLabel">Mean offset, last 20</span><b id="bias">–</b>
+          <small id="biasXY"></small></div>
+        <div class="key" title="Arrow colour is the tap's error, as in the chart">
+          <span><i style="background: var(--good)"></i>&lt; 1 mm</span>
+          <span><i style="background: var(--warn)"></i>1–2 mm</span>
+          <span><i style="background: var(--bad)"></i>≥ 2 mm</span>
+          <span><i style="background: var(--accent)"></i>Mean offset</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card speed" id="speedCard">
+      <div class="label" id="speedLabel">Speed</div>
+      <div class="stats">
+        <div><b id="perTap">–</b>s per tap</div>
+        <div><b id="perMin">–</b>taps / min</div>
+        <div><b id="runTime">–</b>run time</div>
+      </div>
+      <svg class="spark" id="spark" viewBox="0 0 300 34" preserveAspectRatio="none"
+        aria-label="Seconds between the last taps"></svg>
+      <p id="speedNote">Over the last 10 taps</p>
+    </section>
+  </div>
   </section>
 </main>
 <script>
@@ -358,11 +497,23 @@ function parseCsv(text) {
   const hasRaw = Math.min(tx, ty, cx, cy) >= 0;
   const id = head.indexOf("trial_id");
   const time = head.indexOf("time");
+  // Positions in the arm's mm frame for the screen map; the command is optional (only the
+  // "Uncorrected" arrows need it). No target or touch columns: no map.
+  const [gx, gy] = ["target_x_mm", "target_y_mm"].map((name) => head.indexOf(name));
+  const hasMap = Math.min(gx, gy, tx, ty) >= 0;
+  const pair = (c, x, y) => (Number.isFinite(c[x]) && Number.isFinite(c[y]) ? [c[x], c[y]] : null);
   return {
     errors: rows.map((c) => c[err]),
     raw: hasRaw ? rows.map((c) => Math.hypot(c[tx] - c[cx], c[ty] - c[cy])) : [],
     ids: rows.map((c) => (id >= 0 ? c[id] : NaN)),
     times: rows.map((c) => (time >= 0 ? c[time] : NaN)),
+    points: hasMap
+      ? rows.map((c) => ({
+        target: pair(c, gx, gy),
+        touch: pair(c, tx, ty),
+        command: cx >= 0 && cy >= 0 ? pair(c, cx, cy) : null,
+      }))
+      : [],
   };
 }
 
@@ -544,7 +695,7 @@ function updateStats(isNew) {
   const n = errors.length;
   $("taps").textContent = n;
   if (!n) { // a new run restarted the log: clear the old run's numbers
-    for (const id of ["last", "raw", "recent", "hits"]) $(id).textContent = "–";
+    for (const id of ["last", "raw", "recent"]) $(id).textContent = "–";
     $("better").firstChild.textContent = "–";
     $("betterNote").textContent = "less error";
     $("betterNote").className = "";
@@ -576,8 +727,288 @@ function updateStats(isNew) {
   $("better").firstChild.textContent = better === null ? "–" : `${Math.abs(better)}%`;
   $("betterNote").textContent = worse ? "more error" : "less error";
   $("betterNote").className = worse ? "worse" : "";
-  const hits = recentTaps.filter((v) => v < TARGET_MM).length;
-  $("hits").textContent = `${hits} / ${recentTaps.length}`;
+  // The share within 1 mm (last 20 and all taps) is in the reliability card: updateAnalytics().
+}
+
+// ---- Run analytics: reliability, speed and the screen map, redrawn when the log changes ----
+const FAR_MM = 5;          // a tap this far from its target counts in "Over 5 mm"
+const SPEED_N = 10;        // gaps between taps averaged for seconds per tap
+const PAUSE_FACTOR = 3;    // a gap over 3x the run's median gap is a pause, not a slow tap
+const PAUSE_FLOOR_S = 1;   // ...and never one under 1 s (a fast simulator logs taps ms apart)
+const SPARK_N = 30;        // gaps in the speed bars
+const MAP_N = 60;          // taps drawn on the screen map
+const MAP_BOLD = 10;       // the newest of them drawn bold
+const SCREEN_MM = [227.1, 157.8]; // the iPad 11's screen, landscape: long side along arm y
+const MAP_ZOOM = [1, 2, 5, 10, 20, 50]; // arrow magnifications to pick from
+let points = []; // per tap: {target, touch, command} in arm mm (from parseCsv), for the map
+// Which arrows the screen map shows; the buttons switch it, ?map=uncorrected starts there.
+let mapMode = params.get("map") === "uncorrected" ? "uncorrected" : "corrected";
+
+const median = (a) => {
+  if (!a.length) return NaN;
+  const s = [...a].sort((p, q) => p - q);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+const share = (a, f) => (a.length ? a.filter(f).length / a.length : NaN);
+const pct = (v) => (Number.isFinite(v) ? `${Math.round(v * 100)}%` : "–");
+const signed = (v) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(2)}`;
+const n2 = (v) => v.toFixed(2);
+const tapLabel = (i) => (Number.isFinite(ids[i]) ? ids[i] : i + 1);
+function fmtDuration(s) {
+  if (!Number.isFinite(s) || s < 0) return "–";
+  const t = Math.round(s);
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  const two = (v) => String(v).padStart(2, "0");
+  return h ? `${h}:${two(m)}:${two(sec)}` : `${m}:${two(sec)}`;
+}
+
+// Taps under 1 / 2 mm (last 20 and all), taps over FAR_MM, and attempts that never logged a tap:
+// run_tap_bench.py uses up one trial_id per retried attempt, so a jump in trial_id between two
+// rows is that many lost attempts. The log has no retry or skipped-outlier column of its own.
+function reliabilityStats(errs, tapIds) {
+  const last = errs.slice(-RECENT);
+  let lost = 0;
+  let known = false;
+  for (let i = 1; i < tapIds.length; i++) {
+    const a = tapIds[i - 1], b = tapIds[i];
+    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+    known = true;
+    if (b > a + 1) lost += b - a - 1;
+  }
+  return {
+    n: errs.length,
+    last1: share(last, (v) => v < TARGET_MM),
+    all1: share(errs, (v) => v < TARGET_MM),
+    last2: share(last, (v) => v < 2 * TARGET_MM),
+    all2: share(errs, (v) => v < 2 * TARGET_MM),
+    farLast: last.filter((v) => v > FAR_MM).length,
+    far: errs.filter((v) => v > FAR_MM).length,
+    lost: known ? lost : NaN,
+  };
+}
+
+// Seconds per tap from the gaps between logged taps (the `time` column). A gap over PAUSE_FACTOR
+// times the run's median gap is a pause (Pause for Bump, a retry, the operator), not a slow tap:
+// it is left out of s/tap and taps/min, but the run time (first tap to last) includes it.
+function speedStats(ts) {
+  const gaps = []; // {i: the tap the gap ends at, d: seconds}
+  for (let i = 1; i < ts.length; i++) {
+    const d = ts[i] - ts[i - 1];
+    if (Number.isFinite(d) && d >= 0) gaps.push({ i, d });
+  }
+  const med = median(gaps.map((g) => g.d));
+  const limit = Number.isFinite(med) ? Math.max(PAUSE_FACTOR * med, PAUSE_FLOOR_S) : NaN;
+  for (const g of gaps) g.pause = g.d > limit;
+  const recent = gaps.slice(-SPEED_N).filter((g) => !g.pause);
+  const perTap = recent.length ? mean(recent.map((g) => g.d)) : NaN;
+  const stamped = ts.filter(Number.isFinite);
+  const paused = gaps.filter((g) => g.pause);
+  return {
+    perTap,
+    perMin: perTap > 0 ? 60 / perTap : NaN,
+    samples: recent.length,
+    runS: stamped.length >= 2 ? stamped[stamped.length - 1] - stamped[0] : NaN,
+    pauses: paused.length,
+    pausedS: paused.reduce((s, g) => s + g.d, 0),
+    limit,
+    gaps: gaps.slice(-SPARK_N),
+  };
+}
+
+// One arrow per tap, from its target. "corrected": to the touch (touch - target, i.e. error_mm).
+// "uncorrected": by touch - command, where the same tap would have landed without the correction
+// (the same quantity as the Uncorrected bar). Arm mm; taps without the needed columns are skipped.
+function mapVectors(pts, mode) {
+  const out = [];
+  pts.forEach((p, i) => {
+    const from = mode === "uncorrected" ? p?.command : p?.target;
+    if (!p?.target || !p.touch || !from) return;
+    const dx = p.touch[0] - from[0], dy = p.touch[1] - from[1];
+    out.push({ i, x: p.target[0], y: p.target[1], dx, dy, err: Math.hypot(dx, dy) });
+  });
+  return out;
+}
+
+// Millimetre errors are invisible on a 227 mm screen, so arrows are magnified: the largest of
+// MAP_ZOOM that keeps the median corrected arrow under 14 mm and the median uncorrected one under
+// 100 mm. Both views use the same factor, so their arrow lengths compare.
+function mapZoom(corr, unc) {
+  const mc = median(corr.map((v) => v.err)), mu = median(unc.map((v) => v.err));
+  let zoom = MAP_ZOOM[0];
+  for (const k of MAP_ZOOM) {
+    if ((!(mc > 0) || mc * k <= 14) && (!(mu > 0) || mu * k <= 100)) zoom = k;
+  }
+  return zoom;
+}
+
+function biasOf(vecs) {
+  if (!vecs.length) return null;
+  const dx = mean(vecs.map((v) => v.dx)), dy = mean(vecs.map((v) => v.dy));
+  return { dx, dy, len: Math.hypot(dx, dy), n: vecs.length };
+}
+
+// The map is drawn as the screen looks from the arm: page right is arm -y and page down is arm -x
+// (screen top away from the arm), the frame tablet_probe.py and the simulator both measure.
+const toPage = (x, y) => [-y, -x];
+// A direction is named when it is at least 0.05 mm and a quarter of the offset.
+const biasWords = (b) => {
+  const parts = [];
+  const big = (v) => Math.abs(v) >= Math.max(0.05, 0.25 * b.len);
+  if (big(b.dx)) parts.push(b.dx > 0 ? "up" : "down");
+  if (big(b.dy)) parts.push(b.dy > 0 ? "left" : "right");
+  return parts.length ? parts.join(" & ") : "centred";
+};
+
+// The screen outline, centred on the middle of all targets (the log has no tablet frame), and a
+// view box that also holds every target.
+function mapFrame(pts) {
+  const us = [], vs = [];
+  for (const p of pts) {
+    if (!p?.target) continue;
+    const [u, v] = toPage(p.target[0], p.target[1]);
+    us.push(u); vs.push(v);
+  }
+  if (!us.length) return null;
+  const lo = (a) => a.reduce((m, v) => Math.min(m, v), Infinity);
+  const hi = (a) => a.reduce((m, v) => Math.max(m, v), -Infinity);
+  const cu = (lo(us) + hi(us)) / 2, cv = (lo(vs) + hi(vs)) / 2;
+  const [w, h] = SCREEN_MM;
+  const sx = cu - w / 2, sy = cv - h / 2, m = 8;
+  const x0 = Math.min(sx, lo(us)) - m, y0 = Math.min(sy, lo(vs)) - m;
+  const x1 = Math.max(sx + w, hi(us)) + m, y1 = Math.max(sy + h, hi(vs)) + m;
+  return { cu, cv, screen: [sx, sy, w, h], box: [x0, y0, x1 - x0, y1 - y0] };
+}
+
+// An SVG arrow in page mm (numbers only, so the markup is safe to build as text). Line widths are
+// in screen pixels; the head scales with the map.
+const NSS = 'vector-effect="non-scaling-stroke"';
+function arrowSvg(u0, v0, u1, v1, cls, opacity, px, headMm, title) {
+  const du = u1 - u0, dv = v1 - v0, len = Math.hypot(du, dv);
+  const tip = `<title>${title}</title>`;
+  if (len < 0.4) {
+    return `<g class="arr ${cls}" opacity="${opacity}">${tip}`
+      + `<circle cx="${n2(u1)}" cy="${n2(v1)}" r="${n2(headMm * 0.35)}"/></g>`;
+  }
+  const hd = Math.min(headMm, len * 0.5), hw = hd * 0.6;
+  const ux = du / len, uy = dv / len;
+  const bu = u1 - ux * hd, bv = v1 - uy * hd;
+  return `<g class="arr ${cls}" opacity="${opacity}">${tip}`
+    + `<line class="hit" x1="${n2(u0)}" y1="${n2(v0)}" x2="${n2(u1)}" y2="${n2(v1)}" ${NSS}/>`
+    + `<line x1="${n2(u0)}" y1="${n2(v0)}" x2="${n2(bu)}" y2="${n2(bv)}" `
+    + `style="stroke-width:${px}px" ${NSS}/>`
+    + `<polygon points="${n2(u1)},${n2(v1)} ${n2(bu - uy * hw)},${n2(bv + ux * hw)} `
+    + `${n2(bu + uy * hw)},${n2(bv - ux * hw)}"/></g>`;
+}
+
+function renderMap() {
+  // A log without the command columns can only show the corrected arrows.
+  const hasCommand = points.some((p) => p?.command);
+  const mode = hasCommand ? mapMode : "corrected";
+  $("mapRaw").disabled = !hasCommand;
+  $("mapCorr").ariaPressed = String(mode === "corrected");
+  $("mapRaw").ariaPressed = String(mode === "uncorrected");
+  const frame = mapFrame(points);
+  const svg = $("map");
+  $("mapEmpty").hidden = Boolean(frame);
+  const corr = mapVectors(points, "corrected");
+  const vecs = mode === "uncorrected" ? mapVectors(points, "uncorrected") : corr;
+  if (!frame || !vecs.length) {
+    svg.innerHTML = "";
+    $("mapSub").textContent = "Arrow from target to touch";
+    $("biasLabel").textContent = `Mean offset, last ${RECENT}`;
+    $("bias").textContent = "–";
+    $("biasXY").textContent = "";
+    return;
+  }
+  const zoom = mapZoom(corr.slice(-MAP_N), mapVectors(points, "uncorrected").slice(-MAP_N));
+  const shown = vecs.slice(-MAP_N);
+  const [sx, sy, w, h] = frame.screen;
+  const { cu, cv } = frame;
+  svg.setAttribute("viewBox", frame.box.map(n2).join(" "));
+  const parts = [
+    `<rect class="scr" x="${n2(sx)}" y="${n2(sy)}" width="${n2(w)}" height="${n2(h)}" rx="9" ${NSS}/>`,
+    `<line class="scr-mid" x1="${n2(cu - 6)}" y1="${n2(cv)}" x2="${n2(cu + 6)}" y2="${n2(cv)}" ${NSS}/>`,
+    `<line class="scr-mid" x1="${n2(cu)}" y1="${n2(cv - 6)}" x2="${n2(cu)}" y2="${n2(cv + 6)}" ${NSS}/>`,
+  ];
+  for (const v of shown) {
+    const [u, p] = toPage(v.x, v.y);
+    parts.push(`<circle class="org" cx="${n2(u)}" cy="${n2(p)}" r="0.9"/>`);
+  }
+  // Oldest first, so the newest (bold) arrows sit on top.
+  shown.forEach((v, j) => {
+    const age = shown.length - 1 - j; // 0: the newest tap
+    const bold = age < MAP_BOLD;
+    const fade = 1 - (age - MAP_BOLD) / Math.max(1, MAP_N - MAP_BOLD);
+    const opacity = bold ? 1 : 0.22 + 0.4 * fade;
+    const [u0, v0] = toPage(v.x, v.y);
+    const [u1, v1] = toPage(v.x + v.dx * zoom, v.y + v.dy * zoom);
+    const title = `Tap ${tapLabel(v.i)} · ${fmt(v.err)} mm · arm x ${signed(v.dx)}, y ${signed(v.dy)} mm`;
+    parts.push(arrowSvg(u0, v0, u1, v1, tone(v.err), opacity.toFixed(2), bold ? 3 : 1.6,
+      bold ? 5 : 3.5, title));
+  });
+  const [nu, nv] = toPage(shown[shown.length - 1].x, shown[shown.length - 1].y);
+  parts.push(`<circle class="newest" cx="${n2(nu)}" cy="${n2(nv)}" r="3" ${NSS}/>`);
+  // The mean offset of the last 20, from the screen's middle, on the same scale.
+  const b = biasOf(vecs.slice(-RECENT));
+  parts.push(arrowSvg(cu, cv, cu - b.dy * zoom, cv - b.dx * zoom, "bias", 1, 4, 6,
+    `Mean offset, last ${b.n}: ${fmt(b.len)} mm`));
+  svg.innerHTML = parts.join("");
+  $("mapSub").textContent = `Last ${shown.length} taps, newest bold · arrows ×${zoom}`;
+  $("biasLabel").textContent = `Mean offset, last ${b.n}${mode === "uncorrected" ? " uncorrected" : ""}`;
+  $("bias").textContent = `${fmt(b.len)} mm ${biasWords(b)}`;
+  $("biasXY").textContent = `arm x ${signed(b.dx)} mm · y ${signed(b.dy)} mm`;
+}
+
+function sparkSvg(gaps) {
+  if (!gaps.length) return "";
+  const W = 300, H = 34, slot = W / SPARK_N;
+  const top = Math.max(1e-6, ...gaps.filter((g) => !g.pause).map((g) => g.d));
+  return gaps.map((g, j) => {
+    const x = W - (gaps.length - j) * slot; // newest on the right
+    const bar = g.pause ? H : Math.max(2, (g.d / top) * (H - 2));
+    const cls = g.pause ? "pause" : j === gaps.length - 1 ? "tap now" : "tap";
+    const what = g.pause ? `${fmtDuration(g.d)} pause, not counted` : `${g.d.toFixed(1)} s`;
+    return `<rect class="${cls}" x="${n2(x + 1)}" y="${n2(H - bar)}" width="${n2(slot - 2)}" `
+      + `height="${n2(bar)}" rx="1"><title>Tap ${tapLabel(g.i)}: ${what}</title></rect>`;
+  }).join("");
+}
+
+function updateAnalytics() {
+  const r = reliabilityStats(errors, ids);
+  $("taps").textContent = String(r.n);
+  const cells = {
+    hits: pct(r.last1), in1: pct(r.all1), last2: pct(r.last2), in2: pct(r.all2),
+    farLast: r.n ? String(r.farLast) : "–", far: r.n ? String(r.far) : "–",
+    lost: r.n && Number.isFinite(r.lost) ? String(r.lost) : "–",
+  };
+  for (const [id, text] of Object.entries(cells)) $(id).textContent = text;
+
+  const s = speedStats(times);
+  $("perTap").textContent = Number.isFinite(s.perTap) ? s.perTap.toFixed(1) : "–";
+  $("perMin").textContent = Number.isFinite(s.perMin) ? s.perMin.toFixed(s.perMin >= 100 ? 0 : 1) : "–";
+  $("runTime").textContent = fmtDuration(s.runS);
+  const limitText = Number.isFinite(s.limit) ? `${s.limit.toFixed(s.limit < 10 ? 1 : 0)} s` : "3× the median gap";
+  let note = s.samples ? `Mean of the last ${s.samples} gaps between taps` : "Needs two timed taps";
+  if (s.pauses) {
+    note += ` · ${s.pauses} pause${s.pauses === 1 ? "" : "s"} over ${limitText} `
+      + `(${fmtDuration(s.pausedS)}) not counted`;
+  }
+  $("speedNote").textContent = note;
+  $("speedCard").title = `Seconds per tap is the mean gap between the last ${SPEED_N} logged taps `
+    + `(the log's time column), and taps/min is 60 divided by it. A gap over ${PAUSE_FACTOR}× the `
+    + `run's median gap (now over ${limitText}) counts as a pause (Pause for Bump, a retry, the `
+    + "operator), not as a slow tap, and is left out. Run time is from the first logged tap to the "
+    + "last, pauses included. Grey bars are pauses.";
+  $("spark").innerHTML = sparkSvg(s.gaps);
+  renderMap();
+}
+
+for (const [id, mode] of [["mapCorr", "corrected"], ["mapRaw", "uncorrected"]]) {
+  $(id).addEventListener("click", () => {
+    mapMode = mode;
+    renderMap();
+  });
 }
 
 function draw() {
@@ -812,8 +1243,9 @@ async function poll() {
         csvText = text;
         const next = parseCsv(text);
         const grew = next.errors.length > errors.length;
-        ({ errors, raw, ids, times } = next);
+        ({ errors, raw, ids, times, points } = next);
         updateStats(grew);
+        updateAnalytics();
         updateReplay();
         draw();
       }
@@ -965,6 +1397,7 @@ $("pauseBtn").addEventListener("click", async () => {
 
 window.addEventListener("resize", draw);
 updateConfigPills();
+updateAnalytics();
 draw();
 if (PAUSE_URL) pollPause();
 if (TAPS_URL) {

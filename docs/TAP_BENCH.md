@@ -221,13 +221,15 @@ pixels (`screen_px` in taps.csv) need not match it, calibration fits whatever un
   from the arm. Set `TABLET_PPI` in `.env` for another density (the pixel grid stays 2360 x 1640;
   the app reports normalised touches, so only the mm size matters). `--tapper sim` keeps the
   simulator's 10.1" tablet.
-- The calibration corners are 19 mm in from each edge (`CALIBRATION_INSET_MM`): at x 160-280 mm,
-  y +-94.5 mm, reach <= 296 mm, inside the Dobot's workspace box (x 150-300, |y| <= 150) and radial
-  reach limit (reach <= 310 mm). App targets must satisfy both limits: on the iPad, the near edge is
-  at x = 141 mm (the strip within ~9 mm of the edge nearest the arm is below x = 150), and the two
-  far corners sit at (298.9, +-113.5) mm with reach 320 mm > 310 mm (clipping ~31 mm along the top
-  edge and ~10 mm down each side edge, with only ~1 mm margin to x = 300). Keep app targets well
-  inside both the near edge and the far corners.
+- The calibration corners are 30 mm in from each edge (`CALIBRATION_INSET_MM`): at x 171-269 mm,
+  y +-83.5 mm, reach <= 282 mm, inside the Dobot's workspace box (x 150-300, |y| <= 150) and radial
+  reach limit (reach <= 310 mm). Not 19 mm (x 160-280, y +-94.5) any more: on the bench the stylus
+  could not get down to the glass at the near corners (x ~ 164 mm, the pen holder meets the
+  iPad's near rim first), while x ~ 174 mm worked. App targets must satisfy both limits: on the
+  iPad, the near edge is at x = 141 mm (the strip within ~9 mm of the edge nearest the arm is below
+  x = 150), and the two far corners sit at (298.9, +-113.5) mm with reach 320 mm > 310 mm (clipping
+  ~31 mm along the top edge and ~10 mm down each side edge, with only ~1 mm margin to x = 300).
+  Keep app targets well inside both the near edge and the far corners.
 
 Measured, `--tapper sim --trials 60 --bump-at 30` against the real Flask app with `--corrector
 none` and `affine` (the default is now `map`; mean error in mm):

@@ -5,10 +5,10 @@ Run it on the laptop (conda env "lerobot", after `pip install flask`):
     python app/server.py
 
 Then open http://LAPTOP-IP:5000/ on the tablet (same Wi-Fi) and tap it once for full screen. That
-one page also shows the calibration board, the latency clock, a blank screen or the centre dot
-when a script switches the "screen mode" (`python scripts/ipad_screen.py board`, POST /api/screen),
-so the tablet never needs another URL. The contract with the page is in app/API.md: read it before
-changing anything here.
+one page also shows the calibration board, the latency clock, a blank screen, the centre dot or
+the calm height-calibration ("probe") screen when a script switches the "screen mode"
+(`python scripts/ipad_screen.py board`, POST /api/screen), so the tablet never needs another URL.
+The contract with the page is in app/API.md: read it before changing anything here.
 """
 
 from __future__ import annotations
@@ -34,8 +34,20 @@ TAPS_FILE = REPO_ROOT / "results" / "taps.csv"
 BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=1
 
 # What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
-# board, the latency clock marker, nothing, or the centre alignment dot. Only "app" records taps.
-SCREEN_MODES = ("app", "board", "latency", "blank", "centre")
+# board, the latency clock marker, nothing, the centre alignment dot, or the calm "probe" screen
+# of the height calibration (scripts/tablet_probe.py).
+SCREEN_MODES = ("app", "board", "latency", "blank", "centre", "probe")
+# The modes whose touches are saved as trial taps. "probe" looks different from "app" (no object
+# picture, no target ring, always the same screen) but records touches in exactly the same way.
+TAP_MODES = ("app", "probe")
+
+# What the "probe" screen can say about the calibration running on it (app/API.md "Calibration
+# steps on the probe screen"): which kind, which step, and where the arm is about to touch.
+CALIB_KINDS = ("height", "corners")
+CALIB_MAX_STEPS = 20
+CALIB_MAX_TARGETS = 10  # the whole plan of spots, drawn as numbered targets
+CALIB_TEXT_LIMITS = {"title": 60, "label": 60, "hint": 140}  # longest text, in characters
+CALIB_KEYS = {"kind", "step", "steps", "targets", "approx", "marker", *CALIB_TEXT_LIMITS}
 
 # Column order of results/taps.csv. Keep in sync with app/API.md.
 CSV_COLUMNS = [
@@ -65,6 +77,24 @@ BACKGROUNDS = ["plain", "white", "black", "green", "wood", "metal", "cloth", "co
 
 # The scene when random scenes are off (APP_RANDOM_SCENE=0): plain table, light from the top-left.
 DEFAULT_SCENE = {"bg": "plain", "light_deg": 315.0, "light": 0.6}
+
+# How the tap app looks (the "style" setting, app/API.md "Style"):
+#   "plain"   (default) pure black, one white ring target, red touch dots: only the tapping counts
+#   "objects" the old look: an object photo turned by a random angle on a random background
+STYLES = ["plain", "objects"]
+DEFAULT_STYLE = "plain"
+# The plain style never changes the look: black, no light. Saved in taps.csv like any scene.
+PLAIN_SCENE = {"bg": "black", "light_deg": 0.0, "light": 0.0}
+# The iPad's screen in millimetres (iPad A16 11-inch, landscape, full screen). Only used to keep
+# plain-style targets away from the edges and away from the previous target.
+SCREEN_W_MM = 227.06
+SCREEN_H_MM = 145.28
+# Plain-style targets stay at least this far from every screen edge, so the arm never has to reach
+# the very edge: x from 30/227.06 = 0.132 to 0.868, y from 30/145.28 = 0.207 to 0.793.
+PLAIN_INSET_MM = 30.0
+# Each new plain-style target is at least this far from the previous one, so every move is easy
+# to see on the camera.
+PLAIN_MIN_MOVE_MM = 25.0
 
 # How many past trials the server remembers, so a late tap is scored against its own trial.
 TRIAL_HISTORY_SIZE = 1000
@@ -99,7 +129,8 @@ current = {
     "angle": 0,
     "aspect": None,
     "run_id": RUN_ID,
-    "scene": dict(DEFAULT_SCENE),
+    "scene": dict(PLAIN_SCENE),
+    "style": DEFAULT_STYLE,  # "plain" or "objects": how the page draws this trial
 }
 
 # Width / height of the tablet screen. The page tells us when it polls /api/current.
@@ -116,15 +147,26 @@ trial_history: OrderedDict[int, dict] = OrderedDict()
 
 # The screen mode. `version` goes up on every POST /api/screen, so the page re-draws even when
 # the mode is the same (e.g. a fresh board). `shown` is what the page last reported showing.
-screen = {"mode": "app", "version": 0, "changed_at": None, "shown": None}
+# `calib` is the calibration step the probe screen shows (None = just the calm screen), with the
+# touches of that calibration so far in calib["points"]. `calib_version` goes up whenever `calib`
+# changes, so the page redraws it without the whole screen switch that `version` means.
+screen = {
+    "mode": "app",
+    "version": 0,
+    "changed_at": None,
+    "shown": None,
+    "calib": None,
+    "calib_version": 0,
+}
 
 # Marker bits for the latency clock, made once (needs OpenCV) on the first /api/latency_markers.
 latency_markers: dict | None = None
 
-# Manual settings from the page's gear panel (or POST /api/settings). None = random.
+# Manual settings from the page's gear panel (or POST /api/settings). None = random, except
+# "style", which is always "plain" or "objects" (None resets it to "plain").
 # Every POST /api/next uses these, so the robot loop gets them too without changing its code.
-SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle"]
-settings: dict = dict.fromkeys(SETTING_NAMES)
+SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle", "style"]
+settings: dict = {**dict.fromkeys(SETTING_NAMES), "style": DEFAULT_STYLE}
 
 # Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
 # change the trial or the tap list at a time, so two fast requests can't mix each other up.
@@ -184,6 +226,45 @@ def pick_scene(body: dict) -> dict:
         if key in body:
             scene[key] = parse_number(key, body[key], low, high)
     return scene
+
+
+def pick_plain_target(previous: dict | None, aspect: float | None) -> dict:
+    """A random plain-style target: inside the PLAIN_INSET_MM border and, when there was a previous
+    target, at least PLAIN_MIN_MOVE_MM away from it. Normalised {"x", "y"} like every target."""
+    # The safe region in normalised units (the same on every trial: from the iPad's size in mm).
+    x_low = PLAIN_INSET_MM / SCREEN_W_MM
+    y_low = PLAIN_INSET_MM / SCREEN_H_MM
+    # Distances in mm: the screen is SCREEN_W_MM wide; its height follows the page's shape
+    # (width / height) once the page has reported it, else the iPad's nominal height.
+    height_mm = SCREEN_W_MM / aspect if aspect else SCREEN_H_MM
+
+    def mm_from_previous(point: dict) -> float:
+        if not previous or previous.get("x") is None or previous.get("y") is None:
+            return math.inf
+        dx = (point["x"] - previous["x"]) * SCREEN_W_MM
+        dy = (point["y"] - previous["y"]) * height_mm
+        return math.hypot(dx, dy)
+
+    best = None
+    for _ in range(200):  # far more tries than ever needed: the region is ~167 x 85 mm
+        point = {
+            "x": round(random.uniform(x_low, 1 - x_low), 5),
+            "y": round(random.uniform(y_low, 1 - y_low), 5),
+        }
+        if mm_from_previous(point) >= PLAIN_MIN_MOVE_MM:
+            return point
+        if best is None or mm_from_previous(point) > mm_from_previous(best):
+            best = point
+    return best  # (practically never reached) the try farthest from the previous target
+
+
+def check_style(value: object) -> str:
+    """The style name ("plain" or "objects"); None or "" means the default. Raises ValueError."""
+    if value in (None, ""):
+        return DEFAULT_STYLE
+    if value not in STYLES:
+        raise ValueError(f"style {value!r} is not one of {STYLES}")
+    return str(value)
 
 
 def max_angle() -> float:
@@ -275,6 +356,8 @@ def check_settings(new: dict, names: list[str] | None = None) -> dict:
     if unknown:
         raise ValueError(f"unknown setting(s) {sorted(unknown)}; known: {SETTING_NAMES}")
     clean = {k: (None if v in (None, "") else v) for k, v in new.items()}
+    if "style" in clean:
+        clean["style"] = check_style(clean["style"])  # never None: "plain" is the default
     if names is None:
         names = [o["object"] for o in load_objects()]
     if clean.get("object") is not None and clean["object"] not in names:
@@ -295,12 +378,16 @@ def get_settings():
     """The manual settings (None = random) and the possible choices."""
     names = [o["object"] for o in load_objects()]
     with lock:
-        return jsonify({"settings": dict(settings), "objects": names, "backgrounds": BACKGROUNDS})
+        snapshot = dict(settings)
+    return jsonify(
+        {"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS, "styles": STYLES}
+    )
 
 
 @app.post("/api/settings")
 def set_settings():
-    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again."""
+    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again;
+    {"style": "objects"} brings back the object photos ({"style": null}: "plain" again)."""
     try:
         raw = parse_json_object("settings")
         names = [o["object"] for o in load_objects()]
@@ -310,12 +397,15 @@ def set_settings():
     with lock:
         settings.update(clean)
         snapshot = dict(settings)
-    return jsonify({"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS})
+    return jsonify(
+        {"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS, "styles": STYLES}
+    )
 
 
 @app.post("/api/next")
 def next_trial():
-    """Start a new trial with a random (or chosen) object, turned by a random angle."""
+    """Start a new trial: in the "plain" style a white ring at a random spot on black; in the
+    "objects" style a random (or chosen) object, turned by a random angle."""
     objects = load_objects()
     try:
         raw = parse_json_object("request")
@@ -323,13 +413,22 @@ def next_trial():
         return jsonify({"ok": False, "message": str(error)}), 400
     # Hold `lock` across reading the previous object, picking the next one, and committing the
     # trial so overlapping requests can never pick the same random object twice in a row.
-    # Nothing called inside this block (max_angle, pick_scene, rotate_point, archive_old_taps)
-    # acquires `lock`.
+    # Nothing called inside this block (max_angle, pick_scene, rotate_point, pick_plain_target,
+    # start_trial, archive_old_taps) acquires `lock`.
     with lock:
         chosen = {k: v for k, v in settings.items() if v is not None}
         body = {**chosen, **raw}
         previous_object = current["object"]
         aspect = screen_aspect
+        try:
+            style = check_style(body.get("style"))
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 400
+        if style == "plain":
+            # Plain style: no picture, no turn, always the same black look. The object, angle, bg
+            # and light settings are not used: only the target's spot is random.
+            target = pick_plain_target(current["target"], aspect)
+            return jsonify(start_trial("target", None, target, 0.0, aspect, PLAIN_SCENE, style))
         wanted = body.get("object")
         if wanted not in (None, ""):
             choices = [o for o in objects if o["object"] == wanted]
@@ -363,25 +462,40 @@ def next_trial():
             scene = pick_scene(body)
         except ValueError as error:
             return jsonify({"ok": False, "message": str(error)}), 400
-        archive_old_taps()
-        current.update(
-            trial_id=current["trial_id"] + 1,
-            object=obj["object"],
-            image=f"/static/images/{obj['image']}" if obj.get("image") else None,
-            target=target,
-            angle=angle,
-            aspect=aspect,
-            scene=scene,
-        )
-        trial_history[current["trial_id"]] = {
-            "target": target,
-            "object": obj["object"],
-            "angle": angle,
-            "scene": scene,
-        }
-        while len(trial_history) > TRIAL_HISTORY_SIZE:
-            trial_history.popitem(last=False)  # forget the oldest trial
-        return jsonify(current)
+        image = f"/static/images/{obj['image']}" if obj.get("image") else None
+        return jsonify(start_trial(obj["object"], image, target, angle, aspect, scene, style))
+
+
+def start_trial(
+    object_name: str,
+    image: str | None,
+    target: dict,
+    angle: float,
+    aspect: float | None,
+    scene: dict,
+    style: str,
+) -> dict:
+    """Make this the trial shown now and remember it for scoring. Call while holding `lock`."""
+    archive_old_taps()
+    current.update(
+        trial_id=current["trial_id"] + 1,
+        object=object_name,
+        image=image,
+        target=target,
+        angle=angle,
+        aspect=aspect,
+        scene=dict(scene),
+        style=style,
+    )
+    trial_history[current["trial_id"]] = {
+        "target": target,
+        "object": object_name,
+        "angle": angle,
+        "scene": dict(scene),
+    }
+    while len(trial_history) > TRIAL_HISTORY_SIZE:
+        trial_history.popitem(last=False)  # forget the oldest trial
+    return dict(current)
 
 
 @app.post("/api/tap")
@@ -390,9 +504,9 @@ def tap():
     data = request.get_json(force=True)
     with lock:
         mode = screen["mode"]
-    if mode != "app":
-        # A non-app screen (board, clock, blank or centre) is showing: a touch is not a trial tap.
-        message = f"screen mode is {mode!r}, not 'app': tap not recorded"
+    if mode not in TAP_MODES:
+        # A screen that takes no taps (board, clock, blank or centre) is showing: not a trial tap.
+        message = f"screen mode is {mode!r}, not 'app' or 'probe': tap not recorded"
         return jsonify({"ok": False, "ignored": True, "screen": mode, "message": message}), 423
     touch = data["touch"]
     trial_id = data.get("trial_id")
@@ -458,6 +572,9 @@ def tap():
         # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
         if trial_id:
             tapped_trials.add((sender_run, trial_id))
+        # On the probe screen during a calibration step, the page draws this touch too.
+        if screen["mode"] == "probe" and screen["calib"] is not None:
+            record_calib_touch(touch)
     error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}
     reply = {"ok": True, "error": error}
     if note:
@@ -479,13 +596,134 @@ def taps():
 
 def screen_state() -> dict:
     """GET /api/screen's reply (call while holding `lock`)."""
-    return {**screen, "modes": list(SCREEN_MODES)}
+    state = {**screen, "modes": list(SCREEN_MODES)}
+    if screen["calib"] is not None:
+        # A copy (the reply must not share lists with the live state), plus the pixel pitch so the
+        # page can say how far a touch landed from the marker in mm (None if TABLET_PPI is bad).
+        try:
+            mm_per_px = round(tablet_mm_per_px(), 6)
+        except ValueError:
+            mm_per_px = None
+        calib = screen["calib"]
+        state["calib"] = {**calib, "points": [dict(p) for p in calib["points"]]}
+        state["calib"]["mm_per_px"] = mm_per_px
+    return state
+
+
+def _calib_count(name: str, value: object, high: int) -> int:
+    """A whole number from 1 to `high` (no booleans, no 2.0), or raise ValueError."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
+        raise ValueError(f"calib.{name} {value!r} must be a whole number from 1 to {high}")
+    return value
+
+
+def _calib_fraction(name: str, value: object) -> float:
+    """A normalised coordinate: a real number from 0 to 1, or raise ValueError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} {value!r} must be a number from 0 to 1")
+    return round(parse_number(name, value, 0.0, 1.0), 5)
+
+
+def _calib_point(name: str, raw: object) -> dict:
+    """{"x": 0..1, "y": 0..1} exactly, or raise ValueError."""
+    if not isinstance(raw, dict) or set(raw) != {"x", "y"}:
+        raise ValueError(f'{name} must be {{"x": 0..1, "y": 0..1}}')
+    return {k: _calib_fraction(f"{name}.{k}", raw[k]) for k in "xy"}
+
+
+def parse_calib(raw: object) -> dict | None:
+    """Check a POST /api/screen "calib" object strictly; None (null) means "no calibration info".
+
+    {"kind": "height" | "corners", "step": 2, "steps": 5,
+     "targets": [{"x": 0.5, "y": 0.5}, ...], "approx": false, "marker": {"x": 0.28, "y": 0.88},
+     "title": "...", "label": "...", "hint": "..."}; everything after "steps" is optional.
+    `targets` is the whole plan (one spot per step, at most CALIB_MAX_TARGETS); `marker` (the spot
+    of this step) defaults to targets[step - 1]. Raises ValueError with a message for anything else.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("calib must be a JSON object or null")
+    unknown = set(raw) - CALIB_KEYS
+    if unknown:
+        raise ValueError(f"unknown calib field(s) {sorted(unknown)}; known: {sorted(CALIB_KEYS)}")
+    if raw.get("kind") not in CALIB_KINDS:
+        raise ValueError(f"calib.kind {raw.get('kind')!r} must be one of {list(CALIB_KINDS)}")
+    steps = _calib_count("steps", raw.get("steps"), CALIB_MAX_STEPS)
+    calib: dict = {
+        "kind": raw["kind"],
+        "step": _calib_count("step", raw.get("step"), steps),
+        "steps": steps,
+        "targets": None,
+        "approx": False,
+        "marker": None,
+    }
+    targets = raw.get("targets")
+    if targets is not None:
+        if not isinstance(targets, list) or len(targets) != steps or steps > CALIB_MAX_TARGETS:
+            raise ValueError(
+                f"calib.targets must be a list of one {{x, y}} per step (steps = {steps}, at most "
+                f"{CALIB_MAX_TARGETS}) or null"
+            )
+        calib["targets"] = [_calib_point(f"calib.targets[{i}]", t) for i, t in enumerate(targets)]
+        calib["marker"] = calib["targets"][calib["step"] - 1]
+    approx = raw.get("approx", False)
+    if not isinstance(approx, bool):
+        raise ValueError("calib.approx must be true or false")
+    calib["approx"] = approx
+    if raw.get("marker") is not None:
+        calib["marker"] = _calib_point("calib.marker", raw["marker"])
+    for key, limit in CALIB_TEXT_LIMITS.items():
+        text = raw.get(key)
+        if text is not None:
+            if not isinstance(text, str):
+                raise ValueError(f"calib.{key} must be text or null")
+            text = text.strip()
+            if len(text) > limit or not text.isprintable():
+                raise ValueError(f"calib.{key} must be plain text of at most {limit} characters")
+        calib[key] = text or None
+    return calib
+
+
+def set_calib(new: dict | None, keep_points: bool) -> None:
+    """Show calibration step `new` (None: none). Call while holding `lock`.
+
+    With `keep_points`, the touches already drawn stay when `new` is a later (or the same) step of
+    the same calibration (same kind, number of steps and targets); anything else starts afresh.
+    """
+    old = screen["calib"]
+    if new is None:
+        screen["calib"] = None
+    else:
+        same = (
+            keep_points
+            and old is not None
+            and (old["kind"], old["steps"], old["targets"])
+            == (new["kind"], new["steps"], new["targets"])
+            and new["step"] >= old["step"]
+        )
+        screen["calib"] = {**new, "points": old["points"] if same else []}
+    screen["calib_version"] += 1
+
+
+def record_calib_touch(touch: object) -> None:
+    """Remember a touch on the probe screen for the step shown now (the latest touch per step).
+    Call while holding `lock`. A touch without a clean 0..1 position is not drawn."""
+    calib = screen["calib"]
+    try:
+        point = {k: _calib_fraction(f"touch.{k}", touch[k]) for k in "xy"}  # type: ignore[index]
+    except (ValueError, TypeError, KeyError):
+        return
+    points = [p for p in calib["points"] if p["step"] != calib["step"]]
+    points.append({"step": calib["step"], "marker": calib["marker"], "touch": point})
+    calib["points"] = sorted(points, key=lambda p: p["step"])
+    screen["calib_version"] += 1
 
 
 @app.get("/api/screen")
 def get_screen():
     """The screen mode. The page polls this ~4x a second with what it shows now:
-    ?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H (all optional)."""
+    ?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H&touch=1 (all optional)."""
     args = request.args
     with lock:
         if "shown" in args:
@@ -494,6 +732,9 @@ def get_screen():
                 "mode": args.get("mode"),
                 "display": args.get("display"),
                 "css_px": [args.get("w", type=float), args.get("h", type=float)],
+                # True when the page says it sends touches in the mode it shows ("app", "probe").
+                # An old page that was not reloaded does not say so: then this is False.
+                "touch": args.get("touch") == "1",
                 "at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             }
         return jsonify(screen_state())
@@ -501,18 +742,41 @@ def get_screen():
 
 @app.post("/api/screen")
 def set_screen():
-    """Switch what the tablet shows: body {"mode": ...} for one of SCREEN_MODES."""
-    body = request.get_json(silent=True) or {}
+    """Switch what the tablet shows: body {"mode": ...} for one of SCREEN_MODES.
+
+    "probe" may also carry {"calib": {...}} (the calibration step to show). A body with only
+    "calib" (no "mode") updates the step on the probe screen without a screen switch.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        body = {}
     mode = body.get("mode")
-    if mode not in SCREEN_MODES:
+    calib_only = mode is None and "calib" in body
+    if not calib_only and mode not in SCREEN_MODES:
         message = f"unknown screen mode {mode!r}: use one of {', '.join(SCREEN_MODES)}"
         return jsonify({"ok": False, "message": message}), 400
+    try:
+        calib = parse_calib(body.get("calib"))
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    if calib is not None and mode not in (None, "probe"):
+        message = f"calib is only shown on the probe screen, not with mode {mode!r}"
+        return jsonify({"ok": False, "message": message}), 400
     with lock:
-        screen.update(
-            mode=mode,
-            version=screen["version"] + 1,
-            changed_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
-        )
+        if calib_only:
+            if screen["mode"] != "probe":
+                # Nothing shows it: say so, change nothing (arm scripts call this without checking).
+                message = f"screen mode is {screen['mode']!r}, not 'probe': calib not shown"
+                return jsonify({"ok": True, "ignored": True, "message": message, **screen_state()})
+            set_calib(calib, keep_points=True)
+        else:
+            screen.update(
+                mode=mode,
+                version=screen["version"] + 1,
+                changed_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            )
+            # A screen switch starts a fresh picture: no calibration info unless it came with it.
+            set_calib(calib, keep_points=False)
         return jsonify({"ok": True, **screen_state()})
 
 
