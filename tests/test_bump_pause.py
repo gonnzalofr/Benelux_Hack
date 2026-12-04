@@ -706,8 +706,17 @@ def test_rejects_pause_file_colliding_with_trial_log(tmp_path, monkeypatch, caps
     assert "cannot be the same file" in capsys.readouterr().out
     assert lock_collide.read_text(encoding="utf-8") == "keep-lock\n"
 
-    # With --no-pause-control, writing to .bench_pause.json is allowed.
+    # With --no-pause-control, an existing non-default --out is still refused cleanly without
+    # overwriting, while a fresh file named .bench_pause.json is allowed.
     rc = script.main(
         ["--tapper", "sim", "--trials", "1", "--out", str(implicit), "--no-pause-control"]
+    )
+    assert rc == 1
+    assert "already exists" in capsys.readouterr().out
+    assert implicit.read_text(encoding="utf-8") == "keep-implicit\n"
+
+    fresh_pause_name = tmp_path / "no_pause" / bump_pause.DEFAULT_NAME
+    rc = script.main(
+        ["--tapper", "sim", "--trials", "1", "--out", str(fresh_pause_name), "--no-pause-control"]
     )
     assert rc == 0

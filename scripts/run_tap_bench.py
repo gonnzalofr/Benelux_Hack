@@ -572,6 +572,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Bad pause file settings: {error}")
             return 1
 
+    if args.out.resolve() != DEFAULT_LOG.resolve() and args.out.exists():
+        print(
+            f"Refusing: trial CSV already exists and will not be overwritten: {args.out} "
+            "(re-run morning_setup.py --plan-data-run or pass a fresh --out path)"
+        )
+        return 1
+
     args.vlm = args.vlm or args.vlm_url is not None
     vlm_client: VLMGrabClient | None = None
     if args.vlm:
@@ -707,7 +714,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopped (Ctrl+C).")
         return 130
-    except (AppError, DobotError, PauseLockError, TimeoutError, WorkspaceError) as error:
+    except (
+        AppError,
+        DobotError,
+        FileExistsError,
+        PauseLockError,
+        TimeoutError,
+        WorkspaceError,
+    ) as error:
         print(f"Stopped: {error}")
         return 1
     summarize(
