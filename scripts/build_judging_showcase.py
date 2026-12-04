@@ -234,7 +234,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "noise_floor_mm": 0.376,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 667,
+            "pytest_count": 986,
         },
         "corrector_evolution": {
             "trials": n,
@@ -3540,12 +3540,14 @@ def build_html(data: dict[str, Any]) -> str:
           trained across domain-randomized deck pose, nonlinear arm fields,
           <strong>directional gear backlash (0–0.8 mm)</strong>, bumps, and stray glitches — with
           the same <code>OutlierGate</code> (<code>25 mm</code>) and <code>15 mm</code> step clamp.
-          Across <strong>3 held-out 50-episode suites</strong> (zero data leakage), it achieved
+          Across <strong>3 validation/selection suites</strong> (50 episodes each, seeds
+          <code>10000..10049</code> disjoint from training), it achieved
           <strong>0.7445 mm composite</strong> (<strong>−42.4%</strong> vs
           <code>MapCorrector</code> 1.2935 mm), <strong>0.9648 mm / 1.67 taps</strong> on
-          <code>nonlinear_backlash</code> (<strong>9.6× faster</strong> than <code>map</code>'s
-          16.05 taps), and <strong>0.6397 mm / 1.34 taps</strong> under 3% 50 mm outliers — running
-          in <strong>0.97 ms/tap</strong> on laptop CPU (speed backup: 0.7453 mm @ 0.49 ms).
+          <code>nonlinear_backlash</code> (<strong>−54% error, 9.6× faster</strong> than
+          <code>map</code>'s 16.05 taps), and <strong>0.6397 mm / 1.34 taps</strong> under 3%
+          50 mm outliers — running in <strong>0.97 ms/tap</strong> on laptop CPU (speed backup:
+          0.7453 mm @ 0.49 ms).
           Kept separate from the pure-stdlib 6-method curve above; physical Dobot A/B numbers await
           Friday's real <code>--csv</code> bake.
         </p>

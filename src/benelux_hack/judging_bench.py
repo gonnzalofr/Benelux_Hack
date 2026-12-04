@@ -164,9 +164,10 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
         "detail": (
             "Qwen2.5-VL 3B on GCP L4 predicts zero-shot semantic grab points via stdlib HTTP "
             "client, paired with our overnight L4-trained In-Context NeuralCorrector Transformer "
-            "(7 completed runs; champion d=160, L=4, K=16 hits 0.7445 mm 3-suite held-out sim "
-            "composite, 9.6x faster bump recovery under directional backlash, and 0.97 ms/tap "
-            "pure-NumPy CPU on the demo laptop; physical hardware A/B pending Friday run)."
+            "(7 completed runs; champion d=160, L=4, K=16 hits 0.7445 mm 3-suite validation/"
+            "selection sim composite on seeds disjoint from training, -54% error / 9.6x faster "
+            "bump recovery under directional backlash, and 0.97 ms/tap pure-NumPy CPU on the demo "
+            "laptop; physical hardware A/B pending Friday run)."
         ),
     },
     {
