@@ -31,3 +31,37 @@ def test_previous_run_is_archived_not_overwritten(tmp_path):
     second = demo.archive_previous(live, archive)
     assert not live.exists() and first != second
     assert first.read_text() == "a" and second.read_text() == "b"
+
+
+class _FakeChild:
+    """A bench run that gets one Ctrl+C, then stops the arm by itself and exits 0."""
+
+    def __init__(self, interrupts=1):
+        self.interrupts = interrupts
+        self.waits = 0
+        self.killed = False
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        if self.interrupts:
+            self.interrupts -= 1
+            raise KeyboardInterrupt
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+    terminate = kill
+
+
+def test_ctrl_c_waits_for_the_bench_to_lift_the_stylus_instead_of_killing_it():
+    child = _FakeChild(interrupts=2)
+    started = []
+
+    def popen(cmd, cwd):
+        started.append((cmd, cwd))
+        return child
+
+    assert demo.run_child(["bench"], cwd=Path("."), popen=popen) == 0
+    assert started == [(["bench"], Path("."))]
+    assert child.waits == 3 and not child.killed  # its own stop path halts and lifts the arm

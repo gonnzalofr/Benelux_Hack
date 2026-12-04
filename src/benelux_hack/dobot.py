@@ -127,6 +127,8 @@ REHOME_ADVICE = (
     "the arm was blocked or lost steps: re-home it (python scripts/dobot_check.py --home) and "
     "re-probe the height (tablet_probe.py --auto) before tapping again"
 )
+# While the position is suspect, a "straight lift" may read back this far below the pose (noise).
+SUSPECT_DESCENT_SLACK_MM = 0.1
 
 
 class ArmPositionError(DobotError):
@@ -776,6 +778,9 @@ class DobotArm:
         pose = self._start_pose()
         if self.position_suspect and math.hypot(x - pose.x, y - pose.y) > self.tolerance_mm:
             raise ArmPositionError(f"refusing a sideways move: {REHOME_ADVICE}")
+        if self.position_suspect and z < pose.z - SUSPECT_DESCENT_SLACK_MM:
+            # A wrong position model could put the glass anywhere below: only lift until homed.
+            raise ArmPositionError(f"refusing a descent: {REHOME_ADVICE}")
         for target_z, segment_speed in self._plan_move(pose, x, y, z, speed):
             self.check(x, y, target_z)
             self._check_descent_speed(pose, (x, y, target_z), segment_speed, speed is not None)
