@@ -239,6 +239,10 @@ class AppClient:
         except urllib.error.HTTPError as error:
             try:
                 detail = error.read(_MAX_ERROR_BODY_BYTES)
+            except (OSError, TimeoutError, http.client.HTTPException, ValueError) as read_err:
+                raise AppError(
+                    f"{method} {path}: HTTP {error.code} (error body unreadable: {read_err})"
+                ) from error
             finally:
                 error.close()
             raise AppError(f"{method} {path}: HTTP {error.code} {detail[:200]!r}") from error
@@ -450,7 +454,13 @@ class SimTapper:
 
     def tap(self, trial_id: int, command_mm: Point) -> None:
         size = self.tablet.frame.size_px
-        self.client.post_tap(trial_id, px_to_norm(self.tablet.tap(command_mm), size), size)
+        px = self.tablet.tap(command_mm)
+        w, h = size
+        eps = 1e-6
+        if not (-eps <= px[0] <= w + eps and -eps <= px[1] <= h + eps):
+            return  # missed the glass: no touch registers on the tablet (like tap_in_bounds)
+        clamped_px = (min(max(px[0], 0.0), float(w)), min(max(px[1], 0.0), float(h)))
+        self.client.post_tap(trial_id, px_to_norm(clamped_px, size), size)
 
 
 def tap_and_read(
@@ -560,6 +570,10 @@ class VLMTargetResolver:
             except urllib.error.HTTPError as error:
                 try:
                     detail = error.read(_MAX_ERROR_BODY_BYTES)
+                except (OSError, TimeoutError, http.client.HTTPException, ValueError) as read_err:
+                    raise VLMError(
+                        f"GET {image_ref}: HTTP {error.code} (error body unreadable: {read_err})"
+                    ) from error
                 finally:
                     error.close()
                 raise VLMError(f"GET {image_ref}: HTTP {error.code} {detail[:200]!r}") from error

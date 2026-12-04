@@ -327,7 +327,7 @@ def test_calibration_through_real_flask_app_keeps_taps_csv_clean(tmp_path, monke
     client._call = call
 
     # Pre-populate an older completed calibration so we prove the run never reuses it.
-    tablet_old = quiet_tablet(offset_mm=(10.0, 10.0))
+    tablet_old = quiet_tablet(offset_mm=(6.0, 6.0))
     old_cal = run_calibration_via_app(
         client, SimTapper(client, tablet_old), nominal_frame(), timeout=1.0
     )
@@ -879,8 +879,8 @@ def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
         "http://127.0.0.1:5000#frag",
     ],
 )
-def test_app_client_and_default_url_reject_unsafe_or_invalid_urls(monkeypatch, tmp_path, bad_url):
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+def test_app_client_and_default_url_reject_unsafe_or_invalid_urls(monkeypatch, bad_url):
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("APP_PORT", raising=False)
     with pytest.raises(ValueError):
         AppClient(bad_url)
@@ -890,8 +890,8 @@ def test_app_client_and_default_url_reject_unsafe_or_invalid_urls(monkeypatch, t
 
 
 @pytest.mark.parametrize("bad_port", ["abc", "0", "-5", "65536"])
-def test_default_url_rejects_invalid_app_port(monkeypatch, tmp_path, bad_port):
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+def test_default_url_rejects_invalid_app_port(monkeypatch, bad_port):
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("APP_URL", raising=False)
     monkeypatch.setenv("APP_PORT", bad_port)
     with pytest.raises(ValueError, match="APP_PORT"):
@@ -1003,6 +1003,64 @@ def test_app_client_bounds_reads_wraps_bad_json_bypasses_proxy_and_closes_http_e
     assert len(read_sizes) == 1 and read_sizes[0] is not None and read_sizes[0] > 0
 
 
+@pytest.mark.parametrize(
+    "read_exc_factory",
+    [
+        lambda: TimeoutError("timed out reading error body"),
+        lambda: OSError("connection reset"),
+        lambda: ValueError("read of closed file"),
+        lambda: __import__("http.client").client.IncompleteRead(b""),
+    ],
+)
+def test_app_client_converts_http_error_body_read_failure_to_app_error_and_closes(
+    monkeypatch, read_exc_factory
+):
+    import io
+    import urllib.error
+
+    from benelux_hack import bench_app
+
+    closed = {"count": 0}
+    read_sizes: list[int | None] = []
+    read_exc = read_exc_factory()
+
+    class FailingReadHTTPError(urllib.error.HTTPError):
+        def read(self, amt=None):
+            read_sizes.append(amt)
+            raise read_exc
+
+        def close(self):
+            closed["count"] += 1
+            super().close()
+
+    def raise_http_error(req, *, timeout, has_auth=False):
+        raise FailingReadHTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(bench_app, "open_http", raise_http_error)
+    client = AppClient("http://127.0.0.1:5000")
+    with pytest.raises(AppError, match="HTTP 503"):
+        client.current()
+    assert closed["count"] == 1
+    assert read_sizes == [bench_app._MAX_ERROR_BODY_BYTES]
+
+
+def test_sim_tapper_skips_off_glass_landings_and_posts_on_glass_edge_taps(app, client):
+    tablet = quiet_tablet(offset_mm=(0.0, 0.0), rotation_deg=0.0, scale=1.0)
+    tapper = SimTapper(client, tablet)
+
+    # Off-glass landing (far past the 10.1" tablet edge) must NOT POST /api/tap.
+    t_miss = client.next_trial()
+    tapper.tap(t_miss.trial_id, (400.0, 0.0))
+    assert app.rows == []
+
+    # Exact edge landing (0.0 and 1.0 normalised corners) still posts cleanly.
+    t_edge = client.next_trial()
+    tapper.tap(t_edge.trial_id, norm_to_mm(tablet.frame, (0.0, 1.0)))
+    assert len(app.rows) == 1
+    assert float(app.rows[0]["touch_x"]) == pytest.approx(0.0, abs=1e-9)
+    assert float(app.rows[0]["touch_y"]) == pytest.approx(1.0, abs=1e-9)
+
+
 # -- run_tap_bench.py CLI bounds, collinear calibration, and NeuralCorrector centre ----------
 
 
@@ -1030,7 +1088,7 @@ def test_cli_rejects_invalid_trials_delay_and_timeout(flag_args, expected_err, c
 
 def test_cli_validates_server_url_and_defers_default_url_resolution(tmp_path, monkeypatch, capsys):
     script = _load_run_tap_bench()
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("APP_URL", raising=False)
     monkeypatch.setenv("APP_PORT", "99999")
 
@@ -1125,7 +1183,7 @@ def test_make_corrector_and_calibrate_pass_calibrated_centre_to_neural_corrector
     monkeypatch.setattr(
         script,
         "SimTablet",
-        lambda seed=0: quiet_tablet(offset_mm=(12.0, -7.0), rotation_deg=0.0, scale=1.0),
+        lambda seed=0: quiet_tablet(offset_mm=(8.0, -5.0), rotation_deg=0.0, scale=1.0),
     )
     rc = script.main(
         [
@@ -1146,4 +1204,4 @@ def test_make_corrector_and_calibrate_pass_calibrated_centre_to_neural_corrector
     )
     assert rc == 0
     assert len(created) == 1
-    assert created[0].centre == pytest.approx((208.0, 7.0), abs=1e-2)
+    assert created[0].centre == pytest.approx((212.0, 5.0), abs=1e-2)

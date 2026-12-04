@@ -223,6 +223,7 @@ def parse_json_number(
     value: object,
     *,
     min_value: float | None = None,
+    max_value: float | None = None,
     positive: bool = False,
 ) -> int | float:
     """Turn a strict JSON number (int/float, never bool or str) into a finite number."""
@@ -238,6 +239,8 @@ def parse_json_number(
         raise ValueError(f"{name} must be > 0")
     if min_value is not None and number < min_value:
         raise ValueError(f"{name} must be >= {min_value}")
+    if max_value is not None and number > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
     return value if isinstance(value, int) else number
 
 
@@ -265,8 +268,8 @@ def _parse_tap_payload(data: dict) -> dict:
     if not isinstance(raw_touch, dict) or "x" not in raw_touch or "y" not in raw_touch:
         raise ValueError("touch must be an object with numeric x and y")
     touch = {
-        "x": parse_json_number("touch.x", raw_touch["x"]),
-        "y": parse_json_number("touch.y", raw_touch["y"]),
+        "x": parse_json_number("touch.x", raw_touch["x"], min_value=0.0, max_value=1.0),
+        "y": parse_json_number("touch.y", raw_touch["y"], min_value=0.0, max_value=1.0),
     }
 
     raw_tid = data.get("trial_id")

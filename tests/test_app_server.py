@@ -1487,6 +1487,10 @@ def test_post_tap_validates_payload_and_never_poisons_taps_csv(server):
         {"trial_id": tid, "touch": {"x": True, "y": 0.5}},
         {"trial_id": tid, "touch": {"x": "0.5", "y": 0.5}},
         {"trial_id": tid, "touch": {"x": "abc", "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": -0.01, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": 1.01, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": -0.001}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 1.5}},
         {"trial_id": "abc", "touch": {"x": 0.5, "y": 0.5}},
         {"trial_id": "1", "touch": {"x": 0.5, "y": 0.5}},
         {"trial_id": True, "touch": {"x": 0.5, "y": 0.5}},
@@ -1532,6 +1536,15 @@ def test_post_tap_validates_payload_and_never_poisons_taps_csv(server):
     assert ok_res.status_code == 200
     assert ok_res.get_json()["ok"] is True
     assert len(client.get("/api/taps").get_json()) == 1
+
+    # Inclusive boundary endpoints 0.0 and 1.0 are valid touch coordinates.
+    for corner_touch in ({"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0, "y": 1}):
+        t_edge = client.post("/api/next", json={"object": "mug"}).get_json()
+        edge_res = client.post(
+            "/api/tap", json={"trial_id": t_edge["trial_id"], "touch": corner_touch}
+        )
+        assert edge_res.status_code == 200, corner_touch
+        assert edge_res.get_json()["ok"] is True
 
     # Integer pixel fields stay clean integers in taps.csv (not "563.0" / "1180.0").
     trial2 = client.post("/api/next", json={"object": "key"}).get_json()
@@ -1603,10 +1616,10 @@ def test_get_taps_skips_corrupted_rows_without_500(server):
     assert [r["trial_id"] for r in rows] == ["2"]
 
 
-def test_default_port_validates_app_port_range(server, monkeypatch, tmp_path):
+def test_default_port_validates_app_port_range(server, monkeypatch):
     from benelux_hack import config
 
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("APP_PORT", raising=False)
     assert server.default_port() == 5000
 
