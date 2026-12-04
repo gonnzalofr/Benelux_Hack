@@ -80,13 +80,16 @@ breaking preflight; watch the live chart on `:8050` on the laptop instead. Use a
 4. If `--save-anchor` prints a `DOBOT_Z_MIN` hint because the glass sits below the `-80` mm default
    floor (our iPad sat near `z = -100` mm), set a temporary pre-probe floor via `--floor <Z>` or
    `DOBOT_Z_MIN` in `.env` (allowed `-140` to `-20` mm). Review the dry-run plan and its `floor_z`
-   first (nothing moves), then run the 5-point probe with `--max-travel 8` (matching the ~0.5–1 mm
-   measured gap + 5 mm start gap + margin; adjust if your measured gap was larger, and never skip
-   the touch check on the first probe):
+   first (nothing moves), then run the first 5-point probe with `--max-travel 6` (matching
+   [DOBOT.md](DOBOT.md): with the stylus anchored ~0.5–1 mm above the glass plus the `+5 mm` start
+   gap, `6 mm` reaches a 5.5–6.0 mm gap while capping a missed stylus touch to ≤0.5 mm past the
+   glass; never skip the touch check on the first probe). If the probe stops short in mid-air
+   without registering a touch (for example because the anchor gap was >1 mm), check stylus
+   registration and re-measure the anchor closer to the glass before increasing `--max-travel`:
 
    ```powershell
-   python scripts/tablet_probe.py --anchor-file --max-travel 8          # plan only; review floor_z (nothing moves)
-   python scripts/tablet_probe.py --anchor-file --max-travel 8 --yes    # hand on the power switch
+   python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; review floor_z (nothing moves)
+   python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes    # hand on the power switch
    ```
 
 5. Copy the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` into `.env`, and set `DOBOT_Z_MIN`
