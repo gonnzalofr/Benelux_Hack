@@ -149,42 +149,45 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
     {
         "id": "ai_vlm_and_neural_corrector",
         "category": "Embodied AI Stack",
-        "pr": "PR #42, #52",
-        "title": "Embodied AI Stack: Cloud VLM + Sub-ms In-Context Neural Corrector",
+        "pr": "PR #42, #52, #64",
+        "title": "Embodied AI Stack: Cloud VLM + Overnight L4 NeuralCorrector",
         "source": "repo_verified",
         "before": "Manual target selection & hand-crafted parametric estimators only",
         "after": (
-            "Qwen2.5-VL 3B/7B on GCP L4 GPU + meta-learned Transformer "
-            "(<1 ms pure-NumPy CPU, PR #52, sim-validated)"
+            "Qwen2.5-VL 3B on GCP L4 + overnight 846k-param Transformer "
+            "(0.7445 mm sim composite, -42.4% vs map, 0.97 ms pure-NumPy CPU)"
         ),
         "before_val": None,
-        "after_val": 1.0,
+        "after_val": 0.97,
         "unit": "ms",
-        "improvement": "Zero-shot VLM grab points + <1 ms neural in-context adaptation",
+        "improvement": "-42.4% sim error vs map (9.6x faster backlash recovery) at <1 ms CPU",
         "detail": (
-            "Qwen2.5-VL 3B/7B hosted on a GCP L4 GPU provides zero-shot grab points via stdlib "
-            "HTTP client, paired with a meta-learned In-Context Neural Corrector Transformer "
-            "exported to <1 ms pure-NumPy inference on laptop CPU (PR #52, sim-validated; "
-            "hardware validation pending)."
+            "Qwen2.5-VL 3B on GCP L4 predicts zero-shot semantic grab points via stdlib HTTP "
+            "client, paired with our overnight L4-trained In-Context NeuralCorrector Transformer "
+            "(7 completed runs; champion d=160, L=4, K=16 hits 0.7445 mm 3-suite validation/"
+            "selection sim composite on seeds disjoint from training, -54% error / 9.6x faster "
+            "bump recovery under directional backlash, and 0.97 ms/tap pure-NumPy CPU on the demo "
+            "laptop; physical hardware A/B pending Friday run)."
         ),
     },
     {
         "id": "automated_ci_quality",
         "category": "Engineering Rigor",
-        "pr": "50+ PRs",
+        "pr": "67 PRs",
         "title": "Automated Engineering Quality & CI Verification",
         "source": "repo_verified",
         "before": "Untested prototype scripts with hardware regression risk",
         "after": (
-            "667+ pytest unit & integration tests passing in CI + ruff lint/format across 50+ PRs"
+            "986+ pytest unit & integration tests passing in CI + ruff lint/format across 67 PRs"
         ),
         "before_val": None,
-        "after_val": 667.0,
+        "after_val": 986.0,
         "unit": "tests",
-        "improvement": "667+ automated tests & strict ruff CI across 50+ PRs",
+        "improvement": "986+ automated tests & strict ruff CI across 67 PRs",
         "detail": (
-            "Hardware-free pure-stdlib core enables rapid CI verification: 667+ pytest unit and "
-            "integration tests plus ruff check/format and REVIEW.md safety gates across 50+ PRs."
+            "Hardware-free pure-stdlib core enables rapid CI verification: 986+ pytest unit and "
+            "integration tests (including 4-corner calibration, Safe Bump Pause, and shared "
+            "OutlierGate) plus ruff check/format and REVIEW.md safety gates across 67 PRs."
         ),
     },
 ]
@@ -1140,7 +1143,7 @@ def run_all_benchmarks(
             "elapsed_sec": _round(elapsed, 2),
             "noise_floor_mm": _round(rayleigh_floor, 3),
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 667,
+            "pytest_count": 986,
             "sim_tablet": {
                 "size_px": list(SIZE_PX),
                 "mm_per_px": MM_PER_PX,

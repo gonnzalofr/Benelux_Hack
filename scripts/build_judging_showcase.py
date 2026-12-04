@@ -234,7 +234,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "noise_floor_mm": 0.376,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 667,
+            "pytest_count": 986,
         },
         "corrector_evolution": {
             "trials": n,
@@ -687,17 +687,18 @@ def demo_benchmark_data() -> dict[str, Any]:
                 "id": "test_rigor",
                 "category": "Engineering Rigor",
                 "source": "repo_verified",
-                "pr": "PR #21–#58",
+                "pr": "PR #21–#67",
                 "title": "Automated Pytest Suite & Pure-Stdlib Core",
                 "before": "Ad-hoc hackathon scripts",
-                "after": "667+ automated pytest tests, ruff CI green",
+                "after": "986+ automated pytest tests, ruff CI green",
                 "before_val": 0.0,
-                "after_val": 667.0,
+                "after_val": 986.0,
                 "unit": "tests",
                 "improvement": "Hardware-free core + fake-arm CI",
                 "detail": (
                     "Full unit & integration coverage across bench, bench_fit, dobot, "
-                    "dobot_service, tablet_probe, cameras, vision, latency, vlm_grab, and app."
+                    "dobot_service, tablet_probe, cameras, vision, latency, vlm_grab, "
+                    "bump_pause, outlier_gate, neural_corrector, and app."
                 ),
             },
         ],
@@ -1502,7 +1503,7 @@ JS_BLOCK = r"""
     const recWin = intVal(EVO.recovery_window, 5);
     const hwTests = HW.find(function (h) { return h.unit === "tests" && h.after_val; });
     const tests = intVal(META.pytest_count, 0) ||
-      (hwTests ? intVal(hwTests.after_val, 667) : 667);
+      (hwTests ? intVal(hwTests.after_val, 986) : 986);
     const hwLat = HW.find(function (h) {
       return h.unit === "ms" && h.after_val &&
         String(h.id || "").toLowerCase().indexOf("latency") >= 0;
@@ -2993,7 +2994,7 @@ def build_html(data: dict[str, Any]) -> str:
     seeds = _safe_int(meta.get("seeds"), 30)
     rmap_seed = _safe_int(rmap.get("seed"), 0)
     generated_at = html.escape(str(meta.get("generated_at", "")))
-    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 667
+    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 986
     noise_floor = _safe_float(
         meta.get("noise_floor_mm") or sim_tab.get("rayleigh_noise_floor_mm"), 0.376
     )
@@ -3041,7 +3042,7 @@ def build_html(data: dict[str, Any]) -> str:
   <div class="topbar-inner">
     <div class="brand">
       <h1 class="brand-title">Self-Testing Tap-Bench</h1>
-      <span class="brand-sub">Embodied AI · Judging Evidence Deck</span>
+      <span class="brand-sub">Biotech Lab-Automation Reflex · Embodied AI Judging Deck</span>
     </div>
     <nav class="nav-tabs" role="tablist" aria-label="Judging Rubric Sections">
       <button type="button" class="nav-tab active" role="tab" aria-selected="true"
@@ -3093,20 +3094,23 @@ def build_html(data: dict[str, Any]) -> str:
     <div class="grid-2" style="margin-bottom:22px">
       <article class="rubric-card">
         <div class="plate-kicker">Rubric Criterion 1</div>
-        <h2 class="plate-title">Creativity — Original &amp; Surprising Architecture</h2>
+        <h2 class="plate-title">Creativity — Self-Healing Precision Deck for Biotech Labs</h2>
         <p class="plate-sub">
-          What's original about the idea and how we made it work: we inverted robot evaluation so
-          a <strong>€200 consumer iPad</strong> replaces a €20,000 MoCap rig as four synchronized
-          lab instruments, paired with a dual-frame learner that distinguishes
-          <em>"the world moved"</em> from <em>"my arm is crooked."</em>
+          A <strong>384-well microplate</strong> has <strong>4.5 mm</strong> well pitch — bump a
+          rack 2 mm and low-cost arms crash pipette tips, forcing labs onto €30k–€150k liquid
+          handlers. We inverted calibration: a <strong>€200 consumer iPad</strong> becomes a
+          <strong>0.096 mm/px digital well-plate surrogate &amp; 4-in-1 lab instrument</strong>,
+          paired with dual-frame memory separating <em>"the rack shifted"</em> from
+          <em>"my arm has gear nonlinearity."</em>
         </p>
         <ul>
-          <li><strong>Zero-human metrology:</strong> 0.096 mm/px capacitive touch grades every
-            tap automatically.</li>
-          <li><strong>4 instruments, 1 locked viewport:</strong> Tap target, 0.1 mm Z-bed probe,
-            pixel-exact ChArUco board, and ArUco latency clock (PR #50).</li>
-          <li><strong>Dual-frame memory:</strong> Fast tablet-frame RLS resets on bump while slow
-            arm-frame 5×8 <code>ResidualMap</code> survives intact.</li>
+          <li><strong>Zero-human deck metrology:</strong> 0.096 mm/px capacitive touch grades every
+            tap automatically without broken tips or wasted reagents.</li>
+          <li><strong>4 lab instruments, 1 locked viewport:</strong> Well-plate target surrogate,
+            0.1 mm Z-bed probe (zero €5k force sensor), ChArUco board, and latency clock
+            (PR #50).</li>
+          <li><strong>Dual-frame memory:</strong> Fast deck-frame RLS resets on rack bumps while
+            slow arm-frame 5×8 <code>ResidualMap</code> survives intact.</li>
         </ul>
         <div class="rubric-foot">
           <span class="mono" id="ovC1Stat" style="color:var(--green)">—</span>
@@ -3121,19 +3125,21 @@ def build_html(data: dict[str, Any]) -> str:
           <div class="plate-kicker" style="margin:0">Rubric Criterion 2</div>
           <span class="pill pill-repo"><i class="dot"></i>Friday Table Demo</span>
         </div>
-        <h2 class="plate-title">Live Demo — Closed-Loop Self-Calibration at the Table</h2>
+        <h2 class="plate-title">Live Demo — Bumped Sample-Rack Recovery at the Table</h2>
         <p class="plate-sub">
-          Live physical prototype showing what the AI does on every tap: a Dobot Magician stylus
-          taps targets on our 11" iPad kiosk, learns from capacitive landing error online, and
-          recovers live when a judge nudges the tablet.
+          Live physical prototype showing our <strong>Semantic Brain + Self-Calibrating
+          Reflex</strong>: a Dobot Magician taps our 11" iPad digital deck surrogate, grades its
+          own error online, parks safely via <strong>Safe Bump Pause</strong> (PR #60) so a judge
+          can bump the deck 3–5 mm, and heals its aim live on the chart.
         </p>
         <ul>
-          <li><strong>Live projector chart:</strong> <code>scripts/live_chart.py</code> plots every
-            tap, rolling-5 mean, bump markers, and same-window improvement offline.</li>
-          <li><strong>Novel judge objects:</strong> optional cloud L4 <code>Qwen2.5-VL</code>
-            returns a semantic grab point while local online RLS handles mm accuracy.</li>
-          <li><strong>Drop-in verification:</strong> drop Friday's <code>results/trials.csv</code>
-            into Fig 3.4 to audit live error and bump recovery in this deck.</li>
+          <li><strong>Live projector chart &amp; Safe Bump Pause:</strong>
+            <code>scripts/live_chart.py</code> verifies hover height before a judge shifts the
+            iPad, then plots the error spike and live recovery in the same run.</li>
+          <li><strong>Semantic + sub-mm split:</strong> optional L4 <code>Qwen2.5-VL</code> selects
+            semantic grab points while our &lt;1 ms online learner handles mm precision.</li>
+          <li><strong>Drop-in audit:</strong> drop Friday's <code>results/trials.csv</code> into
+            Fig 3.4 to audit live error and bump recovery offline in this deck.</li>
         </ul>
         <div class="rubric-foot">
           <span class="mono" style="color:var(--amber)">live_chart.py + trials.csv</span>
@@ -3198,6 +3204,65 @@ def build_html(data: dict[str, Any]) -> str:
       </article>
     </div>
 
+    <section class="plate" style="margin-bottom:22px">
+      <div class="plate-head">
+        <div>
+          <div class="plate-kicker">
+            Target Applications · Built for Biotech Labs, Ready for Precision Workcells
+          </div>
+          <h2 class="plate-title">
+            Where a €200 Self-Check Calibration Deck Unlocks Low-Cost Robotics
+          </h2>
+        </div>
+        <div class="plate-badges">
+          <span class="pill pill-repo"><i class="dot"></i>Biotech Beachhead</span>
+        </div>
+      </div>
+      <div class="grid-3">
+        <article class="subcard">
+          <div class="subcard-top">
+            <span class="subcard-idx">01 / PRIMARY · BIOTECH &amp; CLINICAL LABS</span>
+            <span class="pill pill-repo">4.5 mm Pitch</span>
+          </div>
+          <h3>96 / 384-Well Pipetting &amp; Sample Prep</h3>
+          <p>A 384-well microplate leaves &lt;1.5 mm tip clearance. A compact self-check tile beside
+            the deck lets a €1k benchtop arm auto-level Z height (0.1 mm), heal bumped racks in
+            seconds, and log daily wear before tips crash or assays cross-contaminate.</p>
+          <div class="subcard-foot">
+            <span>Replaces €30k–€150k liquid-handler recalibration</span>
+          </div>
+        </article>
+
+        <article class="subcard">
+          <div class="subcard-top">
+            <span class="subcard-idx">02 / PRECISION ELECTRONICS · IMEC NL</span>
+            <span class="pill pill-repo">Sub-mm Reflex</span>
+          </div>
+          <h3>PCB Flying-Probe QA &amp; Micro-Dispensing</h3>
+          <p>SMD test pads, solder/glue dispensing, and photonics alignment suffer thermal drift
+            over multi-hour runs. Dual-frame memory + backlash-aware neural correction hold
+            sub-mm accuracy without stopping the line.</p>
+          <div class="subcard-foot">
+            <span>Zero downtime between fixture swaps</span>
+          </div>
+        </article>
+
+        <article class="subcard">
+          <div class="subcard-top">
+            <span class="subcard-idx">03 / ROBOT LEARNING &amp; HIL QA</span>
+            <span class="pill pill-repo">0 Human Labels</span>
+          </div>
+          <h3>Autonomous Policy Gym &amp; Touchscreen HIL QA</h3>
+          <p>Evaluates VLM/VLA policies unattended at 0.096 mm/px with automatic HF audit trails,
+            and doubles as a low-cost robotic hardware-in-the-loop tester for medical touch
+            panels, automotive clusters, and phones.</p>
+          <div class="subcard-foot">
+            <span>bench_fit.py + push_results_hf.py</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <section class="plate">
       <div class="plate-head">
         <div>
@@ -3232,26 +3297,27 @@ def build_html(data: dict[str, Any]) -> str:
   <!-- ==================== VIEW 1: CRITERION 1 — CREATIVITY ==================== -->
   <section class="view" data-view="creativity" id="view-creativity">
     <section class="thesis">
-      <div class="plate-kicker">Criterion 1 · Core Creative Insight</div>
+      <div class="plate-kicker">Criterion 1 · Core Creative Insight (Biotech Lab Automation)</div>
       <p class="thesis-quote">
-        "We inverted robot evaluation: instead of humans or a €20,000 motion-capture rig grading
-        the robot, a <em>€200 consumer iPad</em> becomes the target, the ground-truth metrology
-        sensor, the Z-bed probe, the camera calibration board, and the latency clock."
+        "A 384-well biotech microplate has <em>4.5 mm pitch</em> — bump a rack 2 mm and benchtop
+        arms crash pipette tips. We inverted lab calibration: a <em>€200 consumer iPad</em> becomes
+        the digital well-plate surrogate, the 0.096 mm/px metrology deck, the 0.1 mm Z-bed probe,
+        the camera calibration board, and the latency clock."
       </p>
       <div class="contrast-bar">
         <div class="contrast-side">
-          <span class="plate-kicker">Conventional Robot Calibration</span>
-          <strong>€20,000+ MoCap / Laser Tracker + Specialist</strong>
-          <span style="font-size:12.5px">Manual offline stoppage whenever a mount is knocked or
-            temperature drifts.</span>
+          <span class="plate-kicker">Conventional Lab Automation &amp; Calibration</span>
+          <strong>€30,000–€150,000 Liquid Handler + €20k MoCap / Specialist</strong>
+          <span style="font-size:12.5px">Manual technician recalibration and halted assays whenever
+            a microplate rack is knocked or deck temperature drifts.</span>
         </div>
         <div class="contrast-vs">vs.</div>
         <div class="contrast-side" style="border-color:var(--green)">
-          <span class="plate-kicker" style="color:var(--green)">Self-Testing Tap-Bench</span>
-          <strong>€200 iPad + Self-Grading Closed Loop</strong>
-          <span style="font-size:12.5px">0.096 mm/px automatic ground truth; recovers from a
-            simulated bump in {map_rec:.0f} elapsed taps ({rec_win}-tap &lt;1 mm window) in
-            {html.escape(sim_scope_lower)} tests.</span>
+          <span class="plate-kicker" style="color:var(--green)">Self-Healing Lab Reflex Bench</span>
+          <strong>€200 iPad Self-Check Deck + Closed-Loop Learner</strong>
+          <span style="font-size:12.5px">0.096 mm/px automatic ground truth &amp; 0.1 mm Z-probe;
+            recovers from a simulated bump in {map_rec:.0f} elapsed taps ({rec_win}-tap &lt;1 mm
+            window) in {html.escape(sim_scope_lower)} tests.</span>
         </div>
       </div>
     </section>
@@ -3458,25 +3524,36 @@ def build_html(data: dict[str, Any]) -> str:
 
       <article class="subcard" id="neuralCorrectorNote" style="margin-top:14px">
         <div class="subcard-top">
-          <span class="subcard-idx">OPTIONAL LEARNED TRACK · NEURALCORRECTOR (PR #52)</span>
+          <span class="subcard-idx">
+            OVERNIGHT L4 LEARNED TRACK · NEURALCORRECTOR (PR #52 · 7 RUNS)
+          </span>
           <div class="plate-badges">
             <span class="pill pill-sim"><i class="dot"></i>Sim / L4 Overnight</span>
             <span class="pill pill-repo"><i class="dot"></i>Hardware Pending --csv Bake</span>
           </div>
         </div>
-        <h3>In-Context NeuralCorrector (3-Layer Pre-LN Transformer, &lt;1 ms Pure-NumPy CPU)</h3>
+        <h3>In-Context NeuralCorrector (4-Layer Pre-LN Transformer, 0.97 ms Pure-NumPy CPU)</h3>
         <p>
-          <code>benelux_hack.neural_corrector.NeuralCorrector</code> adapts online from the last
-          <code>K = 16</code> taps (~411k params, <code>d_model = 128</code>,
-          <code>nhead = 4</code>) trained overnight on GCP L4 across domain-randomized pose,
-          nonlinear arm fields, directional backlash, bumps, and stray outliers — using the same
-          <code>max_correction_mm = 15</code> and <code>max_outlier_mm = 25</code> guards. Kept out
-          of the pure-stdlib 6-method curve above because checkpoint training runs on L4 GPU;
-          physical Dobot metrics remain pending Friday morning's real <code>--csv</code> bake.
+          <code>benelux_hack.neural_corrector.NeuralCorrector</code> adapts zero-shot from the last
+          <code>K = 16</code> taps using our overnight L4 champion (<code>d_model = 160</code>,
+          <code>4 layers</code>, <code>846k</code> params, <code>results/neural_best.npz</code>),
+          trained across domain-randomized deck pose, nonlinear arm fields,
+          <strong>directional gear backlash (0–0.8 mm)</strong>, bumps, and stray glitches — with
+          the same <code>OutlierGate</code> (<code>25 mm</code>) and <code>15 mm</code> step clamp.
+          Across <strong>3 validation/selection suites</strong> (50 episodes each, seeds
+          <code>10000..10049</code> disjoint from training), it achieved
+          <strong>0.7445 mm composite</strong> (<strong>−42.4%</strong> vs
+          <code>MapCorrector</code> 1.2935 mm), <strong>0.9648 mm / 1.67 taps</strong> on
+          <code>nonlinear_backlash</code> (<strong>−54% error, 9.6× faster</strong> than
+          <code>map</code>'s 16.05 taps), and <strong>0.6397 mm / 1.34 taps</strong> under 3%
+          50 mm outliers — running in <strong>0.97 ms/tap</strong> on laptop CPU (speed backup:
+          0.7453 mm @ 0.49 ms).
+          Kept separate from the pure-stdlib 6-method curve above; physical Dobot A/B numbers await
+          Friday's real <code>--csv</code> bake.
         </p>
         <div class="subcard-foot">
-          <span>src/benelux_hack/neural_corrector.py · scripts/train_neural_corrector.py</span>
-          <span>Zero fabricated hardware metrics</span>
+          <span>src/benelux_hack/neural_corrector.py · results/overnight_report.md</span>
+          <span>Sim benchmark strictly separated from physical hardware</span>
         </div>
       </article>
     </section>

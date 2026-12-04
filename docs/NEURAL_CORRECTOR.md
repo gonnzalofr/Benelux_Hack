@@ -65,13 +65,14 @@ completed so far; Dobot hardware validation is still pending.
 - **Training (`scripts/train_neural_corrector.py`) & `.pt` checkpoints**: `torch` + `numpy`
   (plus `huggingface_hub` only if uploading with `--push-hf`).
 
-## Held-Out Benchmark Suites (Zero Data Leakage)
+## Validation / Selection Benchmark Suites (Seeds Disjoint From Training)
 
 At every `--eval-every` checkpoint, `scripts/train_neural_corrector.py` evaluates the **in-memory
 PyTorch model** (batched inference verified in `tests/test_neural_corrector.py` to match the
 pure-NumPy `NeuralCorrector` within `< 1e-4` mm) head-to-head against `NoCorrection`,
-`MeanOffsetCorrector`, `AffineCorrector`, and `MapCorrector` on **3 fixed held-out suites** (50
-episodes each, `seed = 10_000..10_049`, 80 taps per episode, disjoint from training RNG streams):
+`MeanOffsetCorrector`, `AffineCorrector`, and `MapCorrector` on **3 fixed validation/selection
+suites** (50 episodes each, `seed = 10_000..10_049`, 80 taps per episode, disjoint from training RNG
+streams and used to select `best.pt`/`best.npz`):
 
 1. **`standard_sim`**: Exact `bench_sim.SimTablet(seed=s)` with a bump at tap 40.
 2. **`nonlinear_backlash`**: Strong nonlinear arm field (`1.4 mm`) + `0.5 mm` directional backlash
@@ -126,7 +127,7 @@ Outputs are written under `results/neural_corrector/` (gitignored):
   `best_pointer.json` switches (~1.6 MB for `.npz`); these convenience copies may lag behind the
   active generation if training stops right after the pointer switch.
 - `latest.pt`: most recent checkpoint for `--resume`.
-- `eval_log.csv`: flushed per-checkpoint learning curve across all 3 held-out suites.
+- `eval_log.csv`: flushed per-checkpoint learning curve across all 3 validation/selection suites.
 
 **Never commit `.pt` or `.npz` checkpoints to git** (`REVIEW.md` rule 2). Share trained weights
 via the Hugging Face Hub (opt-in only, using credentials from `HF_TOKEN` or `hf auth login`).
