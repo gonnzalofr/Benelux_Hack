@@ -212,16 +212,12 @@ def check_calibration_files(
             )
     else:
         try:
-            if level_file is not None:
-                TabletSetup.from_level_file(level_path)
+            TabletSetup.from_level_file(level_path)
             record = _load_json_dict(level_path)
         except OSError as error:
             rep.report("FAIL", f"{level_name} is unreadable or invalid JSON ({error})")
         except ValueError as error:
-            if level_file is not None:
-                rep.report("FAIL", str(error))
-            else:
-                rep.report("FAIL", f"{level_name} is unreadable or invalid JSON ({error})")
+            rep.report("FAIL", str(error))
         else:
             tilt = finite_number(record.get("tilt_deg"))
             centre = record.get("centre") if isinstance(record.get("centre"), dict) else {}
@@ -860,17 +856,18 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
     )
     results = args.results_dir or (config.REPO_ROOT / "results")
-    default_level = results / "tablet_level.json"
-    selected_level: Path | None
-    if config.get("DOBOT_URL"):
-        # run_tap_bench.py rejects --level-file when DOBOT_URL is active (Jetson keeps its own z).
-        selected_level = None
-    elif args.level_file is not None:
-        selected_level = args.level_file
-    elif default_level.is_file():
-        selected_level = default_level
-    else:
-        selected_level = None
+    candidate_level = (
+        args.level_file if args.level_file is not None else results / "tablet_level.json"
+    )
+    selected_level: Path | None = None
+    if not config.get("DOBOT_URL") and candidate_level.is_file():
+        # run_tap_bench.py rejects --level-file under DOBOT_URL or for an invalid level file.
+        try:
+            TabletSetup.from_level_file(candidate_level)
+        except (OSError, ValueError):
+            selected_level = None
+        else:
+            selected_level = candidate_level
     print()
     print(
         format_demo_commands(

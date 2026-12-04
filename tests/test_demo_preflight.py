@@ -715,14 +715,24 @@ def test_check_calibration_files_uses_explicit_level_and_anchor_paths(tmp_path):
         r.level == "OK" and "tablet_level_empty.json" in r.message for r in rep_empty.results
     )
 
-    # Default results_dir/tablet_level.json keeps existing summary behavior when not explicit.
+    # Existing default results_dir/tablet_level.json containing {} must also FAIL loader check.
     default_dir = tmp_path / "default_only"
     default_dir.mkdir()
     (default_dir / "tablet_level.json").write_text("{}", encoding="utf-8")
     rep_default = preflight.Reporter(quiet=True)
     preflight.check_calibration_files(rep_default, default_dir)
-    assert rep_default.failures == 0
-    assert any("present (no height/tilt fields)" in r.message for r in rep_default.results)
+    default_fails = [r.message for r in rep_default.results if r.level == "FAIL"]
+    assert any("missing a 'plane' object" in m for m in default_fails), rep_default.results
+
+    # Missing default results_dir/tablet_level.json stays optional (WARN, 0 failures).
+    empty_dir = tmp_path / "no_default_level"
+    empty_dir.mkdir()
+    rep_opt = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep_opt, empty_dir)
+    assert rep_opt.failures == 0
+    assert any(
+        r.level == "WARN" and "tablet_level.json not found" in r.message for r in rep_opt.results
+    )
 
 
 def test_format_demo_commands_appends_level_file_to_dobot_commands_only(tmp_path):
@@ -839,7 +849,7 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
         )
         assert sim_default and all("--level-file" not in line for line in sim_default)
 
-        # Explicit level_file containing {} fails preflight with TabletSetup.from_level_file error.
+        # Explicit level_file containing {} fails preflight and is not added to commands.
         empty_level = results_dir / "tablet_level_empty.json"
         empty_level.write_text("{}", encoding="utf-8")
         rc_empty = preflight.main(
@@ -857,6 +867,29 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
         out_empty = capsys.readouterr().out
         assert rc_empty == 1
         assert "missing a 'plane' object" in out_empty
+        assert "--level-file" not in out_empty
+
+        # Invalid default tablet_level.json ({}) also fails and is not added to commands.
+        bad_default_dir = tmp_path / "bad_default"
+        bad_default_dir.mkdir()
+        (bad_default_dir / "tablet_level.json").write_text("{}", encoding="utf-8")
+        rc_bad_default = preflight.main(
+            ["--app-url", app_url, "--results-dir", str(bad_default_dir)]
+        )
+        out_bad_default = capsys.readouterr().out
+        assert rc_bad_default == 1
+        assert "missing a 'plane' object" in out_bad_default
+        assert "--level-file" not in out_bad_default
+
+        # Missing default tablet_level.json stays optional (passes with WARN, no --level-file).
+        empty_results_dir = tmp_path / "empty_results"
+        empty_results_dir.mkdir()
+        rc_no_level = preflight.main(
+            ["--app-url", app_url, "--results-dir", str(empty_results_dir)]
+        )
+        out_no_level = capsys.readouterr().out
+        assert rc_no_level == 0, out_no_level
+        assert "--level-file" not in out_no_level
 
         # Missing explicit level file fails the gate even though default tablet_level.json exists.
         rc_missing = preflight.main(
