@@ -65,7 +65,11 @@ def main() -> int:
         except WorkspaceError as error:
             print(f"Refusing: {error}")
             return 1
-        print(f"Tap at x={x:.1f} y={y:.1f} mm, speed {arm.speed}, acceleration {arm.acceleration}:")
+        print(
+            f"Tap at x={x:.1f} y={y:.1f} mm. Speeds in mm/s: {arm.travel_speed:g} sideways, "
+            f"{arm.z_speed:g} vertical, {arm.approach_speed:g} onto the glass; "
+            f"acceleration {arm.acceleration:g} mm/s^2:"
+        )
         print(f"  0. if the stylus is below z={tablet.hover_z:.1f}, lift it straight up")
         print(f"  1. move to ({x:.1f}, {y:.1f}, {tablet.hover_z:.1f}), then down to ", end="")
         print(

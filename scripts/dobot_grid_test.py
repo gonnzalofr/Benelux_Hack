@@ -238,7 +238,10 @@ def print_plan(args, points, tablet, arm) -> None:
         print(f"Mode: hover (nothing touches the table). {len(points)} points x ", end="")
         print(f"{args.rounds} round(s) = {moves} moves, shuffled (seed {args.seed}).")
         print(f"Every move at z={args.z:.1f} mm (floor z={floor:.1f}).")
-    print(f"Speed {arm.speed:g} / acceleration {arm.acceleration:g} (driver default, slow).")
+    print(
+        f"Speeds in mm/s: {arm.travel_speed:g} sideways, {arm.z_speed:g} vertical, "
+        f"{arm.approach_speed:g} onto the paper; acceleration {arm.acceleration:g} mm/s^2."
+    )
     print("Grid in mm, Dobot frame (x forward from the base, y to the left):")
     x1, y1 = points[0]
     for i, (x, y) in enumerate(points, start=1):
