@@ -174,6 +174,75 @@ class _HFVisionBackend:
     def _resolve_model_class(self, transformers: Any) -> Any:
         raise NotImplementedError
 
+    def _uses_pixel_coords(self) -> bool:
+        """Return True if this model emits native pixel coordinates (e.g. Qwen2.5-VL).
+
+        Generic HF VLMs loaded via `hf_auto` (such as Qwen2-VL) may emit 0..1000 normalized
+        integer coordinates rather than pixel coordinates, so only opt into pixel scaling when
+        running `Qwen2VLBackend` or a Qwen2.5-VL model.
+        """
+        model_type = str(getattr(getattr(self._model, "config", None), "model_type", "")).lower()
+        if model_type == "qwen2_5_vl":
+            return True
+        lowered = self.model_name.lower()
+        return "qwen2.5-vl" in lowered or "qwen2_5_vl" in lowered or "qwen2.5_vl" in lowered
+
+    def _coord_image_size(self, inputs: Any, image: Any) -> tuple[int, int]:
+        """Return the pixel `(width, height)` frame matching the model's coordinate outputs.
+
+        Qwen2.5-VL smart-resizes input images to multiples of `patch_size * merge_size` and
+        records the resized patch grid in `inputs["image_grid_thw"]` with shape `(1, 3)` =
+        `[t, grid_h, grid_w]`. Multiplying `(grid_w, grid_h)` by `patch_size` (14 by default on
+        `processor.image_processor.patch_size`) recovers the exact pixel dimensions the model
+        attended to. When `image_grid_thw` or `patch_size` is absent (e.g. non-Qwen HF VLMs or
+        unit-test mocks), fall back cleanly to `(image.width, image.height)`.
+        """
+        fallback = (int(image.width), int(image.height))
+        grid_thw = inputs.get("image_grid_thw") if hasattr(inputs, "get") else None
+        if grid_thw is None:
+            return fallback
+
+        patch_size = getattr(getattr(self._processor, "image_processor", None), "patch_size", None)
+        if patch_size is None:
+            vision_cfg = getattr(getattr(self._model, "config", None), "vision_config", None)
+            patch_size = getattr(vision_cfg, "patch_size", None)
+        if (
+            isinstance(patch_size, bool)
+            or not isinstance(patch_size, (int, float))
+            or not math.isfinite(patch_size)
+            or patch_size <= 0
+        ):
+            return fallback
+
+        try:
+            tensor = grid_thw.detach() if hasattr(grid_thw, "detach") else grid_thw
+            if hasattr(tensor, "cpu"):
+                tensor = tensor.cpu()
+            raw = tensor.tolist() if hasattr(tensor, "tolist") else list(tensor)
+        except Exception:
+            return fallback
+
+        row = raw[0] if raw and isinstance(raw[0], (list, tuple)) else raw
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            return fallback
+        _, grid_h, grid_w = row
+        if (
+            isinstance(grid_h, bool)
+            or isinstance(grid_w, bool)
+            or not isinstance(grid_h, (int, float))
+            or not isinstance(grid_w, (int, float))
+            or not (math.isfinite(grid_h) and math.isfinite(grid_w))
+            or grid_h <= 0
+            or grid_w <= 0
+        ):
+            return fallback
+
+        width = round(grid_w * patch_size)
+        height = round(grid_h * patch_size)
+        if width <= 0 or height <= 0:
+            return fallback
+        return (int(width), int(height))
+
     def predict(
         self,
         image_bytes: bytes,
@@ -250,6 +319,9 @@ class _HFVisionBackend:
                 padding=True,
                 return_tensors="pt",
             )
+            coord_size = (
+                self._coord_image_size(inputs, image) if self._uses_pixel_coords() else None
+            )
             target_device = next(self._model.parameters()).device
             inputs = {
                 key: value.to(target_device) if hasattr(value, "to") else value
@@ -270,13 +342,16 @@ class _HFVisionBackend:
                 trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )[0]
 
-        return parse_grab_point(output_text)
+        return parse_grab_point(output_text, image_size=coord_size)
 
 
 class Qwen2VLBackend(_HFVisionBackend):
     """Qwen2.5-VL inference backend (`Qwen2_5_VLForConditionalGeneration`, bf16 on CUDA)."""
 
     backend_name = "qwen2_vl"
+
+    def _uses_pixel_coords(self) -> bool:
+        return True
 
     def _resolve_model_class(self, transformers: Any) -> Any:
         model_cls = getattr(transformers, "Qwen2_5_VLForConditionalGeneration", None)

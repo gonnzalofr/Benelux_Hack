@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import importlib.util
 import io
@@ -464,9 +465,7 @@ def _install_fake_gpu_modules(monkeypatch, *, processor, model_loaded_flag, pil_
     fake_torch.bfloat16 = "bf16"
     fake_torch.float32 = "fp32"
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
-    fake_torch.inference_mode = lambda: types.SimpleNamespace(
-        __enter__=lambda self: None, __exit__=lambda self, *exc: False
-    )
+    fake_torch.inference_mode = contextlib.nullcontext
 
     class FakeModel:
         def to(self, _device):
@@ -888,3 +887,283 @@ def test_pillow_renderer_handles_compound_nonzero_and_inherited_evenodd(monkeypa
     # Unknown fill-rule value is refused so raw SVG passes through.
     bad_rule = head + b'<path fill="#fff" fill-rule="bogus" d="M10 10 H30 V30 H10 Z"/></svg>'
     assert rasterize_svg_to_png(bad_rule) is None
+
+
+# -- Qwen2.5-VL pixel coordinate scaling (image_size + image_grid_thw) -----------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "image_size", "expected_x", "expected_y", "expected_reason"),
+    [
+        ('{"x": 400, "y": 250, "reasoning": "center"}', (800, 500), 0.5, 0.5, "center"),
+        ('{"x": 400.5, "y": 250.0}', (800, 500), 400.5 / 800.0, 0.5, ""),
+        ('{"point_2d": [200, 125], "label": "handle"}', (800, 500), 0.25, 0.25, "handle"),
+        ("(0, 500)", (800, 500), 0.0, 1.0, ""),
+        ("(800, 0)", (800, 500), 1.0, 0.0, ""),
+        (
+            '{"x": 0.42, "y": 0.61, "reasoning": "already normalized"}',
+            (800, 500),
+            0.42,
+            0.61,
+            "already normalized",
+        ),
+        ('{"x": 0.0, "y": 1.0}', (800, 500), 0.0, 1.0, ""),
+        # Backwards compatibility when image_size is omitted: 0..1000 fallback stays intact.
+        ('{"x": 420, "y": 610, "reasoning": "legacy 1000"}', None, 0.42, 0.61, "legacy 1000"),
+    ],
+)
+def test_parse_grab_point_scales_pixel_coords_with_image_size(
+    raw, image_size, expected_x, expected_y, expected_reason
+):
+    x, y, reasoning = parse_grab_point(raw, image_size=image_size)
+    assert x == pytest.approx(expected_x)
+    assert y == pytest.approx(expected_y)
+    assert reasoning == expected_reason
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        '{"x": 400, "y": 600}',  # y > 500 (no silent clipping!)
+        '{"x": 801, "y": 250}',  # x > 800
+        '{"x": -1, "y": 250}',
+        '{"x": 400, "y": -0.5}',
+        "(900, 600)",
+    ],
+)
+def test_parse_grab_point_rejects_out_of_bounds_pixels_without_clipping(bad_text):
+    with pytest.raises(ValueError):
+        parse_grab_point(bad_text, image_size=(800, 500))
+
+
+@pytest.mark.parametrize(
+    "bad_size",
+    [
+        (0, 500),
+        (-1, 500),
+        (800, 0),
+        (800, -10),
+        (float("nan"), 500),
+        (800, float("inf")),
+        (True, 500),
+        (800, False),
+        (800,),
+        "800x500",
+    ],
+)
+def test_parse_grab_point_rejects_invalid_image_size(bad_size):
+    # Must raise even when the coordinates themselves are already normalized in [0, 1].
+    with pytest.raises(ValueError, match="image_size"):
+        parse_grab_point('{"x": 0.42, "y": 0.61}', image_size=bad_size)
+
+
+def _install_fake_vlm_inference_modules(
+    monkeypatch,
+    *,
+    image_size: tuple[int, int],
+    decoded_text: str,
+    image_grid_thw=None,
+    patch_size=14,
+    model_type: str = "",
+):
+    """Install lightweight fake torch/transformers/PIL modules for end-to-end backend tests."""
+
+    class FakeTensor:
+        def __init__(self, rows):
+            self._rows = rows
+            self.shape = (
+                (len(rows), len(rows[0])) if rows and isinstance(rows[0], list) else (len(rows),)
+            )
+
+        def to(self, _device):
+            return self
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return self._rows
+
+        def __getitem__(self, key):
+            if isinstance(key, tuple) and len(key) == 2:
+                row_slice, col_slice = key
+                rows = (
+                    self._rows[row_slice]
+                    if isinstance(row_slice, slice)
+                    else [self._rows[row_slice]]
+                )
+                return FakeTensor([r[col_slice] for r in rows])
+            return self._rows[key]
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float32 = "fp32"
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.inference_mode = contextlib.nullcontext
+
+    class FakeModel:
+        config = types.SimpleNamespace(is_encoder_decoder=False, model_type=model_type)
+
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+        def parameters(self):
+            return iter([types.SimpleNamespace(device="cpu")])
+
+        def generate(self, **kwargs):
+            prompt_len = kwargs["input_ids"].shape[1]
+            return FakeTensor([[0] * prompt_len + [1, 2, 3]])
+
+    class FakeProcessor:
+        chat_template = "{{ messages }}"
+
+        def __init__(self):
+            if patch_size is not None:
+                self.image_processor = types.SimpleNamespace(patch_size=patch_size)
+
+        def apply_chat_template(self, *_args, **_kwargs):
+            return "<prompt>"
+
+        def __call__(self, *_args, **_kwargs):
+            out = {"input_ids": FakeTensor([[10, 11, 12]])}
+            if image_grid_thw is not None:
+                out["image_grid_thw"] = FakeTensor(image_grid_thw)
+            return out
+
+        def batch_decode(self, *_args, **_kwargs):
+            return [decoded_text]
+
+    class FakeImage:
+        def __init__(self, width: int, height: int):
+            self.width = width
+            self.height = height
+
+        def convert(self, _mode):
+            return self
+
+        def close(self):
+            pass
+
+    class FakeModelClass:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            return FakeModel()
+
+    class FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            return FakeProcessor()
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.__version__ = "4.56.2"
+    fake_transformers.AutoProcessor = FakeAutoProcessor
+    fake_transformers.AutoModelForImageTextToText = FakeModelClass
+    fake_transformers.Qwen2_5_VLForConditionalGeneration = FakeModelClass
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.open = lambda _bio: FakeImage(*image_size)
+    fake_pil.Image = fake_pil_image
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil_image)
+
+
+def test_hf_and_qwen_backends_scale_native_pixel_outputs(monkeypatch):
+    server_mod = load_script("vlm_server")
+
+    # 1. HFAutoBackend with Qwen2.5-VL (no image_grid_thw) falls back to (image.width, height).
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 400, "y": 250, "reasoning": "mug handle"}',
+        image_grid_thw=None,
+        model_type="qwen2_5_vl",
+    )
+    hf_qwen25 = server_mod.HFAutoBackend(model_name="Qwen/Qwen2.5-VL-7B-Instruct", device="cpu")
+    x, y, reason = hf_qwen25.predict(b"fake-png", object_name="mug")
+    assert (x, y, reason) == (pytest.approx(0.5), pytest.approx(0.5), "mug handle")
+
+    # 1b. HFAutoBackend with generic / Qwen2-VL model preserves 0..1000 coordinate convention.
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 500, "y": 250, "reasoning": "qwen2 1000-grid"}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=14,
+        model_type="qwen2_vl",
+    )
+    hf_qwen2 = server_mod.HFAutoBackend(model_name="Qwen/Qwen2-VL-7B-Instruct", device="cpu")
+    x, y, reason = hf_qwen2.predict(b"fake-png", object_name="mug")
+    assert (x, y, reason) == (pytest.approx(0.5), pytest.approx(0.25), "qwen2 1000-grid")
+
+    # 2. Qwen2VLBackend uses image_grid_thw * patch_size when present:
+    #    800x500 smart-resized to 812x504 -> grid_h=36, grid_w=58, patch_size=14.
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 406, "y": 252, "reasoning": "smart resized center"}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=14,
+    )
+    qwen_backend = server_mod.Qwen2VLBackend(model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu")
+    x, y, reason = qwen_backend.predict(b"fake-png", object_name="mug")
+    assert (x, y, reason) == (pytest.approx(0.5), pytest.approx(0.5), "smart resized center")
+
+    # 3. Point near the smart-resized 812x504 edge (810, 502) succeeds cleanly instead of failing
+    #    800x500 bounds.
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 810, "y": 502}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=14,
+    )
+    qwen_edge = server_mod.Qwen2VLBackend(model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu")
+    x, y, _ = qwen_edge.predict(b"fake-png", object_name="mug")
+    assert (x, y) == (pytest.approx(810.0 / 812.0), pytest.approx(502.0 / 504.0))
+
+    # 4. Already-normalized [0, 1] output is preserved unchanged on Qwen2VLBackend.
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 0.42, "y": 0.61, "reasoning": "normalized"}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=14,
+    )
+    qwen_norm = server_mod.Qwen2VLBackend(model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu")
+    x, y, reason = qwen_norm.predict(b"fake-png", object_name="mug")
+    assert (x, y, reason) == (pytest.approx(0.42), pytest.approx(0.61), "normalized")
+
+    # 5. Missing patch_size falls back cleanly to (image.width, image.height).
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 400, "y": 250}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=None,
+    )
+    qwen_fallback = server_mod.Qwen2VLBackend(
+        model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu"
+    )
+    x, y, _ = qwen_fallback.predict(b"fake-png", object_name="mug")
+    assert (x, y) == (pytest.approx(0.5), pytest.approx(0.5))
+
+    # 6. Out-of-bounds pixel coordinate raises ValueError (maps to HTTP 502 in make_server).
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 400, "y": 600}',
+        image_grid_thw=None,
+    )
+    qwen_oob = server_mod.Qwen2VLBackend(model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu")
+    with pytest.raises(ValueError, match="out of range"):
+        qwen_oob.predict(b"fake-png", object_name="mug")
