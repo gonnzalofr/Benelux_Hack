@@ -103,6 +103,24 @@ BACKGROUNDS = ["plain", "white", "black", "green", "wood", "metal", "cloth", "co
 # The scene when random scenes are off (APP_RANDOM_SCENE=0): plain table, light from the top-left.
 DEFAULT_SCENE = {"bg": "plain", "light_deg": 315.0, "light": 0.6}
 
+# How the tap app looks (the "style" setting, app/API.md "Style"):
+#   "plain"   (default) pure black, one white ring target, red touch dots: only the tapping counts
+#   "objects" the old look: an object photo turned by a random angle on a random background
+STYLES = ["plain", "objects"]
+DEFAULT_STYLE = "plain"
+# The plain style never changes the look: black, no light. Saved in taps.csv like any scene.
+PLAIN_SCENE = {"bg": "black", "light_deg": 0.0, "light": 0.0}
+# The iPad's screen in millimetres (iPad A16 11-inch, landscape, full screen). Only used to keep
+# plain-style targets away from the edges and away from the previous target.
+SCREEN_W_MM = 227.06
+SCREEN_H_MM = 145.28
+# Plain-style targets stay at least this far from every screen edge, so the arm never has to reach
+# the very edge: x from 30/227.06 = 0.132 to 0.868, y from 30/145.28 = 0.207 to 0.793.
+PLAIN_INSET_MM = 30.0
+# Each new plain-style target is at least this far from the previous one, so every move is easy
+# to see on the camera.
+PLAIN_MIN_MOVE_MM = 25.0
+
 # How many past trials the server remembers, so a late tap is scored against its own trial.
 TRIAL_HISTORY_SIZE = 1000
 # Bounds for in-memory calibration cache, evicted calibration-trial memory, and disk tail scans.
@@ -141,7 +159,8 @@ current = {
     "angle": 0,
     "aspect": None,
     "run_id": RUN_ID,
-    "scene": dict(DEFAULT_SCENE),
+    "scene": dict(PLAIN_SCENE),
+    "style": DEFAULT_STYLE,  # "plain" or "objects": how the page draws this trial
     "calibration": False,
 }
 
@@ -186,10 +205,11 @@ screen = {
 # Marker bits for the latency clock, made once (needs OpenCV) on the first /api/latency_markers.
 latency_markers: dict | None = None
 
-# Manual settings from the page's gear panel (or POST /api/settings). None = random.
+# Manual settings from the page's gear panel (or POST /api/settings). None = random, except
+# "style", which is always "plain" or "objects" (None resets it to "plain").
 # Every POST /api/next uses these, so the robot loop gets them too without changing its code.
-SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle"]
-settings: dict = dict.fromkeys(SETTING_NAMES)
+SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle", "style"]
+settings: dict = {**dict.fromkeys(SETTING_NAMES), "style": DEFAULT_STYLE}
 
 # Flask handles requests in parallel threads. `lock` serializes shared trial/tap state updates;
 # `calibration_file_lock` serializes calibration.csv file I/O/archiving independently so disk scans
@@ -254,6 +274,45 @@ def pick_scene(body: dict) -> dict:
         if key in body:
             scene[key] = parse_number(key, body[key], low, high)
     return scene
+
+
+def pick_plain_target(previous: dict | None, aspect: float | None) -> dict:
+    """A random plain-style target: inside the PLAIN_INSET_MM border and, when there was a previous
+    target, at least PLAIN_MIN_MOVE_MM away from it. Normalised {"x", "y"} like every target."""
+    # The safe region in normalised units (the same on every trial: from the iPad's size in mm).
+    x_low = PLAIN_INSET_MM / SCREEN_W_MM
+    y_low = PLAIN_INSET_MM / SCREEN_H_MM
+    # Distances in mm: the screen is SCREEN_W_MM wide; its height follows the page's shape
+    # (width / height) once the page has reported it, else the iPad's nominal height.
+    height_mm = SCREEN_W_MM / aspect if aspect else SCREEN_H_MM
+
+    def mm_from_previous(point: dict) -> float:
+        if not previous or previous.get("x") is None or previous.get("y") is None:
+            return math.inf
+        dx = (point["x"] - previous["x"]) * SCREEN_W_MM
+        dy = (point["y"] - previous["y"]) * height_mm
+        return math.hypot(dx, dy)
+
+    best = None
+    for _ in range(200):  # far more tries than ever needed: the region is ~167 x 85 mm
+        point = {
+            "x": round(random.uniform(x_low, 1 - x_low), 5),
+            "y": round(random.uniform(y_low, 1 - y_low), 5),
+        }
+        if mm_from_previous(point) >= PLAIN_MIN_MOVE_MM:
+            return point
+        if best is None or mm_from_previous(point) > mm_from_previous(best):
+            best = point
+    return best  # (practically never reached) the try farthest from the previous target
+
+
+def check_style(value: object) -> str:
+    """The style name ("plain" or "objects"); None or "" means the default. Raises ValueError."""
+    if value in (None, ""):
+        return DEFAULT_STYLE
+    if value not in STYLES:
+        raise ValueError(f"style {value!r} is not one of {STYLES}")
+    return str(value)
 
 
 def max_angle() -> float:
@@ -526,6 +585,8 @@ def check_settings(new: dict, names: list[str] | None = None) -> dict:
     if unknown:
         raise ValueError(f"unknown setting(s) {sorted(unknown)}; known: {SETTING_NAMES}")
     clean = {k: (None if v in (None, "") else v) for k, v in new.items()}
+    if "style" in clean:
+        clean["style"] = check_style(clean["style"])  # never None: "plain" is the default
     if names is None:
         names = [o["object"] for o in load_objects()]
     if clean.get("object") is not None and clean["object"] not in names:
@@ -546,12 +607,16 @@ def get_settings():
     """The manual settings (None = random) and the possible choices."""
     names = [o["object"] for o in load_objects()]
     with lock:
-        return jsonify({"settings": dict(settings), "objects": names, "backgrounds": BACKGROUNDS})
+        snapshot = dict(settings)
+    return jsonify(
+        {"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS, "styles": STYLES}
+    )
 
 
 @app.post("/api/settings")
 def set_settings():
-    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again."""
+    """Change some settings, e.g. {"bg": "wood"}; {"bg": null} makes it random again;
+    {"style": "objects"} brings back the object photos ({"style": null}: "plain" again)."""
     try:
         raw = parse_json_object("settings")
         names = [o["object"] for o in load_objects()]
@@ -561,12 +626,16 @@ def set_settings():
     with lock:
         settings.update(clean)
         snapshot = dict(settings)
-    return jsonify({"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS})
+    return jsonify(
+        {"settings": snapshot, "objects": names, "backgrounds": BACKGROUNDS, "styles": STYLES}
+    )
 
 
 @app.post("/api/next")
 def next_trial():
-    """Start a new trial: a random (or chosen) object, or one corner of a 4-corner calibration."""
+    """Start a new trial: in the "plain" style a white ring at a random spot on black; in the
+    "objects" style a random (or chosen) object, turned by a random angle; or one corner of a
+    4-corner calibration."""
     global active_calibration_id
     try:
         raw = parse_json_object("request")
@@ -598,8 +667,8 @@ def next_trial():
     objects = [] if is_calibration else load_objects()
     # Hold `lock` across reading the previous object, picking the next one, and committing the
     # trial so overlapping requests can never pick the same random object twice in a row.
-    # Nothing called inside this block (max_angle, pick_scene, rotate_point, archive_old_taps)
-    # acquires `lock` or scans calibration.csv.
+    # Nothing called inside this block (max_angle, pick_scene, rotate_point, pick_plain_target,
+    # start_trial, archive_old_taps) acquires `lock` or scans calibration.csv.
     with lock:
         aspect = screen_aspect
         if is_calibration:
@@ -676,6 +745,15 @@ def next_trial():
         chosen = {k: v for k, v in settings.items() if v is not None}
         body = {**chosen, **raw}
         previous_object = current["object"]
+        try:
+            style = check_style(body.get("style"))
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 400
+        if style == "plain":
+            # Plain style: no picture, no turn, always the same black look. The object, angle, bg
+            # and light settings are not used: only the target's spot is random.
+            target = pick_plain_target(current["target"], aspect)
+            return jsonify(start_trial("target", None, target, 0.0, aspect, PLAIN_SCENE, style))
         wanted = body.get("object")
         if wanted not in (None, ""):
             choices = [o for o in objects if o["object"] == wanted]
@@ -709,30 +787,47 @@ def next_trial():
             scene = pick_scene(body)
         except ValueError as error:
             return jsonify({"ok": False, "message": str(error)}), 400
-        archive_old_taps()
-        active_calibration_id = None
-        current.pop("corner", None)
-        current.pop("calibration_id", None)
-        current.update(
-            trial_id=current["trial_id"] + 1,
-            object=obj["object"],
-            image=f"/static/images/{obj['image']}" if obj.get("image") else None,
-            target=target,
-            angle=angle,
-            aspect=aspect,
-            scene=scene,
-            calibration=False,
-        )
-        trial_history[current["trial_id"]] = {
-            "target": target,
-            "object": obj["object"],
-            "angle": angle,
-            "scene": scene,
-            "calibration": False,
-        }
-        while len(trial_history) > TRIAL_HISTORY_SIZE:
-            trial_history.popitem(last=False)  # forget the oldest trial
-        return jsonify(current)
+        image = f"/static/images/{obj['image']}" if obj.get("image") else None
+        return jsonify(start_trial(obj["object"], image, target, angle, aspect, scene, style))
+
+
+def start_trial(
+    object_name: str,
+    image: str | None,
+    target: dict,
+    angle: float,
+    aspect: float | None,
+    scene: dict,
+    style: str,
+) -> dict:
+    """Make this the trial shown now and remember it for scoring. Call while holding `lock`.
+    A normal trial ends any 4-corner calibration in progress."""
+    global active_calibration_id
+    archive_old_taps()
+    active_calibration_id = None
+    current.pop("corner", None)
+    current.pop("calibration_id", None)
+    current.update(
+        trial_id=current["trial_id"] + 1,
+        object=object_name,
+        image=image,
+        target=target,
+        angle=angle,
+        aspect=aspect,
+        scene=dict(scene),
+        style=style,
+        calibration=False,
+    )
+    trial_history[current["trial_id"]] = {
+        "target": target,
+        "object": object_name,
+        "angle": angle,
+        "scene": dict(scene),
+        "calibration": False,
+    }
+    while len(trial_history) > TRIAL_HISTORY_SIZE:
+        trial_history.popitem(last=False)  # forget the oldest trial
+    return dict(current)
 
 
 @app.post("/api/tap")

@@ -1,7 +1,9 @@
 <!doctype html>
 <!--
   Task B tablet page (owner: Tuana).
-  Shows the current object with its grab point and sends every touch to the server.
+  Shows the current target and sends every touch to the server. Two looks ("style", set on the
+  server): "plain" (default) is a white ring on black like the calibration screen; "objects" is
+  the old object photo with its grab point on a random background.
   The rules for talking to the server are in app/API.md: read that before changing fetch() calls.
 -->
 <html lang="en">
@@ -11,12 +13,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <!-- Opened from the iPad home screen, the page runs without Safari's address bar (like full screen). -->
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <!-- Black browser chrome / status bar around the page, so the camera sees no colour there. -->
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <title>Grasp test bench</title>
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; color: #333;
                  font-family: sans-serif; touch-action: none; user-select: none;
                  /* iPad: a long press must not select, "lift" or pop a menu on the picture. */
                  -webkit-user-select: none; -webkit-touch-callout: none; }
+    /* Anything outside the page's viewport (the strips above and below it in full screen, or
+       an overscroll) is painted with the html background: keep it black in every mode. Without
+       this the body's random background (e.g. bg-green) showed there as coloured edge lines. */
+    html { background: #000; }
     img { -webkit-user-drag: none; -webkit-touch-callout: none; }
     /* Backgrounds ("table tops"). The server picks one per trial (scene.bg) and the page puts
        the class bg-<name> on <body>. Textures are drawn with CSS gradients: no image files. */
@@ -61,6 +70,17 @@
                font-size: 16px; color: rgba(255,255,255,.78); pointer-events: none;
                text-align: center; }
     .touch { width: 14px; height: 14px; background: #f33; }
+    /* "plain" style (the default, app/API.md "Style"): like the calibration (probe) screen. Pure
+       black, one white ring target, red touch dots, no picture and no text. The status line,
+       the viewport line and the label are hidden; the finger-mode / gear corner is invisible
+       (opacity 0, so no text shows, even to the cameras) but still tappable in the bottom-right
+       corner, or open /?finger=1. Everything is drawn by drawPlain() below. */
+    .plain { background: #000; }
+    #plainView { position: absolute; inset: 0; pointer-events: none; }
+    #plainView svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #stage.plain .touch { width: 9px; height: 9px; background: #ff2b2b; }
+    body.plain #status, body.plain #viewport, body.plain #label { display: none; }
+    body.plain #controls { opacity: 0; background: transparent; color: #fff; }
     /* Small white pills so the text is readable on every background. */
     #status, #controls { position: absolute; font-size: 14px; padding: 3px 8px; border-radius: 8px;
                          background: rgba(255,255,255,.75); color: #222; }
@@ -109,8 +129,8 @@
     @keyframes calibBreathe { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
   </style>
 </head>
-<body class="bg-plain">
-  <div id="stage" class="bg-plain">
+<body class="plain">
+  <div id="stage" class="plain">
     <img id="photo" alt="" hidden>
     <div id="light"></div>
     <div id="label"></div>
@@ -124,6 +144,8 @@
       </svg>
     </div>
     <div id="calText" hidden></div>
+    <!-- The "plain" style's white ring target (drawPlain). Touch dots are added after it. -->
+    <div id="plainView"></div>
   </div>
   <div id="status">Connecting...</div>
   <div id="viewport"></div>
@@ -332,41 +354,125 @@
         + blur.toFixed(1) + "px rgba(0,0,0," + darkness.toFixed(2) + "))";
     }
 
-    // Draw the current trial: calibration crosshair on a dark screen, or photo + green ring.
+    // ---------- "plain" style: a white ring on black, like the calibration screen ----------
+
+    // Real size of this iPad's glass: 1180 CSS px across 227.06 mm (iPad A16 11-inch, landscape).
+    // Used to draw the target in millimetres, so a webcam ~0.5 m away (~0.7 mm per camera pixel)
+    // sees it clearly. Another tablet would need its own numbers here.
+    const CSS_PX_PER_MM = 1180 / 227.06;  // = 5.197 CSS px per mm
+    const RING_OUTER_DIAMETER_MM = 14;  // outside edge of the bold white ring
+    const RING_STROKE_MM = 1.5;  // thickness of the bold ring
+    const INNER_RING_RADIUS_MM = 3.5;  // a thin second ring inside it
+    const THIN_LINE_MM = 0.35;  // thin ring and crosshair lines
+    const CROSS_GAP_MM = 3;  // the crosshair leaves the centre open (3 mm across) for the stylus
+    const CROSS_LENGTH_MM = 10;  // the crosshair arms reach this far from the centre
+    const TOUCH_TRAIL = 10;  // how many earlier touch dots stay on screen, fading out
+
+    // Which look this trial has. A server without "style" sends a picture or null.
+    function isPlain() {
+      return trial.style ? trial.style === "plain" : !trial.image;
+    }
+
+    // The SVG for the ring target at trial.target (numbers only, so plain markup is safe).
+    // The inner <svg> is placed at the target in % of the screen, so it stays right when the
+    // screen is resized; inside it, 1 unit = 1 CSS px around the target centre (0, 0).
+    function plainTargetSvg(target) {
+      const px = (mm) => (mm * CSS_PX_PER_MM).toFixed(2);
+      const ringR = RING_OUTER_DIAMETER_MM / 2 - RING_STROKE_MM / 2;  // middle of the bold stroke
+      let s = '<svg aria-hidden="true"><svg x="' + (target.x * 100).toFixed(4) + '%" y="'
+        + (target.y * 100).toFixed(4) + '%" overflow="visible">'
+        + '<g fill="none" stroke="#fff">'
+        + '<circle cx="0" cy="0" r="' + px(ringR) + '" stroke-width="' + px(RING_STROKE_MM) + '"/>'
+        + '<circle cx="0" cy="0" r="' + px(INNER_RING_RADIUS_MM) + '" stroke-width="'
+        + px(THIN_LINE_MM) + '"/>';
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const a = CROSS_GAP_MM / 2, b = CROSS_LENGTH_MM;
+        s += '<line x1="' + px(dx * a) + '" y1="' + px(dy * a) + '" x2="' + px(dx * b)
+          + '" y2="' + px(dy * b) + '" stroke-width="' + px(THIN_LINE_MM) + '"/>';
+      }
+      return s + "</g></svg></svg>";
+    }
+
+    // Keep the last TOUCH_TRAIL touch dots of earlier trials, fainter the older they are.
+    function fadeOldTouches() {
+      const dots = Array.from($("stage").querySelectorAll(".touch"));  // oldest first
+      const keep = dots.slice(-TOUCH_TRAIL);
+      dots.slice(0, dots.length - keep.length).forEach((el) => el.remove());
+      keep.forEach((el, i) => {
+        const age = keep.length - i;  // 1 = the previous trial's dot
+        el.style.opacity = (0.5 - 0.04 * (age - 1)).toFixed(2);  // 0.50 down to 0.14
+      });
+    }
+
+    // Draw a plain-style trial: black, the ring (none before the first target), no text.
+    function drawPlain() {
+      document.body.className = "plain";
+      $("stage").className = "plain";
+      $("light").hidden = false;
+      $("photo").hidden = true;
+      $("photo").style.transform = "";
+      $("photo").style.filter = "";
+      $("light").style.background = "none";
+      $("label").textContent = "";
+      $("target").hidden = true;  // the green ring is only for the object photos
+      const view = $("plainView");
+      if (view) {
+        view.hidden = false;
+        view.innerHTML = trial.target ? plainTargetSvg(trial.target) : "";
+      }
+      fadeOldTouches();
+    }
+
+    // Draw the current trial: a calibration corner (crosshair on a dark screen), or the trial
+    // in its style.
     function draw() {
       const isCal = !!trial.calibration;
       $("calTarget").hidden = !isCal || !trial.target;
       $("calText").hidden = !isCal;
-      if (isCal) {
-        $("photo").hidden = true;
-        $("photo").style.filter = "";
-        $("light").hidden = true;
-        $("label").textContent = "";
-        $("target").hidden = true;
-        $("panel").hidden = true;
-        document.body.className = "bg-calibration";
-        $("stage").className = "bg-calibration";
-        if (trial.target) {
-          $("calTarget").style.left = trial.target.x * 100 + "%";
-          $("calTarget").style.top = trial.target.y * 100 + "%";
-        }
-        $("calText").textContent = calibrationCaption(trial.corner);
-      } else {
-        $("light").hidden = false;
-        $("photo").hidden = !trial.image;
-        if (trial.image) $("photo").src = trial.image;
-        placePhoto();
-        drawScene();
-        $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
-        $("target").hidden = !trial.target;
-        if (trial.target) {
-          $("target").style.left = trial.target.x * 100 + "%";
-          $("target").style.top = trial.target.y * 100 + "%";
-        }
+      if (isCal) drawCalibration();
+      else if (isPlain()) drawPlain();
+      else drawObjects();
+      tapped = false;  // new target: ready for one tap
+    }
+
+    // Draw a calibration-mode corner (app/API.md "Calibration mode"): crosshair and caption only.
+    function drawCalibration() {
+      if ($("plainView")) $("plainView").hidden = true;
+      $("photo").hidden = true;
+      $("photo").style.filter = "";
+      $("light").hidden = true;
+      $("label").textContent = "";
+      $("target").hidden = true;
+      $("panel").hidden = true;
+      document.body.className = "bg-calibration";
+      $("stage").className = "bg-calibration";
+      if (trial.target) {
+        $("calTarget").style.left = trial.target.x * 100 + "%";
+        $("calTarget").style.top = trial.target.y * 100 + "%";
       }
+      $("calText").textContent = calibrationCaption(trial.corner);
       // Clear the app's old red dots. Not the probe screen's: they stay for the whole calibration.
       document.querySelectorAll("#stage .touch").forEach((el) => el.remove());
-      tapped = false;  // new target: ready for one tap
+    }
+
+    // ---------- "objects" style: the object photo with its grab point (the old look) ----------
+
+    // Draw an objects-style trial: photo (or the object name) and the green target ring.
+    function drawObjects() {
+      if ($("plainView")) $("plainView").hidden = true;
+      $("light").hidden = false;
+      $("photo").hidden = !trial.image;
+      if (trial.image) $("photo").src = trial.image;
+      placePhoto();
+      drawScene();
+      $("label").textContent = trial.image ? "" : (trial.object || "waiting for a target...");
+      $("target").hidden = !trial.target;
+      if (trial.target) {
+        $("target").style.left = trial.target.x * 100 + "%";
+        $("target").style.top = trial.target.y * 100 + "%";
+      }
+      // Clear the app's old red dots. Not the probe screen's: they stay for the whole calibration.
+      $("stage").querySelectorAll(".touch").forEach((el) => el.remove());
     }
 
     // Ask the server what to show. Called about 3 times a second (see API.md "Flow").
@@ -640,7 +746,8 @@
       if (params.get("random") === "1") {
         Object.assign(fromUrl, { object: null, bg: null, light_deg: null, light: null, angle: null });
       }
-      for (const key of ["object", "bg", "light_deg", "light", "angle"]) {
+      // style: /?style=objects brings back the object photos, /?style=plain the white ring.
+      for (const key of ["object", "bg", "light_deg", "light", "angle", "style"]) {
         if (params.has(key)) fromUrl[key] = params.get(key);
       }
       try {

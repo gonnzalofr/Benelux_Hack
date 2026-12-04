@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from benelux_hack.camera_target import (
+    RING_OBJECT,
     SHAPES,
     CameraTargetClient,
     CameraTargetMiss,
@@ -25,6 +26,7 @@ from benelux_hack.camera_target import (
     load_grab_points,
     photo_to_screen_mm,
     plane_homography,
+    scale_K,
     svg_mm_per_unit,
     views_from_scene,
 )
@@ -208,3 +210,235 @@ def test_resolver_same_trial_again_is_not_stale_but_old_picture_is():
     assert r.found == 2
     with pytest.raises(CameraTargetMiss, match="old picture"):
         r(_Trial(8))  # a new trial but the same detection: the old picture is still showing
+
+
+# -- ring mode (the plain page: black, one white ring + crosshair, red touch dots) -------------
+
+# The two locked C920 poses of results/camtarget_set2/scene.json (copied: results/ is not in git).
+RING_SCREEN = (227.06060606060606, 145.28030303030303)
+_K = [[907.2578345528356, 0.0, 639.5], [0.0, 907.2578345528356, 359.5], [0.0, 0.0, 1.0]]
+RING_SCENE = {
+    "screen_mm": list(RING_SCREEN),
+    "camera_order": ["C920 E1EB123F", "C920 762B1F5F"],
+    "cameras": [
+        {
+            "name": "C920 E1EB123F",
+            "intrinsics": {"K": _K, "size": [1280, 720]},
+            "pose": {
+                "R": [
+                    [-0.7381877266708594, -0.6744372209207624, -0.014605315100573668],
+                    [0.3470210562579382, -0.3982110385501194, 0.8491197532094398],
+                    [-0.5784939642780496, 0.6217414284198165, 0.5279984180661456],
+                ],
+                "t": [146.94675764039775, 50.94903420628804, 489.5214411559022],
+            },
+        },
+        {
+            "name": "C920 762B1F5F",
+            "intrinsics": {"K": _K, "size": [1280, 720]},
+            "pose": {
+                "R": [
+                    [-0.8030318697116423, 0.5957196927829862, -0.016058139928659176],
+                    [-0.31207214295824587, -0.39741272186302007, 0.8629450191587374],
+                    [0.5076916326047456, 0.6979836503328499, 0.505042602214068],
+                ],
+                "t": [45.515878114901284, 100.44462308297784, 321.27308604401367],
+            },
+        },
+    ],
+}
+ARM_BASE_MM = (113.5, 292.6)  # nominal Dobot base in the screen frame (scene.json "arm")
+
+
+def render_plain_page(rings, dots=(), ppm: float = 8.0, second_ring: bool = True, scale=1.0):
+    """The plain page (BGR, `ppm` px per mm): black, each ring 14 mm outer / 1.5 mm stroke with
+    a thin inner ring (r 3.5 mm) and a 0.35 mm crosshair from 1.5 to 10 mm off the centre;
+    `dots` = (x, y, alpha) red touch marks (1.7 mm, #ff2b2b). `scale` draws the whole target
+    bigger or smaller."""
+    w, h = int(round(RING_SCREEN[0] * ppm)), int(round(RING_SCREEN[1] * ppm))
+    img = np.full((h, w, 3), 6, np.uint8)
+    s = 16
+
+    def P(x, y):
+        return (int(round((x * ppm - 0.5) * s)), int(round((y * ppm - 0.5) * s)))
+
+    def r(mm):
+        return int(round(mm * scale * ppm * s))
+
+    white = (245, 245, 245)
+    fine = max(1, int(round(0.35 * ppm)))
+    for x, y in rings:
+        cv2.circle(img, P(x, y), r(6.25), white, int(round(1.5 * scale * ppm)), cv2.LINE_AA, 4)
+        if second_ring:
+            cv2.circle(img, P(x, y), r(3.5), white, fine, cv2.LINE_AA, 4)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            a = P(x + 1.5 * scale * dx, y + 1.5 * scale * dy)
+            b = P(x + 10 * scale * dx, y + 10 * scale * dy)
+            cv2.line(img, a, b, white, fine, cv2.LINE_AA, 4)
+    for x, y, alpha in dots:
+        layer = img.copy()
+        cv2.circle(layer, P(x, y), r(0.85), (43, 43, 255), -1, cv2.LINE_AA, 4)
+        img = cv2.addWeighted(layer, alpha, img, 1 - alpha, 0)
+    return img
+
+
+def _project(K: np.ndarray, R: np.ndarray, t: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    cam = pts @ R.T + t
+    px = cam @ K.T
+    return px[:, :2] / px[:, 2:3]
+
+
+def _arm_parts(tip_mm, hover_mm: float):
+    """3D points (screen frame, z < 0 above the glass) of a white stylus over `tip_mm` and the
+    arm's forearm reaching back towards the base."""
+    x, y = tip_mm
+    a = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    c = np.column_stack([4.0 * np.cos(a), 4.0 * np.sin(a)])
+    stylus = np.vstack(
+        [
+            np.column_stack([x + c[:, 0], y + c[:, 1], np.full(24, -hover_mm)]),
+            np.column_stack([x + 2 * c[:, 0], y + 2 * c[:, 1], np.full(24, -80.0)]),
+        ]
+    )
+    d = np.array(ARM_BASE_MM) - (x, y)
+    d /= np.linalg.norm(d)
+    n = np.array([-d[1], d[0]])
+    box = []
+    for along in (0.0, 160.0):
+        for side in (-22.0, 22.0):
+            for z in (-80.0, -125.0):
+                p = np.array([x, y]) + along * d + side * n
+                box.append([p[0], p[1], z])
+    return [stylus, np.array(box)]
+
+
+def render_cameras(
+    page: np.ndarray, ppm: float = 8.0, arm=None, seed: int = 0, glare=True, reflection=0.0
+):
+    """What the two C920 previews (960x540 JPEG) see of `page` lying on the glass, with an optional
+    white arm (tip_mm, hover_mm) above it and its mirror image in the glossy glass (`reflection`
+    = its strength 0..1; a virtual arm below the glass): 2x supersampled, area-averaged, blurred,
+    noisy."""
+    rng = np.random.default_rng(seed)
+    S = np.array([[1 / ppm, 0, 0.5 / ppm], [0, 1 / ppm, 0.5 / ppm], [0, 0, 1]])
+    out = []
+    for i, cam in enumerate(RING_SCENE["cameras"]):
+        K = scale_K(np.array(cam["intrinsics"]["K"]), (1280, 720), (1920, 1080))
+        R, t = np.array(cam["pose"]["R"]), np.array(cam["pose"]["t"])
+        H = plane_homography(K, R, t)
+        img = cv2.warpPerspective(
+            page, H @ S, (1920, 1080), flags=cv2.INTER_LINEAR, borderValue=(70, 75, 80)
+        ).astype(np.float32)
+        if glare:  # a lamp reflected in the glass: a soft bright patch, different per camera
+            yy, xx = np.mgrid[0:1080, 0:1920]
+            cx, cy = (700 + 600 * i, 400 + 200 * i)
+            img += 40.0 * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2 * 160.0**2))[..., None]
+        if arm is not None and reflection > 0:
+            ghost = np.zeros_like(img)
+            for part in _arm_parts(*arm):
+                mirrored = part * [1.0, 1.0, -1.0]  # z -> -z: the virtual image under the glass
+                hull = cv2.convexHull(_project(K, R, t, mirrored).astype(np.float32))
+                poly = np.round(hull * 16).astype(np.int32)
+                cv2.fillConvexPoly(ghost, poly, (225, 228, 230), cv2.LINE_AA, 4)
+            img = np.maximum(img, img * (1 - reflection) + ghost * reflection)
+        if arm is not None:
+            for part in _arm_parts(*arm):
+                hull = cv2.convexHull(_project(K, R, t, part).astype(np.float32))
+                poly = np.round(hull * 16).astype(np.int32)
+                cv2.fillConvexPoly(img, poly, (225, 228, 230), cv2.LINE_AA, 4)
+        img = cv2.resize(np.clip(img, 0, 255), (960, 540), interpolation=cv2.INTER_AREA)
+        img = cv2.GaussianBlur(img, (0, 0), 0.7)
+        img = np.clip(img + rng.normal(0, 2.5, img.shape), 0, 255).astype(np.uint8)
+        _, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        out.append(cv2.imdecode(jpg, cv2.IMREAD_COLOR))
+    return out
+
+
+def _locate_ring(images):
+    return TargetLocator(RING_SCREEN).locate(views_from_scene(RING_SCENE, images), RING_OBJECT)
+
+
+@pytest.mark.parametrize("centre", [(60.0, 40.0), (150.3, 90.7), (180.2, 120.6), (35.5, 110.1)])
+def test_ring_found_sub_half_mm(centre):
+    res = _locate_ring(render_cameras(render_plain_page([centre]), seed=1))
+    assert res.ok, res.message
+    assert res.object == RING_OBJECT and res.angle_deg == 0.0
+    assert math.dist(res.point_mm, centre) < 0.5
+    assert res.diameter_mm == pytest.approx(14.0, abs=1.0)
+    assert res.point_norm == pytest.approx(
+        (res.point_mm[0] / RING_SCREEN[0], res.point_mm[1] / RING_SCREEN[1])
+    )
+
+
+def test_ring_with_arm_over_old_target_and_red_dots():
+    """The stylus hovers just above the old target (white, above the glass); red touch dots, one
+    on the new ring's stroke: the new ring is still found, the arm and the dots are ignored."""
+    new, old = (140.0, 70.0), (80.0, 95.0)
+    dots = [(80.4, 95.3, 1.0), (146.25, 70.0, 0.5), (30.0, 30.0, 0.35), (200.0, 120.0, 0.3)]
+    page = render_plain_page([new], dots=dots)
+    res = _locate_ring(render_cameras(page, arm=(old, 4.0), seed=2))
+    assert res.ok, res.message
+    assert math.dist(res.point_mm, new) < 0.5
+
+
+@pytest.mark.parametrize("hover", [2.0, 8.0])
+def test_ring_with_the_arm_mirrored_in_the_glass(hover):
+    """The glossy glass mirrors the white stylus and arm (a virtual image below the glass, with
+    parallax like the real one): the AND over the cameras drops it."""
+    new, old = (70.0, 35.0), (120.0, 80.0)
+    page = render_plain_page([new], dots=[(120.2, 79.8, 1.0)])
+    res = _locate_ring(render_cameras(page, arm=(old, hover), seed=8, reflection=0.5))
+    assert res.ok, res.message
+    assert math.dist(res.point_mm, new) < 0.5
+
+
+def test_ring_with_arm_hovering_next_to_it():
+    new = (110.0, 60.0)
+    res = _locate_ring(render_cameras(render_plain_page([new]), arm=((125.0, 62.0), 10.0), seed=3))
+    assert res.ok, res.message
+    assert math.dist(res.point_mm, new) < 0.5
+
+
+def test_red_dots_alone_are_not_a_ring():
+    dots = [(60 + 9 * k, 50 + 4 * k, 1.0 if k == 0 else 0.4) for k in range(11)]
+    res = _locate_ring(render_cameras(render_plain_page([], dots=dots), seed=4))
+    assert not res.ok and "no white ring" in res.message
+
+
+def test_no_ring_is_refused_even_with_the_arm():
+    res = _locate_ring(render_cameras(render_plain_page([]), arm=((100.0, 70.0), 4.0), seed=5))
+    assert not res.ok and res.point_mm is None
+
+
+def test_two_rings_are_refused():
+    res = _locate_ring(render_cameras(render_plain_page([(60.0, 50.0), (160.0, 100.0)]), seed=6))
+    assert not res.ok and "2 ring-like" in res.message
+
+
+@pytest.mark.parametrize("scale", [0.6, 1.5])
+def test_wrong_size_ring_is_refused(scale):
+    res = _locate_ring(render_cameras(render_plain_page([(100.0, 70.0)], scale=scale), seed=7))
+    assert not res.ok
+
+
+def test_resolver_uses_ring_mode_without_a_picture():
+    class _Plain:
+        trial_id, object, image, target = 1, "target", None, (0.5, 0.5)
+
+    seen = []
+
+    class _Client(_FakeClient):
+        def locate_once(self, name):
+            seen.append(name)
+            res = _hit(100.0, 50.0, angle=0.0)
+            res.object = name
+            return res
+
+    r = CameraTargetResolver(_Client([None]), settle_s=0.0, timeout_s=1.0)
+    r(_Plain())
+    _Plain.object = None  # no name and no picture: still the ring
+    r(_Plain())
+    assert seen and set(seen) == {RING_OBJECT}
+    seen.clear()
+    r(_Trial(9, obj="pen", target=(0.4, 0.4)))  # an old-style trial still asks for its object
+    assert set(seen) == {"pen"}

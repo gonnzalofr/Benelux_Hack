@@ -27,7 +27,7 @@ ARCHIVE = ROOT / "results" / "demo_runs"
 SAFE_ARGS = [
     "--tapper", "dobot",
     "--corrector", "affine",
-    "--jump-mm", "2",
+    "--jump-mm", "5",  # ring targets reach the edges: a 2 mm "bump" gate kept resetting the fit
     "--trials", "40",
     "--tap-retries", "1",
     "--detect-delay", "3",

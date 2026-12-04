@@ -49,9 +49,11 @@ The trial being shown now. The page adds its screen size in pixels: `GET /api/cu
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
 {"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00",
- "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}, "calibration": false}
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}, "style": "objects", "calibration": false}
 ```
-`image` may be `null` (no photo yet): the page then shows the object name instead.
+In the default `plain` style (see "Style" below) it looks like
+`{"trial_id": 4, "object": "target", "image": null, "target": {"x": 0.31, "y": 0.66}, "angle": 0, ..., "scene": {"bg": "black", "light_deg": 0, "light": 0}, "style": "plain", "calibration": false}`.
+In the `objects` style `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`. Normal trials return
 `"calibration": false` and no `corner` or `calibration_id`; calibration trials set
 `"calibration": true` and include `corner` and `calibration_id` (see "Calibration mode" below).
@@ -61,15 +63,55 @@ server restarts, so compare `run_id` too: a new `run_id` means a restart (the pa
 robot loop should ignore rows of other runs). Treat it as an opaque string.
 
 ### `POST /api/next`
-Starts a new trial: picks a random object from `app/objects.json` (never repeating the same object
-twice in a row when picking randomly) and returns it in the same shape as `GET /api/current`.
-Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead
-of a random one (a number of degrees; anything else is HTTP 400). Pass
-`{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration instead of an
-object trial (see "Calibration mode" below).
+Starts a new trial and returns it in the same shape as `GET /api/current`. What it picks depends
+on the **style** (below): in the default `plain` style a random spot for the white ring; in the
+`objects` style a random object from `app/objects.json` (never repeating the same object twice in
+a row when picking randomly). Optional body `{"style": "objects"}` to choose the style for this
+trial only (anything other than `plain` / `objects` is HTTP 400). In the `objects` style also
+`{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead of a random
+one (a number of degrees; anything else is HTTP 400).
+Pass `{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration
+instead of a normal trial (see "Calibration mode" below); calibration trials ignore the style.
+
+### Style: `plain` (default) or `objects`
+Every trial has a `style` field (also in `GET /api/current`, `"plain"` before the first trial):
+
+- **`plain`** (the default): the tap app looks like the calibration (probe) screen. Focus is
+  purely on tapping:
+  - Pure black page (`#000`), no picture, no background texture, no light, **no text** (the
+    status and viewport lines are hidden; the finger-mode / ⚙ corner is invisible, opacity 0, but can
+    still be tapped in the bottom-right corner, or open `/?finger=1`). The html canvas is black too, so nothing outside the viewport shows colour.
+  - The target, in white, centred exactly on `target`: a bold ring of **14 mm outer diameter,
+    1.5 mm thick** (middle of the stroke at r = 6.25 mm = 32.48 CSS px, stroke 7.80 CSS px), a thin
+    inner ring at r = 3.5 mm (18.19 CSS px), and a fine crosshair (0.35 mm = 1.82 CSS px lines)
+    from 1.5 mm to 10 mm from the centre, so the **centre is open (3 mm across)** and the stylus
+    point is the exact ring centre. Bold enough for a webcam ~0.5 m away (~0.7 mm per camera
+    pixel). Sizes use this iPad's real size: 1180 CSS px across 227.06 mm (`CSS_PX_PER_MM` in
+    `index.html`). The camera target finder (`src/benelux_hack/camera_target.py`) looks for the
+    centre of this white ring.
+  - Touches: a solid red dot (`#ff2b2b`, 9 CSS px) where the touch landed, as on the probe screen.
+    The current trial's dot is full red; the dots of the previous 10 trials stay, fading (opacity
+    0.50 down to 0.14); older ones go. A page reload clears them.
+  - The trial: `object` is `"target"`, `image` is `null`, `angle` is `0`, and `scene` is always
+    `{"bg": "black", "light_deg": 0, "light": 0}`. The `object`, `angle`, `bg` and `light`
+    settings and body fields are not used.
+  - Where the target goes: uniformly at random inside a **30 mm border** of the 227.06 x 145.28 mm
+    screen (`PLAIN_INSET_MM`), i.e. `x` from 0.132 to 0.868 and `y` from 0.207 to 0.793, and at
+    least **25 mm** (`PLAIN_MIN_MOVE_MM`) from the previous target so each move is easy to see.
+    That distance is in mm: 227.06 mm across, and the height from the page's reported shape
+    (`aspect`), or 145.28 mm before the page has reported it.
+- **`objects`**: the old look: the object photo turned by a random angle on a random background
+  with a green target ring (everything under "Scene" and "Rotation" below).
+
+Choose it like the other settings: `POST /api/settings {"style": "objects"}` (`null` or `""` sets
+it back to `plain`), `/?style=objects` in the page address, or per trial in the `POST /api/next`
+body. `/?random=1` and the panel's "All random" do not change the style. A page that gets no
+`style` (older server) draws `plain` when `image` is `null`.
+Taps, scoring, `GET /api/taps` and the `taps.csv` columns are the same in both styles.
 
 ### Scene: background and light
-Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
+Every trial also has a `scene`, so the arm can be tested on different looks and shadows (only the
+`objects` style draws it; the `plain` style's scene is always black, no light):
 ```json
 "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}
 ```
@@ -87,9 +129,11 @@ message. The target is never moved by the scene: only the look changes.
 ### `GET /api/settings` and `POST /api/settings`: manual or random
 Settings say what every new trial uses. `null` (or `""`) means **random**; a value means **fixed**.
 ```json
-{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0},
- "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."]}
+{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0, "style": "plain"},
+ "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."],
+ "styles": ["plain", "objects"]}
 ```
+`style` is never random: it is `"plain"` (default) or `"objects"` (see "Style" above).
 `POST` changes only the settings it names, e.g. `{"bg": "wood"}`, or `{"bg": null}` to make it
 random again; it answers like `GET`. A bad name or value answers HTTP 400 and changes nothing.
 They live on the server (reset when it restarts) and every `POST /api/next` uses them, so the robot
@@ -170,7 +214,7 @@ scripts switch what that same page shows, without a reload (so full screen is ke
 
 | mode | the page shows | taps |
 |---|---|---|
-| `app` (default) | the tap app above | sent as trial taps |
+| `app` (default) | the tap app above (by default the `plain` style: white ring on black) | sent as trial taps |
 | `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
 | `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
 | `blank` | black | ignored |

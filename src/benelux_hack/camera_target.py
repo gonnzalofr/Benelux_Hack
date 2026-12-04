@@ -27,6 +27,10 @@ Method (all on the glass plane z = 0 of the screen frame, see docs/CAMERAS.md):
 
 The trial's own `target` and `angle` are never used here (only by the evaluation, for scoring).
 
+The PLAIN page (no picture: a white ring on black, object "target") has its own ring mode,
+`TargetLocator.locate_ring`; `locate(views, "target")` and the resolver switch to it by themselves.
+See the ring-mode notes above `whiteness`.
+
 The live client (`CameraTargetClient`) only GETs from the camera panel (scripts/camera_view.py,
 which owns the cameras): /api/scene for the poses and /cam/<i>.jpg for the latest frames.
 """
@@ -490,6 +494,9 @@ class TargetResult:
     message: str = ""
     ms: float = 0.0
     debug: dict = field(default_factory=dict)
+    # Ring mode only: fitted outer diameter, and each camera's own ring centre (screen mm).
+    diameter_mm: float | None = None
+    camera_points_mm: list[tuple[float, float] | None] = field(default_factory=list)  # None: blind
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "debug"}
@@ -547,6 +554,8 @@ class TargetLocator:
         return out
 
     def locate(self, views: list[CameraView], name: str, debug: bool = False) -> TargetResult:
+        if name == RING_OBJECT:
+            return self.locate_ring(views, debug=debug)
         t0 = time.perf_counter()
         if name not in SHAPES or name not in self.grab:
             return TargetResult(False, name, message=f"no model for object {name!r}")
@@ -794,20 +803,372 @@ class TargetLocator:
                 self._cache[key] = None
         return self._cache[key]
 
+    # -- ring mode (plain page) ---------------------------------------------------------------
+
+    def locate_ring(self, views: list[CameraView], debug: bool = False) -> TargetResult:
+        """The plain page's white ring: its centre is the tap point (see the ring-mode notes)."""
+        t0 = time.perf_counter()
+        name = RING_OBJECT
+        if not views:
+            return TargetResult(False, name, message="no camera views")
+        if self.refine_outline:
+            views = self.prepare(views)  # cached outline corrections (the black page has none)
+        W, Hs = self.screen_mm
+        ppm = RING_PPM
+        rects = [rectify(v.image, v.H, self.screen_mm, ppm) for v in views]
+        whites = [whiteness(r, ppm) for r in rects]
+        if len(whites) > 1:
+            # AND over the cameras. Each map is widened a little first, so a slightly off pose
+            # does not erase the thin ring (the arm's parallax, tens of mm, is far larger). For
+            # the AND a camera also counts plain bright pixels as white: where the white arm
+            # hides the ring from one camera, the other camera's ring still gets through.
+            a = max(1, int(round(RING_ALIGN_MM * ppm)))
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * a + 1, 2 * a + 1))
+            wide = [cv2.dilate(w, k) for w in whites]
+            combined = np.minimum.reduce(
+                [
+                    np.maximum(w, cv2.dilate(brightness(r), k))
+                    for w, r in zip(wide, rects, strict=True)
+                ]
+            )
+            # ... but at least one camera must see a thin white mark there (where the arm of one
+            # view overlaps the arm or its mirror image in the other, both are only "bright").
+            combined = np.minimum(combined, np.maximum.reduce(wide))
+        else:
+            combined = whites[0]
+        score = ring_score_map(combined, ppm, self._ring_kernels(ppm))
+        cands = ring_candidates(score, ppm)
+
+        def done(ok: bool, msg: str, **kw) -> TargetResult:
+            res = TargetResult(ok=ok, object=name, angle_deg=0.0, message=msg, **kw)
+            res.ms = (time.perf_counter() - t0) * 1000.0
+            res.debug["candidates"] = [(round(x, 2), round(y, 2), round(s, 3)) for x, y, s in cands]
+            res.debug["ppm"] = ppm
+            if debug:
+                res.debug.update(rects=rects, objectness=whites, combined=combined, score=score)
+            return res
+
+        # A ring also gives weaker side peaks around it (the filter's band catches an arc of it):
+        # a peak counts as another ring only if a circle fit from it lands somewhere else.
+        rings: list[tuple[float, float, float]] = []
+        kernels = self._ring_kernels(ppm)
+        for c in cands:
+            fit = fit_ring(combined, ppm, c[:2])
+            if fit is None:
+                continue
+            if rings and (
+                fit[4] < RING_MIN_PURITY
+                or ring_score_at(combined, ppm, kernels, fit[:2]) < RING_MIN_SCORE
+                or abs(2 * fit[2] + RING_STROKE_MM - RING_OUTER_MM)
+                > RING_DIAMETER_TOL * RING_OUTER_MM
+            ):
+                continue  # a side peak whose own fit is no ring
+            if all(math.dist(fit[:2], q[:2]) > RING_OUTER_MM / 2 for q in rings):
+                rings.append((fit[0], fit[1], c[2]))
+        cands = rings
+        if not cands:
+            return done(False, "no white ring on the screen")
+        if len(cands) > 1:
+            where = ", ".join(f"({x:.0f}, {y:.0f}) mm" for x, y, _ in cands[:4])
+            return done(False, f"{len(cands)} ring-like marks ({where}): ambiguous")
+        sx, sy, best = cands[0]
+
+        # Each camera fits its own ring, only where the cameras agree there is something on the
+        # glass (so the arm, white in one view, does not pull that camera's fit).
+        r = max(1, int(round(RING_SUPPORT_MM * ppm)))
+        support = cv2.dilate(
+            (combined > 0.3).astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)),
+        ).astype(np.float32)
+        fits = [fit_ring(w * support, ppm, (sx, sy)) for w in whites]
+        cam_pts = [(f[0], f[1]) if f is not None else None for f in fits]
+        good = [f for f in fits if f is not None]
+        blind = [
+            v.name or str(i) for i, (v, f) in enumerate(zip(views, fits, strict=True)) if f is None
+        ]
+        if not good:
+            return done(
+                False,
+                "no camera sees enough of the ring",
+                point_mm=(sx, sy),
+                point_norm=(sx / W, sy / Hs),
+                score=best,
+            )
+        if blind:
+            # The arm hides the ring from a camera: the AND map's ring (its pixels come from the
+            # camera that sees it) is the second opinion instead.
+            joint = fit_ring(combined, ppm, (sx, sy))
+            if joint is None:
+                return done(False, f"camera {', '.join(blind)} cannot see enough of the ring")
+            good = good + [joint]
+        own = [f for f in fits if f is not None]  # the cameras' own fits (not the joint one)
+        cx = float(np.mean([f[0] for f in good]))
+        cy = float(np.mean([f[1] for f in good]))
+        radius = float(np.mean([f[2] for f in good]))
+        diameter = 2.0 * radius + RING_STROKE_MM
+        spread = max(
+            (math.dist(p[:2], q[:2]) for i, p in enumerate(good) for q in good[i + 1 :]),
+            default=0.0,
+        )
+        cover = float(min(f[3] for f in good))
+        purity = float(min(f[4] for f in own))
+        ok, msg = True, ""
+        if purity < RING_MIN_PURITY:
+            ok, msg = False, f"not one clean ring here (only {purity:.0%} of the marks on it)"
+        elif abs(diameter - RING_OUTER_MM) > RING_DIAMETER_TOL * RING_OUTER_MM:
+            ok, msg = False, f"ring diameter {diameter:.1f} mm, expected {RING_OUTER_MM:.0f} mm"
+        elif spread > RING_AGREE_MM:
+            ok, msg = False, f"cameras disagree on the ring centre by {spread:.1f} mm"
+        elif not (0 <= cx <= W and 0 <= cy <= Hs):
+            ok, msg = False, "ring centre off the screen"
+        conf = float(min(best / 0.5, 1.0) * max(0.0, 1.0 - spread / RING_AGREE_MM) * cover)
+        res = done(
+            ok,
+            msg,
+            point_mm=(cx, cy),
+            point_norm=(cx / W, cy / Hs),
+            centre_mm=(cx, cy),
+            score=float(best),
+            iou=cover,
+            camera_scores=[
+                ring_score_at(w, ppm, self._ring_kernels(ppm), (f[0], f[1]))
+                for w, f in zip(whites, good, strict=True)
+            ],
+            confidence=conf,
+            diameter_mm=float(diameter),
+            camera_points_mm=[None if p is None else (float(p[0]), float(p[1])) for p in cam_pts],
+        )
+        res.debug["spread_mm"] = float(spread)
+        res.debug["purity"] = purity
+        if blind:
+            res.debug["blind"] = blind
+        return res
+
+    def _ring_kernels(self, ppm: float):
+        key = ("ring", ppm)
+        if key not in self._cache:
+            self._cache[key] = ring_kernels(ppm)
+        return self._cache[key]
+
+
+# ---------------------------------------------------------------------------------------------
+# Ring mode: the PLAIN page (pure black, one white ring with a fine crosshair, red touch dots).
+#
+# The trial then has object "target", no image, angle 0; the tap point is the ring centre.
+# 1. Whiteness per camera on the rectified glass: the darkest channel (white is bright in ALL
+#    channels, the red dots are not), minus a morphological opening (keeps strokes thinner than
+#    RING_TOPHAT_MM, drops glare and the inside of the arm), times a "not coloured" factor.
+# 2. AND over the cameras (per-pixel min, each map widened by RING_ALIGN_MM for pose error): the
+#    ring is on the glass, the arm and stylus are above it and land elsewhere by parallax.
+# 3. Ring filter: mean whiteness on the ring's band minus the larger of the band just outside it
+#    and the crosshair's open centre (a blob or an edge scores ~0, a line < 0); the crosshair
+#    axes are left out.
+#    Exactly one peak above RING_MIN_SCORE, else refuse.
+# 4. Each camera fits a circle (weighted, trimmed algebraic fit) to its own ring pixels near the
+#    peak, crosshair strips left out; the answer is the mean centre. Refuse if the diameter is
+#    off by > RING_DIAMETER_TOL or the cameras disagree by > RING_AGREE_MM.
+
+RING_OBJECT = "target"
+RING_OUTER_MM = 14.0  # outer diameter of the drawn ring
+RING_STROKE_MM = 1.5
+RING_PPM = 4.0  # rectified px per mm
+RING_DIAMETER_TOL = 0.25
+RING_AGREE_MM = 2.0  # the cameras' own centres may differ this much
+RING_TOPHAT_MM = 5.0  # strokes thinner than this count; the arm (wider) does not
+RING_WHITE_SCALE = 60.0  # grey levels above the noise floor for "fully white"
+RING_MIN_NOISE = 8.0
+RING_MAX_SAT = 0.45  # saturation (max - min) / max above this is a colour, not white
+RING_ALIGN_MM = 0.75
+RING_SUPPORT_MM = 1.5
+RING_AXIS_MM = 1.0  # half-width of the crosshair strips left out
+RING_CENTRE_MM = 0.75  # the crosshair's open centre (3 mm gap) is black out to about here
+RING_MIN_SCORE = 0.2
+RING_MIN_COVER = 0.5  # fraction of the ring's 10-degree sectors a camera must see
+RING_MIN_PURITY = 0.7  # share of the white near the ring that lies on the fitted stroke
+
+
+def whiteness(rect_bgr: np.ndarray, ppm: float) -> np.ndarray:
+    """0..1 per rectified pixel: a thin white mark on the black screen (not red, not glare)."""
+    img = rect_bgr.astype(np.float32)
+    lo = img.min(axis=2)
+    hi = img.max(axis=2)
+    r = max(1, int(round(RING_TOPHAT_MM * ppm / 2)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    top = lo - cv2.morphologyEx(lo, cv2.MORPH_OPEN, k)
+    floor = max(RING_MIN_NOISE, 4.0 * 1.4826 * float(np.median(top)))
+    sat = (hi - lo) / np.maximum(hi, 1.0)
+    colour = np.clip((RING_MAX_SAT - sat) / 0.2, 0.0, 1.0)
+    return (np.clip((top - floor) / RING_WHITE_SCALE, 0.0, 1.0) * colour).astype(np.float32)
+
+
+def brightness(rect_bgr: np.ndarray) -> np.ndarray:
+    """0..1: plainly bright and not coloured (the arm counts too), above the screen's black."""
+    img = rect_bgr.astype(np.float32)
+    lo = img.min(axis=2)
+    hi = img.max(axis=2)
+    lit = hi > 3  # outside the camera image the warp leaves 0
+    black = float(np.median(lo[lit])) if lit.any() else 0.0
+    sat = (hi - lo) / np.maximum(hi, 1.0)
+    colour = np.clip((RING_MAX_SAT - sat) / 0.2, 0.0, 1.0)
+    floor = black + 2 * RING_WHITE_SCALE / 3
+    return (np.clip((lo - floor) / RING_WHITE_SCALE, 0.0, 1.0) * colour).astype(np.float32)
+
+
+def _ring_bands() -> dict[str, tuple[float, float]]:
+    rc = RING_OUTER_MM / 2 - RING_STROKE_MM / 2  # stroke centre line
+    half = RING_STROKE_MM / 2 + RING_ALIGN_MM
+    return {
+        "ring": (rc - half, rc + half),
+        # The open centre of the crosshair is always black (a thin inner ring may be drawn
+        # anywhere between it and the ring, so the space in between is not used).
+        "inner": (0.0, RING_CENTRE_MM),
+        "outer": (rc + half + 0.5, rc + half + 2.0),
+    }
+
+
+def ring_kernels(ppm: float) -> dict[str, np.ndarray]:
+    """Normalised band kernels (ring, inner, outer) without the crosshair axes."""
+    bands = _ring_bands()
+    rmax = max(b[1] for b in bands.values())
+    n = int(math.ceil(rmax * ppm))
+    g = (np.arange(-n, n + 1) / ppm).astype(np.float32)
+    x, y = np.meshgrid(g, g)
+    d = np.hypot(x, y)
+    off_axes = (np.abs(x) > RING_AXIS_MM) & (np.abs(y) > RING_AXIS_MM)
+    out = {}
+    for key, (a, b) in bands.items():
+        m = (d >= a) & (d <= b) & (off_axes if key != "inner" else True)
+        m = m.astype(np.float32)
+        out[key] = m / m.sum()
+    return out
+
+
+def ring_score_map(wmap: np.ndarray, ppm: float, kernels: dict[str, np.ndarray]) -> np.ndarray:
+    f = {k: cv2.filter2D(wmap, -1, v, borderType=cv2.BORDER_CONSTANT) for k, v in kernels.items()}
+    return f["ring"] - np.maximum(f["inner"], f["outer"])
+
+
+def ring_score_at(wmap: np.ndarray, ppm: float, kernels: dict[str, np.ndarray], pt_mm) -> float:
+    """The ring filter at one point (rounded to the nearest pixel), 0 if it leaves the map."""
+    n = kernels["ring"].shape[0] // 2
+    u, v = int(round(pt_mm[0] * ppm - 0.5)), int(round(pt_mm[1] * ppm - 0.5))
+    if u - n < 0 or v - n < 0 or u + n >= wmap.shape[1] or v + n >= wmap.shape[0]:
+        return 0.0
+    patch = wmap[v - n : v + n + 1, u - n : u + n + 1]
+    s = {k: float((patch * k_).sum()) for k, k_ in kernels.items()}
+    return s["ring"] - max(s["inner"], s["outer"])
+
+
+def ring_candidates(score: np.ndarray, ppm: float) -> list[tuple[float, float, float]]:
+    """Ring-filter peaks above RING_MIN_SCORE, at least a ring diameter apart: (x_mm, y_mm, s)."""
+    r = max(1, int(round(RING_OUTER_MM * ppm / 2)))
+    peak = score >= cv2.dilate(
+        score, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    )
+    peak &= score > RING_MIN_SCORE
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(peak.astype(np.uint8), 8)
+    out = []
+    for i in range(1, n):
+        ys, xs = np.nonzero(labels == i)
+        j = int(np.argmax(score[ys, xs]))
+        px, py = _subpixel(score, int(ys[j]), int(xs[j]))
+        out.append(((px + 0.5) / ppm, (py + 0.5) / ppm, float(score[ys[j], xs[j]])))
+    out.sort(key=lambda c: -c[2])
+    merged: list[tuple[float, float, float]] = []
+    for c in out:
+        if all(math.dist(c[:2], m[:2]) > RING_OUTER_MM / 2 for m in merged):
+            merged.append(c)
+    return merged
+
+
+def _fit_circle(x: np.ndarray, y: np.ndarray, w: np.ndarray):
+    """Weighted algebraic (Kasa) circle fit: (cx, cy, r) or None."""
+    x0, y0 = float(np.average(x, weights=w)), float(np.average(y, weights=w))
+    xs, ys = x - x0, y - y0
+    sw = np.sqrt(w)
+    A = np.column_stack([xs, ys, np.ones_like(xs)]) * sw[:, None]
+    b = -(xs**2 + ys**2) * sw
+    sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+    cx, cy = -sol[0] / 2, -sol[1] / 2
+    r2 = cx * cx + cy * cy - sol[2]
+    if not np.isfinite(r2) or r2 <= 0:
+        return None
+    return float(cx + x0), float(cy + y0), float(math.sqrt(r2))
+
+
+def fit_ring(wmap: np.ndarray, ppm: float, seed_mm, iters: int = 4):
+    """Circle fit to the ring's stroke near `seed_mm`: (cx, cy, r mm, sector cover, purity)
+    or None when too little of a ring is there."""
+    rc = RING_OUTER_MM / 2 - RING_STROKE_MM / 2
+    lo_r = rc * (1 - RING_DIAMETER_TOL) - RING_STROKE_MM
+    hi_r = rc * (1 + RING_DIAMETER_TOL) + RING_STROKE_MM
+    n = int(math.ceil((hi_r + 2.0) * ppm))
+    u0, v0 = int(round(seed_mm[0] * ppm)), int(round(seed_mm[1] * ppm))
+    ua, ub = max(0, u0 - n), min(wmap.shape[1], u0 + n + 1)
+    va, vb = max(0, v0 - n), min(wmap.shape[0], v0 + n + 1)
+    patch = wmap[va:vb, ua:ub]
+    if patch.size == 0:
+        return None
+    vv, uu = np.mgrid[va:vb, ua:ub]
+    x = ((uu + 0.5) / ppm).ravel()
+    y = ((vv + 0.5) / ppm).ravel()
+    w = patch.ravel().astype(np.float64)
+    keep = w > 0.05
+    x, y, w = x[keep], y[keep], w[keep]
+    cx, cy, r = float(seed_mm[0]), float(seed_mm[1]), rc
+    band = (lo_r, hi_r)
+    for it in range(iters):
+        d = np.hypot(x - cx, y - cy)
+        sel = (d >= band[0]) & (d <= band[1])
+        sel &= (np.abs(x - cx) > RING_AXIS_MM) & (np.abs(y - cy) > RING_AXIS_MM)
+        if sel.sum() < 12:
+            return None
+        fit = _fit_circle(x[sel], y[sel], w[sel])
+        if fit is None:
+            return None
+        cx, cy, r = fit
+        # After the first pass, only the stroke itself (trims the crosshair, a second ring, junk).
+        half = RING_STROKE_MM / 2 + (1.0 if it == 0 else 0.6)
+        band = (r - half, r + half)
+    d = np.hypot(x - cx, y - cy)
+    off_axes = (np.abs(x - cx) > RING_AXIS_MM) & (np.abs(y - cy) > RING_AXIS_MM)
+    sel = (d >= band[0]) & (d <= band[1])
+    # (from just inside the stroke: a thin inner ring, like the page's at 3.5 mm, is fine)
+    window = (d >= max(lo_r, r - RING_STROKE_MM / 2 - 1.25)) & (d <= hi_r) & off_axes
+    # How much of what is white around here lies on the fitted stroke (one clean circle ~0.9;
+    # arcs of other marks pulled into one fit score much lower).
+    purity = float(w[sel & off_axes].sum() / max(w[window].sum(), 1e-9))
+    ang = np.degrees(np.arctan2(y[sel] - cy, x[sel] - cx)) % 360.0
+    hist = np.bincount((ang // 10).astype(int) % 36, weights=w[sel], minlength=36)
+    # Sectors on the crosshair axes lose a strip: compare with a modest share of the median.
+    seen = hist > 0.25 * float(np.median(hist[hist > 0])) if (hist > 0).any() else hist > 0
+    cover = float(seen.mean())
+    if cover < RING_MIN_COVER:
+        return None
+    return cx, cy, r, cover, purity
+
 
 def debug_image(result: TargetResult, screen_mm, true_mm=None, locator=None) -> np.ndarray:
     """Rectified views, objectness maps and the fitted silhouette with predicted / true point."""
     rects = result.debug.get("rects", [])
     objs = result.debug.get("objectness", [])
     comb = result.debug.get("combined")
-    ppm = FINE_PPM
+    ppm = result.debug.get("ppm", FINE_PPM)
     tiles = []
     for r, o in zip(rects, objs, strict=False):
         tiles.append(np.hstack([r, cv2.cvtColor((o * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)]))
     if comb is not None:
         cm = cv2.cvtColor((comb * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
         over = rects[-1].copy() if rects else cm.copy()
-        if result.centre_mm is not None and result.angle_deg is not None:
+        if result.object == RING_OBJECT and result.centre_mm is not None:
+            c = (
+                int(round(result.centre_mm[0] * ppm * 4)),
+                int(round(result.centre_mm[1] * ppm * 4)),
+            )
+            rad = int(round(((result.diameter_mm or RING_OUTER_MM) - RING_STROKE_MM) / 2 * ppm * 4))
+            for img in (cm, over):
+                cv2.circle(img, c, rad, (0, 255, 255), 1, cv2.LINE_AA, shift=2)
+        elif result.centre_mm is not None and result.angle_deg is not None:
             mpu = svg_mm_per_unit(screen_mm)
             for pts, fill in SHAPES[result.object]:
                 mm = photo_to_screen_mm(pts, result.centre_mm, result.angle_deg, mpu)
@@ -951,6 +1312,8 @@ class CameraTargetResolver:
 
     The trial's own `target` is never used for aiming; it is kept only to print how far the
     camera point is from it (the app scores the tap against its own target anyway).
+    A trial without a picture (the plain page, object "target") is resolved in ring mode: the
+    tap point is the centre of the white ring.
     It only GETs camera frames: it never asks the app for a new trial or changes the screen.
     Raises CameraTargetMiss when the object is not found within `timeout_s` of re-detecting on
     fresh frames of the same picture: the caller stops the run (no fallback to the app target).
@@ -999,6 +1362,9 @@ class CameraTargetResolver:
         self.last_source = ""
         started = time.monotonic()
         name = getattr(trial, "object", None)
+        # The plain page (object "target", no picture): find the white ring instead.
+        if name == RING_OBJECT or (not getattr(trial, "image", None) and name not in SHAPES):
+            name = RING_OBJECT
         trial_id = getattr(trial, "trial_id", None)
         # Re-resolving the same trial (a retry re-taps the same picture): the last answer is
         # this picture's, not an old one still on screen.
