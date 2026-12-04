@@ -632,6 +632,7 @@ Promise.resolve(out).then(
         env={**os.environ, "PAGE_SCRIPT": page_script, "TEST_SNIPPET": test_snippet},
         capture_output=True,
         text=True,
+        encoding="utf-8",  # Node writes UTF-8; Windows would decode with cp1252 by default
         check=False,
     )
     assert proc.returncode == 0, f"node failed: {proc.stderr}"

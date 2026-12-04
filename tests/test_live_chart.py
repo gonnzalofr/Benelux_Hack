@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import os
@@ -364,6 +365,7 @@ process.stdout.write(JSON.stringify(res));
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"node failed: {proc.stderr}"
@@ -519,3 +521,495 @@ return {
     assert res["afterCancel"] is None
     assert res["protoImgHidden"] is True
     assert res["protoImgSrc"] is None
+
+
+# -- Pause for Bump: /api/pause --------------------------------------------------------------
+
+
+@pytest.fixture
+def pause_server(tap_log):
+    from benelux_hack import bump_pause
+
+    server = load("live_chart").make_server("127.0.0.1", 0, tap_log)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server, bump_pause, bump_pause.default_path(tap_log)  # next to --csv by default
+    server.shutdown()
+    server.server_close()
+
+
+def _pause_call(server, method="GET", body=None, headers=None):
+    port = server.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    sent = {"Host": f"127.0.0.1:{port}"}
+    if body is not None:
+        sent["Content-Type"] = "application/json"
+    sent.update(headers or {})
+    payload = json.dumps(body).encode() if isinstance(body, dict) else body
+    try:
+        conn.request(method, "/api/pause", body=payload, headers=sent)
+        res = conn.getresponse()
+        return res.status, json.loads(res.read() or b"null")
+    finally:
+        conn.close()
+
+
+def test_pause_api_follows_the_bench_and_lets_the_page_pause_and_resume(pause_server):
+    server, bump_pause, path = pause_server
+    status, idle = _pause_call(server)
+    assert (status, idle["state"], idle["control"]) == (200, "idle", True)
+    assert _pause_call(server, "POST", {"action": "pause"})[0] == 409  # no bench running
+    assert not path.exists()
+
+    bump_pause.write_status(path, bump_pause.RUNNING)  # the bench started
+    status, paused = _pause_call(server, "POST", {"action": "pause"})
+    assert (status, paused["state"]) == (200, "pause_requested")
+    bump_pause.write_status(path, bump_pause.PAUSED_SAFE, "stylus at z=-85.0 mm")  # the bench
+    status, safe = _pause_call(server)
+    assert (status, safe["state"], safe["message"]) == (200, "paused_safe", "stylus at z=-85.0 mm")
+    status, resumed = _pause_call(server, "POST", {"action": "resume"})
+    assert (status, resumed["state"]) == (200, "running")
+    assert bump_pause.read_status(path).state == "running"
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "code"),
+    [
+        ({"action": "pause"}, {"Content-Type": "text/plain"}, 415),
+        ({"action": "pause"}, {"Origin": "http://evil.example"}, 403),
+        ({"action": "pause"}, {"Origin": "null"}, 403),
+        # DNS rebinding: evil.example resolving to 127.0.0.1 sends a matching Origin and Host.
+        (
+            {"action": "pause"},
+            {"Host": "evil.example:8050", "Origin": "http://evil.example:8050"},
+            403,
+        ),
+        (b'{"action": "pause", "pad": "' + b"x" * 300 + b'"}', {}, 413),
+        (b"{not json", {}, 400),
+        (b"\xff\xfe", {}, 400),
+        (b"[]", {}, 400),
+        ({"action": "paused_safe"}, {}, 400),  # the page can never claim "safe"
+        ({}, {}, 400),
+    ],
+)
+def test_pause_api_refuses_unsafe_or_malformed_posts(pause_server, body, headers, code):
+    server, bump_pause, path = pause_server
+    bump_pause.write_status(path, bump_pause.RUNNING)
+    if isinstance(body, bytes):
+        headers = {"Content-Type": "application/json", **headers}
+    status, reply = _pause_call(server, "POST", body, headers)
+    assert status == code
+    assert reply["ok"] is False
+    assert bump_pause.read_status(path).state == "running"  # unchanged
+
+
+def test_pause_api_accepts_the_same_origin_page_on_localhost(pause_server):
+    server, bump_pause, path = pause_server
+    bump_pause.write_status(path, bump_pause.RUNNING)
+    port = server.server_address[1]
+    headers = {"Host": f"localhost:{port}", "Origin": f"http://localhost:{port}"}
+    status, reply = _pause_call(server, "POST", {"action": "pause"}, headers)
+    assert (status, reply["state"]) == (200, "pause_requested")
+
+
+def test_pause_api_needs_content_length_and_reports_a_bad_file(pause_server):
+    server, _, path = pause_server
+    port = server.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/api/pause", skip_host=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        assert conn.getresponse().status == 411
+    finally:
+        conn.close()
+    headers = {"Content-Type": "application/json", "Content-Length": "²"}  # isdigit() only
+    assert _pause_call(server, "POST", b"{}", headers)[0] == 411
+    path.write_bytes(b"garbage")
+    status, reply = _pause_call(server)
+    assert status == 409
+    assert "unreadable" in reply["message"]
+
+
+def test_pause_api_control_is_for_loopback_clients_only():
+    chart = load("live_chart")
+    assert chart._is_loopback("127.0.0.1")
+    assert chart._is_loopback("::1")
+    assert not chart._is_loopback("192.168.1.20")
+    assert not chart._is_loopback("not-an-ip")
+
+
+def test_pause_button_shows_the_benchs_state_and_hides_without_a_bench():
+    snippet = r"""
+const btn = __els.pauseBtn;
+const out = {};
+showPause(null);
+out.none = btn.hidden;
+showPause({ state: "idle", control: true });
+out.idle = btn.hidden;
+for (const state of ["running", "pause_requested", "paused_safe", "paused_unverified"]) {
+  showPause({ state, control: true, message: "m" });
+  out[state] = { hidden: btn.hidden, text: btn.textContent, cls: btn.className,
+    disabled: btn.disabled };
+}
+showPause({ state: "running", control: false });
+out.remote = { disabled: btn.disabled, title: btn.title };
+out.pauseUrl = PAUSE_URL;
+return out;
+"""
+    res = _run_chart_js("", snippet)
+    assert res["none"] is True
+    assert res["idle"] is True  # no bench running: no button
+    assert res["running"] == {
+        "hidden": False,
+        "text": "Pause for Bump",
+        "cls": "pause-btn",
+        "disabled": False,
+    }
+    assert res["pause_requested"]["text"] == "Pausing after current tap…"
+    assert res["pause_requested"]["cls"] == "pause-btn pausing"
+    assert res["paused_safe"]["text"] == "PAUSED AT HOVER — SAFE TO MOVE IPAD — Click to Resume"
+    assert res["paused_safe"]["cls"] == "pause-btn safe"
+    assert "NOT VERIFIED SAFE" in res["paused_unverified"]["text"]
+    assert res["paused_unverified"]["cls"] == "pause-btn unverified"
+    assert res["remote"]["disabled"] is True
+    assert "laptop running the chart" in res["remote"]["title"]
+    assert res["pauseUrl"] == "api/pause"
+
+
+def test_pause_button_is_off_on_a_static_copy_of_the_chart():
+    res = _run_chart_js("?csv=https://example.org/trials.csv", "return { url: PAUSE_URL };")
+    assert res["url"] is None
+
+
+def test_pause_button_clears_safe_banner_immediately_and_discards_stale_polls():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (SCRIPTS.parent / "chart" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert match, "no inline <script> found in chart/index.html"
+    chart_script = match.group(1)
+
+    runner = r"""
+const vm = require("vm");
+const makeEl = () => ({
+  hidden: false, disabled: false, textContent: "", className: "", title: "", style: {},
+  firstChild: { textContent: "" },
+  children: [],
+  listeners: {},
+  clientWidth: 800, clientHeight: 400, width: 800, height: 400,
+  offsetWidth: 120, offsetHeight: 40,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 400 }),
+  classList: { remove() {}, add() {} },
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+  append(...kids) { this.children.push(...kids); },
+  replaceChildren(...kids) { this.children = kids; },
+  getAttribute: () => null,
+  getContext: () => ({
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fillText() {}, setLineDash() {}, arc() {}, fill() {}, save() {}, restore() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }),
+});
+const els = {};
+let customFetch = null;
+const ctx = vm.createContext({
+  window: { devicePixelRatio: 1, addEventListener() {} },
+  document: {
+    documentElement: {},
+    getElementById: (id) => (els[id] ||= makeEl()),
+    createElement: makeEl,
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  location: { search: "", hostname: "127.0.0.1" },
+  URLSearchParams,
+  fetch: (url, opts) => {
+    if (customFetch) return customFetch(url, opts);
+    return Promise.resolve({ ok: false, status: 404, json: async () => null });
+  },
+  setTimeout: () => 0,
+  clearTimeout: () => 0,
+  AbortController,
+  Number, Math, Set, Map, Date, Object, Array, JSON, Error, Promise,
+  __els: els,
+  __setFetch: (fn) => { customFetch = fn; },
+});
+vm.runInContext(process.env.CHART_SCRIPT, ctx);
+
+const scenario = vm.runInContext(`(async () => {
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const defer = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const jsonRes = (body, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body });
+
+  const calls = [];
+  __setFetch((url, opts = {}) => {
+    const d = defer();
+    calls.push({ url, method: opts.method || "GET", body: opts.body || null, ...d });
+    return d.promise;
+  });
+
+  const btn = __els.pauseBtn;
+  const click = () => {
+    const fns = btn.listeners.click || [];
+    return Promise.all(fns.map((fn) => fn()));
+  };
+  const snap = () => ({
+    state: pauseState, cls: btn.className, text: btn.textContent,
+    disabled: btn.disabled, hidden: btn.hidden,
+  });
+
+  // Start in paused_safe.
+  showPause({ state: "paused_safe", control: true, message: "at hover" });
+
+  // 1) Poll A starts BEFORE Resume.
+  const pollBefore = pollPause();
+  const getBefore = calls.at(-1);
+
+  // 2) Click Resume: safe banner must clear IMMEDIATELY, before POST resolves; button disabled.
+  const resumeReq = click();
+  const postResume = calls.at(-1);
+  const duringResume = snap();
+
+  // 3) Extra click while Resume is pending must be ignored (only 1 POST in flight).
+  await click();
+  const postCountWhilePending = calls.filter((c) => c.method === "POST").length;
+
+  // 4) Poll B starts DURING Resume and finishes WHILE Resume is still pending -> must be discarded.
+  const pollDuringFast = pollPause();
+  const getDuringFast = calls.at(-1);
+  getDuringFast.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await pollDuringFast;
+  const afterPollDuringFast = snap();
+
+  // 5) Poll C starts DURING Resume and finishes AFTER Resume settles -> must be discarded.
+  const pollDuringSlow = pollPause();
+  const getDuringSlow = calls.at(-1);
+
+  // Resume POST settles with running.
+  postResume.resolve(jsonRes({ state: "running", control: true }));
+  await resumeReq;
+  const afterResumeSettled = snap();
+
+  // Resolve both stale polls (started before or during Resume) with paused_safe.
+  getBefore.resolve(jsonRes({ state: "paused_safe", control: true }));
+  getDuringSlow.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await Promise.all([pollBefore, pollDuringSlow]);
+  const afterStalePollsOnResume = snap();
+
+  // 6) Poll D starts AFTER Resume settles -> must be applied.
+  const pollAfterResume = pollPause();
+  const getAfterResume = calls.at(-1);
+  getAfterResume.resolve(jsonRes({ state: "running", control: true, message: "fresh" }));
+  await pollAfterResume;
+  const afterFreshPoll = { ...snap(), title: btn.title };
+
+  // 7) Same rules for Pause: stale poll started before or during Pause must be discarded.
+  const pollBeforePause = pollPause();
+  const getBeforePause = calls.at(-1);
+  const pauseReq = click();
+  const postPause = calls.at(-1);
+  const duringPause = snap();
+
+  // Click while Pause is pending is ignored.
+  await click();
+  const postCountDuringPause = calls.filter((c) => c.method === "POST").length;
+
+  const pollDuringPauseFast = pollPause();
+  const getDuringPauseFast = calls.at(-1);
+  getDuringPauseFast.resolve(
+    jsonRes({ state: "running", control: true, message: "stale-fast-pause-poll" }),
+  );
+  await pollDuringPauseFast;
+  const afterPollDuringPauseFast = { ...snap(), title: btn.title };
+
+  const pollDuringPauseSlow = pollPause();
+  const getDuringPauseSlow = calls.at(-1);
+
+  postPause.resolve(jsonRes({ state: "pause_requested", control: true }));
+  await pauseReq;
+  const afterPauseSettled = snap();
+
+  getBeforePause.resolve(jsonRes({ state: "running", control: true }));
+  getDuringPauseSlow.resolve(jsonRes({ state: "running", control: true }));
+  await Promise.all([pollBeforePause, pollDuringPauseSlow]);
+  const afterStalePollsOnPause = snap();
+
+  // Poll after Pause settles IS applied.
+  const pollAfterPause = pollPause();
+  const getAfterPause = calls.at(-1);
+  getAfterPause.resolve(jsonRes({ state: "paused_safe", control: true, message: "at hover" }));
+  await pollAfterPause;
+  const afterFreshPollPause = snap();
+
+  // 8) Poll started before Resume that resolves WHILE Resume is still pending -> discarded.
+  const pollPrePending = pollPause();
+  const getPrePending = calls.at(-1);
+  const resumeReq2 = click();
+  const postResume2 = calls.at(-1);
+  getPrePending.resolve(jsonRes({ state: "paused_safe", control: true }));
+  await pollPrePending;
+  const afterPrePendingResolved = snap();
+  postResume2.resolve(jsonRes({ state: "running", control: true }));
+  await resumeReq2;
+
+  // 9) Timed-out Resume (no reply) must NOT let a later paused_safe poll restore SAFE banner
+  //    until the server confirms running/idle/new pause request or a retry succeeds.
+  showPause({ state: "paused_safe", control: true, message: "at hover" });
+  const timedOutResume = click();
+  const postTimedOut = calls.at(-1);
+  postTimedOut.reject(new Error("AbortError"));
+  await timedOutResume;
+  const afterResumeTimeout = snap();
+
+  const pollStillPaused = pollPause();
+  calls.at(-1).resolve(
+    jsonRes({ state: "paused_safe", control: true, message: "not yet written" }),
+  );
+  await pollStillPaused;
+  const afterPausedPollPostTimeout = snap();
+
+  // A transient poll failure must not clear resumeUncertain either.
+  const pollFail = pollPause();
+  calls.at(-1).reject(new Error("network"));
+  await pollFail;
+  const pollPausedAgain = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "paused_safe", control: true, message: "still writing" }));
+  await pollPausedAgain;
+  const afterPausedPollAfterNetErr = snap();
+
+  // Once the server finally reports running, resumeUncertain clears and Pause is shown again.
+  const pollNowRunning = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "running", control: true }));
+  await pollNowRunning;
+  const afterRunningConfirmed = snap();
+
+  // Subsequent paused_safe (from a fresh pause) can show SAFE TO MOVE IPAD again.
+  const pollFreshSafe = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "paused_safe", control: true, message: "new pause" }));
+  await pollFreshSafe;
+  const afterFreshSafeAfterRecovery = snap();
+
+  // Clicking the unconfirmed button retries Resume and clears uncertainty on 200 OK.
+  const timedOutResume2 = click();
+  calls.at(-1).reject(new Error("AbortError"));
+  await timedOutResume2;
+  const retryResume = click();
+  const postRetryResume = calls.at(-1);
+  postRetryResume.resolve(jsonRes({ state: "running", control: true }));
+  await retryResume;
+  const afterRetryResume = snap();
+  await flush();
+
+  return {
+    postResumeBody: JSON.parse(postResume.body),
+    postPauseBody: JSON.parse(postPause.body),
+    postRetryResumeBody: JSON.parse(postRetryResume.body),
+    duringResume,
+    postCountWhilePending,
+    afterPollDuringFast,
+    afterResumeSettled,
+    afterStalePollsOnResume,
+    afterFreshPoll,
+    duringPause,
+    postCountDuringPause,
+    afterPollDuringPauseFast,
+    afterPauseSettled,
+    afterStalePollsOnPause,
+    afterFreshPollPause,
+    afterPrePendingResolved,
+    afterResumeTimeout,
+    afterPausedPollPostTimeout,
+    afterPausedPollAfterNetErr,
+    afterRunningConfirmed,
+    afterFreshSafeAfterRecovery,
+    afterRetryResume,
+  };
+})()`, ctx);
+
+scenario.then((res) => {
+  process.stdout.write(JSON.stringify(res));
+}).catch((err) => {
+  process.stderr.write(String(err && err.stack || err));
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "CHART_SCRIPT": chart_script},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    # Resume clears the safe banner immediately and disables the button while pending.
+    assert res["postResumeBody"] == {"action": "resume"}
+    assert res["duringResume"]["state"] != "paused_safe"
+    assert "safe" not in res["duringResume"]["cls"]
+    assert "SAFE TO MOVE IPAD" not in res["duringResume"]["text"]
+    assert res["duringResume"]["disabled"] is True
+    assert res["postCountWhilePending"] == 1
+
+    # Poll starting and completing during pending Resume cannot restore the safe banner.
+    assert res["afterPollDuringFast"]["state"] != "paused_safe"
+    assert "safe" not in res["afterPollDuringFast"]["cls"]
+    assert res["afterPollDuringFast"]["disabled"] is True
+
+    # Resume settles to running; stale polls started before or during Resume are discarded.
+    assert res["afterResumeSettled"]["state"] == "running"
+    assert res["afterResumeSettled"]["disabled"] is False
+    assert res["afterStalePollsOnResume"]["state"] == "running"
+    assert "safe" not in res["afterStalePollsOnResume"]["cls"]
+    assert res["afterStalePollsOnResume"]["text"] == "Pause for Bump"
+
+    # Poll starting after Resume settles IS applied.
+    assert res["afterFreshPoll"]["state"] == "running"
+    assert "(fresh)" in res["afterFreshPoll"]["title"]
+
+    # Pause enforces single-flight, disabled button, and discards stale polls.
+    assert res["postPauseBody"] == {"action": "pause"}
+    assert res["duringPause"]["disabled"] is True
+    assert res["postCountDuringPause"] == 2
+    assert "stale-fast-pause-poll" not in res["afterPollDuringPauseFast"]["title"]
+    assert res["afterPollDuringPauseFast"]["disabled"] is True
+    assert res["afterPauseSettled"]["state"] == "pause_requested"
+    assert res["afterPauseSettled"]["disabled"] is False
+    assert res["afterStalePollsOnPause"]["state"] == "pause_requested"
+    assert res["afterFreshPollPause"]["state"] == "paused_safe"
+
+    # Poll started before Resume resolving while Resume is pending cannot restore safe banner.
+    assert res["afterPrePendingResolved"]["state"] != "paused_safe"
+    assert "safe" not in res["afterPrePendingResolved"]["cls"]
+    assert res["afterPrePendingResolved"]["disabled"] is True
+
+    # Timed-out Resume keeps non-safe banner across paused_safe polls & transient network errors.
+    for snap in (
+        res["afterResumeTimeout"],
+        res["afterPausedPollPostTimeout"],
+        res["afterPausedPollAfterNetErr"],
+    ):
+        assert snap["state"] == "resuming"
+        assert "safe" not in snap["cls"]
+        assert "SAFE TO MOVE IPAD" not in snap["text"]
+        assert "DO NOT TOUCH" in snap["text"]
+        assert snap["disabled"] is False
+
+    # Once server reports running, Resume uncertainty clears and normal Pause/Safe cycle resumes.
+    assert res["afterRunningConfirmed"]["state"] == "running"
+    assert res["afterRunningConfirmed"]["text"] == "Pause for Bump"
+    assert res["afterFreshSafeAfterRecovery"]["state"] == "paused_safe"
+    assert "SAFE TO MOVE IPAD" in res["afterFreshSafeAfterRecovery"]["text"]
+
+    # Clicking the unconfirmed button retries Resume and restores running state on 200 OK.
+    assert res["postRetryResumeBody"] == {"action": "resume"}
+    assert res["afterRetryResume"]["state"] == "running"
+    assert res["afterRetryResume"]["text"] == "Pause for Bump"

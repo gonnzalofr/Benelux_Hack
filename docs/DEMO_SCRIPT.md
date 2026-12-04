@@ -9,20 +9,8 @@ and the Build-in-Public posts. The setup details behind each step are in
 or is called a simulation number out loud. Today the only numbers we have are simulation numbers
 from an error model we chose ([REVIEW_OF_APPROACH.md](REVIEW_OF_APPROACH.md)).
 
-## Check first: what is merged
-
-Some steps use work that was still in open branches on Thursday evening. Before 08:30, run
-`git pull` and check this table. If a row is not merged, use its fallback.
-
-| Step uses | Branch / PR | If it is not merged |
-|---|---|---|
-| `scripts/demo_preflight.py` | `danitrrga/demo-preflight-polish` | `python scripts/doctor.py`, then `python scripts/dobot_check.py` (reads the pose; nothing moves) |
-| iPad red-dot centre mode | `danitrrga/ipad-centre-dot` | Guide the stylus over the middle of the glass by eye |
-| `tablet_probe.py --save-anchor` / `--anchor-file`, `DOBOT_Z_MIN` | `danitrrga/tablet-probe-anchor-zmin` | `tablet_probe.py --start-z <z>` probes around `(220, 0)`; only safe if the iPad sits there and the glass is above `-80` mm |
-| `run_tap_bench.py --vlm`, `--tap-retries`, `--level-file` | `danitrrga/demo-vlm-resilience` | Leave those flags out: no VLM, no retry, flat tablet height from `.env` |
-
-(`NeuralCorrector`, PR #52, is already merged on `main` as a simulation ablation; still skip it in
-the pitch unless overnight GPU training produced a real benchmark.)
+Everything below is on `main`: run `git pull` before 08:30. `NeuralCorrector` (PR #52) is a
+simulation ablation; skip it in the pitch unless overnight GPU training produced a real benchmark.
 
 ## Bringup runbook, 08:30–12:30
 
@@ -42,7 +30,7 @@ back of the Dobot's base** whenever a command has `--yes`. Ctrl+C halts and lift
 ### 1. Preflight, homing, app, chart (08:30)
 
 ```powershell
-python scripts/demo_preflight.py                 # read-only checks (fallback: see table above)
+python scripts/demo_preflight.py                 # read-only checks; nothing moves
 python scripts/dobot_check.py --home --yes       # iPad out of the way: homing sweeps the arm
 python app/server.py                             # terminal 1, leave running
 python scripts/live_chart.py --open              # terminal 2, http://127.0.0.1:8050/
@@ -87,9 +75,9 @@ Use a phone hotspot if `WLAN-PUB` drops. `python scripts/ipad_screen.py` prints 
 python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --yes
 ```
 
-Once `danitrrga/demo-vlm-resilience` is merged, add `--level-file results/tablet_level.json
---tap-retries 1` (tilted glass plane, one retry on a missed touch). Use `affine`, not the CLI's
-default `map`: 40 taps barely fill the residual map.
+Add `--level-file results/tablet_level.json` if step 2 saved one (tilted glass plane) and
+`--tap-retries 1` for one retry on a missed touch. Use `affine`, not the CLI's default `map`: 40
+taps barely fill the residual map.
 
 Fit the real touch noise and the bump threshold from that run:
 
@@ -115,17 +103,33 @@ python scripts/run_tap_bench.py --tapper dobot --trials 200 --calibrate --correc
 
 - Wait for **at least 15 taps** before bumping: the chart marks no bump before tap 10 or within
   10 taps of the last one (`BUMP_GAP = 10`), and the rolling mean needs 5 taps.
-- **The bench never pauses for you.** It starts the next tap `--delay` seconds after the last
-  touch, whether or not a hand is near the iPad. So no hand goes within the arm's reach while the
-  run is going:
-  - The operator keeps one hand on Ctrl+C in the bench terminal and watches the arm.
-  - Just after the stylus lifts, the operator calls "now". The person bumping pushes the iPad's
-    edge **farthest from the arm** with a 30 cm ruler, 3–5 mm, and pulls the ruler back before
-    the 3 s `--delay` ends.
-  - If anything is still near the iPad when the arm starts to move, press Ctrl+C: it halts and
-    lifts the stylus. Run the command again after the area is clear.
-  - Keep the bump under 10 mm: the corrector clamps corrections at 15 mm and ignores touches
-    more than 25 mm off.
+- **Safe Bump Pause.** While the bench runs, the chart on this laptop shows a **Pause for Bump**
+  button in its top bar. The run, its `trials.csv` and the corrector's state carry on across the
+  pause: nothing restarts.
+  1. The operator clicks **Pause for Bump**. It turns yellow, "Pausing after current tap…": the
+     tap in progress finishes and lifts to hover, and no new tap starts.
+  2. Hands stay off until the button turns into the green banner **PAUSED AT HOVER — SAFE TO
+     MOVE IPAD — Click to Resume**. It only turns green after the bench has read the arm's pose
+     (read-only) and found the stylus at or above hover height; the bench terminal prints the
+     same. While paused the bench sends no motion at all.
+  3. The judge pushes the iPad's edge **farthest from the arm** 3–5 mm, by hand or with the
+     ruler, and steps back. Keep the bump under 10 mm: the corrector clamps corrections at 15 mm
+     and ignores touches more than 25 mm off.
+  4. The operator checks that no hand is near the arm, then clicks the banner to resume. The next
+     tap lands off target: a red bump line, then the recovery, on the same live chart.
+  - A red **PAUSED — NOT VERIFIED SAFE — DO NOT TOUCH** banner means the bench could not confirm
+    that the stylus is up (the pose read failed, the stylus sits low, or the arm runs through the
+    Jetson service, which does not report hover height). Do not touch the iPad: press Ctrl+C in
+    the bench terminal (it halts and lifts), check the arm by eye, then move the iPad.
+  - Only the laptop's own browser can pause or resume (`localhost`). A projector or phone that
+    opens the chart over `--host 0.0.0.0` shows the state, with the button greyed out.
+  - Ctrl+C in the bench terminal stops the run at any time, paused or not.
+- **Backup without the button** (`--no-pause-control`, or no chart on this laptop): the bench does
+  not pause, so it starts the next tap `--delay` seconds after the last touch, whether or not a
+  hand is near the iPad. The operator keeps a hand on Ctrl+C and calls "now" just after the stylus
+  lifts; the judge pushes the far edge with a 30 cm ruler and pulls it back before the 3 s
+  `--delay` ends. If anything is still near the iPad when the arm starts to move, press Ctrl+C
+  and run the command again once the area is clear.
 - Pass: red bump line, then the rolling mean back under the green 1 mm line. The flag says after
   how many taps: that is `[REAL_RECOVERY_TAPS]`.
 - If the chart marks bumps nobody made, raise `$J` and the chart's `?bump=` to the same number.
@@ -186,7 +190,7 @@ full screen (F11) on the big screen, iPad and arm in view.
 |---|---|---|
 | 0:00–0:25 **Hook** | "Robots lose accuracy: wear, a knocked mount, heat. Re-calibrating needs an expert and expensive tools. Our Dobot grades and fixes its own accuracy with an ordinary tablet, live." | Point at the arm tapping, then the iPad showing the object and its grab point. |
 | 0:25–0:55 **What the AI does** | "The touchscreen measures each tap's error in millimetres, so no human labels anything. After every tap, an online adaptive corrector, recursive least squares on an affine model, updates the arm's aim. A vision-language model, Qwen2.5-VL-3B on a cloud L4, can predict where to grab each object. We also trained a neural in-context corrector overnight on the GPU and compared it against the classic one: so far that comparison is in simulation only, so the arm runs the classic corrector." | Chart: the error dropping under the green 1 mm line. Skip the Qwen sentence if `--vlm` is off today, and the neural sentence unless overnight GPU training produced a benchmark. |
-| 0:55–1:30 **Live bump** | "Take this ruler and push the far edge of the tablet a few millimetres when I say now. ... The error jumps, the corrector sees it, resets and re-learns. Back under 1 mm in N taps." | Hand the judge the ruler; no hands near the iPad. Operator's hand on Ctrl+C. Say "now" just after the stylus lifts (step 4). Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. |
+| 0:55–1:30 **Live bump** | "I'll pause the arm between taps. ... It's parked at hover and says it's safe: push the far edge of the tablet a few millimetres. ... Now it carries on, same run. The error jumps, the corrector sees it, resets and re-learns. Back under 1 mm in N taps." | Click **Pause for Bump**; wait for the green **PAUSED AT HOVER — SAFE TO MOVE IPAD** banner before the judge touches the iPad (step 4). Judge steps back, then click the banner to resume. Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. Red banner or no button: step 4's backup. |
 | 1:30–2:00 **Safety, engineering, build in public** | "Every move is checked against a workspace box and a z floor; Ctrl+C halts and lifts; corrections are clamped and stray touches ignored. The arm probes the glass height itself, like a 3D-printer bed level. Every run goes to a public Hugging Face dataset, and we posted the real numbers." | Show the HF dataset page or the post on a phone. |
 
 Words to avoid unless the hardware run proved them: "sub-millimetre", "2–3 taps",
@@ -196,7 +200,7 @@ labelled "sim".
 ### Fallback ladder (go down one rung, keep talking)
 
 1. **One missed touch or arm timeout.** A new run overwrites `results/trials.csv`, so copy the
-   interrupted run first, then rerun the step 4 command (`--tap-retries 1` once merged):
+   interrupted run first, then rerun the step 4 command with `--tap-retries 1`:
    `Copy-Item results\trials.csv results\interrupted_run.csv`. The open chart follows the new run;
    to show the interrupted one, use rung 2's command with `results/interrupted_run.csv`.
 2. **Arm fault or unsafe motion.** Power switch off. Show the morning's real run on a second port

@@ -37,6 +37,18 @@ and shadow. Hovering the chart shows each tap's object too.
 
 - Press F11 in the browser for full screen. The layout scales to any screen size.
 - Start the run a minute before the judges arrive, so the first drop is already on screen.
+- **Pause for Bump.** While `run_tap_bench.py` runs, a button in the top bar pauses it between
+  taps so a judge can move the iPad by hand. It turns yellow ("Pausing after current tap…"), then
+  green ("PAUSED AT HOVER — SAFE TO MOVE IPAD — Click to Resume") only once the bench has read
+  the arm's pose and found the stylus at hover height; red ("NOT VERIFIED SAFE — DO NOT TOUCH")
+  means it could not confirm that, so press Ctrl+C in the bench terminal instead. Resume carries on
+  the same run and chart ([DEMO_SCRIPT.md](DEMO_SCRIPT.md) step 4).
+  - The page calls `GET /api/pause` and `POST /api/pause` `{"action": "pause" | "resume"}`. Both
+    sides use the pause file next to the tap log (`results/.bench_pause.json`), so point `--csv`
+    at the bench's `--out`, or pass the same `--pause-file` to both scripts.
+  - Pause and resume work only from the laptop running the chart (`localhost`, same-origin JSON).
+    Other devices see the state with the button greyed out; a static copy or Space has no button.
+  - `run_tap_bench.py --no-pause-control` ignores the button.
 - When a judge bumps the tablet, point at the red line: the error jumps, then the rolling mean comes
   back under the green 1 mm line, and the flag above it says after how many taps.
 - Hover (or touch) the chart to read any tap's error and the rolling mean at that tap.
