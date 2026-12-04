@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -101,7 +102,8 @@ def test_chart_bump_recovery_phases_viewport_clamp_keyboard_and_a11y():
     assert 'role="status"' in html
     assert 'aria-live="polite"' in html
     assert 'id="plot"' in html and 'tabindex="0"' in html
-    for selector in (".big", ".better", ".count b", ".flag", ".tip"):
+    # The reliability card's tap count is `.total b` (the card's other numbers are the .rel table).
+    for selector in (".big", ".better", ".total b", ".flag", ".tip"):
         block = re.search(rf"{re.escape(selector)}[^{{]*\{{[^}}]*tabular-nums", html)
         assert block, f"{selector} missing font-variant-numeric: tabular-nums"
 
@@ -918,6 +920,10 @@ function runBoardAndClock(displayVal) {
     boardView: { hidden: true },
     clockView: { hidden: true },
     centreView: { hidden: true },
+    // The calm "probe" (calibration) screen's layers, which screen.js also switches.
+    probeView: { hidden: true },
+    calibView: { hidden: true, innerHTML: "" },
+    calibSvg: { innerHTML: "", setAttribute() {} },
     boardImg: { src: "", style: {} },
     boardHint: { textContent: "", style: {}, hidden: false },
     clock: {
@@ -931,7 +937,11 @@ function runBoardAndClock(displayVal) {
   const screenUrls = [];
   let tick = 1000;
   const sandbox = {
-    document: { getElementById: (id) => els[id], addEventListener() {} },
+    document: {
+      getElementById: (id) => els[id],
+      addEventListener() {},
+      querySelectorAll: () => [],
+    },
     window: { devicePixelRatio: 2, addEventListener() {} },
     innerWidth: 0,
     innerHeight: 0,
@@ -1019,8 +1029,9 @@ Promise.all([runBoardAndClock("fullscreen"), runBoardAndClock("browser")]).then(
     res = json.loads(proc.stdout)
 
     # Zero-sized viewport omits w & h instead of sending invalid w=0&h=0.
-    assert "w=" not in res["full"]["zeroViewportUrl"]
-    assert "h=" not in res["full"]["zeroViewportUrl"]
+    zero_query = parse_qs(urlsplit(res["full"]["zeroViewportUrl"]).query)
+    assert "w" not in zero_query
+    assert "h" not in zero_query
     # WCAG AA ink colors on white background (#52525b >= 7:1, #b91c1c >= 6.4:1).
     assert res["full"]["boardColor"] == "#52525b"
     assert res["win"]["boardColor"] == "#b91c1c"

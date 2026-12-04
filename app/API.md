@@ -49,9 +49,11 @@ The trial being shown now. The page adds its screen size in pixels: `GET /api/cu
 (the server needs the screen shape to turn the grab point, see "Rotation" below).
 ```json
 {"trial_id": 3, "object": "mug", "image": "/static/images/mug.svg", "target": {"x": 0.42, "y": 0.61}, "angle": 35.5, "aspect": 1.6, "run_id": "2026-12-03T15:02:11+01:00",
- "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}, "calibration": false}
+ "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}, "style": "objects", "calibration": false}
 ```
-`image` may be `null` (no photo yet): the page then shows the object name instead.
+In the default `plain` style (see "Style" below) it looks like
+`{"trial_id": 4, "object": "target", "image": null, "target": {"x": 0.31, "y": 0.66}, "angle": 0, ..., "scene": {"bg": "black", "light_deg": 0, "light": 0}, "style": "plain", "calibration": false}`.
+In the `objects` style `image` may be `null` (no photo yet): the page then shows the object name instead.
 Before the first `POST /api/next`, `trial_id` is `0` and `target` is `null`. Normal trials return
 `"calibration": false` and no `corner` or `calibration_id`; calibration trials set
 `"calibration": true` and include `corner` and `calibration_id` (see "Calibration mode" below).
@@ -61,15 +63,55 @@ server restarts, so compare `run_id` too: a new `run_id` means a restart (the pa
 robot loop should ignore rows of other runs). Treat it as an opaque string.
 
 ### `POST /api/next`
-Starts a new trial: picks a random object from `app/objects.json` (never repeating the same object
-twice in a row when picking randomly) and returns it in the same shape as `GET /api/current`.
-Optional body `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead
-of a random one (a number of degrees; anything else is HTTP 400). Pass
-`{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration instead of an
-object trial (see "Calibration mode" below).
+Starts a new trial and returns it in the same shape as `GET /api/current`. What it picks depends
+on the **style** (below): in the default `plain` style a random spot for the white ring; in the
+`objects` style a random object from `app/objects.json` (never repeating the same object twice in
+a row when picking randomly). Optional body `{"style": "objects"}` to choose the style for this
+trial only (anything other than `plain` / `objects` is HTTP 400). In the `objects` style also
+`{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead of a random
+one (a number of degrees; anything else is HTTP 400).
+Pass `{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration
+instead of a normal trial (see "Calibration mode" below); calibration trials ignore the style.
+
+### Style: `plain` (default) or `objects`
+Every trial has a `style` field (also in `GET /api/current`, `"plain"` before the first trial):
+
+- **`plain`** (the default): the tap app looks like the calibration (probe) screen. Focus is
+  purely on tapping:
+  - Pure black page (`#000`), no picture, no background texture, no light, **no text** (the
+    status and viewport lines are hidden; the finger-mode / ⚙ corner is invisible, opacity 0, but can
+    still be tapped in the bottom-right corner, or open `/?finger=1`). The html canvas is black too, so nothing outside the viewport shows colour.
+  - The target, in white, centred exactly on `target`: a bold ring of **14 mm outer diameter,
+    1.5 mm thick** (middle of the stroke at r = 6.25 mm = 32.48 CSS px, stroke 7.80 CSS px), a thin
+    inner ring at r = 3.5 mm (18.19 CSS px), and a fine crosshair (0.35 mm = 1.82 CSS px lines)
+    from 1.5 mm to 10 mm from the centre, so the **centre is open (3 mm across)** and the stylus
+    point is the exact ring centre. Bold enough for a webcam ~0.5 m away (~0.7 mm per camera
+    pixel). Sizes use this iPad's real size: 1180 CSS px across 227.06 mm (`CSS_PX_PER_MM` in
+    `index.html`). The camera target finder (`src/benelux_hack/camera_target.py`) looks for the
+    centre of this white ring.
+  - Touches: a solid red dot (`#ff2b2b`, 9 CSS px) where the touch landed, as on the probe screen.
+    The current trial's dot is full red; the dots of the previous 10 trials stay, fading (opacity
+    0.50 down to 0.14); older ones go. A page reload clears them.
+  - The trial: `object` is `"target"`, `image` is `null`, `angle` is `0`, and `scene` is always
+    `{"bg": "black", "light_deg": 0, "light": 0}`. The `object`, `angle`, `bg` and `light`
+    settings and body fields are not used.
+  - Where the target goes: uniformly at random inside a **30 mm border** of the 227.06 x 145.28 mm
+    screen (`PLAIN_INSET_MM`), i.e. `x` from 0.132 to 0.868 and `y` from 0.207 to 0.793, and at
+    least **25 mm** (`PLAIN_MIN_MOVE_MM`) from the previous target so each move is easy to see.
+    That distance is in mm: 227.06 mm across, and the height from the page's reported shape
+    (`aspect`), or 145.28 mm before the page has reported it.
+- **`objects`**: the old look: the object photo turned by a random angle on a random background
+  with a green target ring (everything under "Scene" and "Rotation" below).
+
+Choose it like the other settings: `POST /api/settings {"style": "objects"}` (`null` or `""` sets
+it back to `plain`), `/?style=objects` in the page address, or per trial in the `POST /api/next`
+body. `/?random=1` and the panel's "All random" do not change the style. A page that gets no
+`style` (older server) draws `plain` when `image` is `null`.
+Taps, scoring, `GET /api/taps` and the `taps.csv` columns are the same in both styles.
 
 ### Scene: background and light
-Every trial also has a `scene`, so the arm can be tested on different looks and shadows:
+Every trial also has a `scene`, so the arm can be tested on different looks and shadows (only the
+`objects` style draws it; the `plain` style's scene is always black, no light):
 ```json
 "scene": {"bg": "wood", "light_deg": 120.5, "light": 0.74}
 ```
@@ -87,9 +129,11 @@ message. The target is never moved by the scene: only the look changes.
 ### `GET /api/settings` and `POST /api/settings`: manual or random
 Settings say what every new trial uses. `null` (or `""`) means **random**; a value means **fixed**.
 ```json
-{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0},
- "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."]}
+{"settings": {"object": "mug", "bg": "wood", "light_deg": null, "light": 0.8, "angle": 0, "style": "plain"},
+ "objects": ["mug", "pen", "screw", "spoon", "key"], "backgrounds": ["plain", "white", "..."],
+ "styles": ["plain", "objects"]}
 ```
+`style` is never random: it is `"plain"` (default) or `"objects"` (see "Style" above).
 `POST` changes only the settings it names, e.g. `{"bg": "wood"}`, or `{"bg": null}` to make it
 random again; it answers like `GET`. A bad name or value answers HTTP 400 and changes nothing.
 They live on the server (reset when it restarts) and every `POST /api/next` uses them, so the robot
@@ -152,9 +196,11 @@ The page also ignores touches until the next target.
 `results/calibration.csv` and **not** to `results/taps.csv`, and the reply adds
 `"calibration": true` (see "Calibration mode" below).
 
-**Not in app mode:** while the screen mode (below) is `board`, `latency`, `blank` or `centre`,
-every tap is refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
-and nothing is saved or marked as tapped (the page doesn't send them either).
+**Not in app or probe mode:** while the screen mode (below) is `board`, `latency`, `blank` or
+`centre`, every tap is refused with HTTP 423
+`{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
+and nothing is saved or marked as tapped (the page doesn't send them either). In `probe` mode
+taps are saved exactly as in `app` mode (same trial, same one-tap-per-trial rule, same CSV row).
 
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
@@ -168,33 +214,115 @@ scripts switch what that same page shows, without a reload (so full screen is ke
 
 | mode | the page shows | taps |
 |---|---|---|
-| `app` (default) | the tap app above | sent as trial taps |
+| `app` (default) | the tap app above (by default the `plain` style: white ring on black) | sent as trial taps |
 | `board` | the ChArUco calibration board, pixel-exact (like `scripts/board_server.py`) | ignored; a tap toggles the info line |
 | `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
 | `blank` | black | ignored |
 | `centre` | white canvas with subtle 1 px crosshairs at 50%/50% and a red centre dot (alignment) | ignored |
+| `probe` | pure black, no text; touches drawn as red dots; with "Calibration steps" below also the white calibration targets; it never changes per probe pass | sent as trial taps, like `app` |
+
+**`probe` mode** is for the calibrations: the glass-height probe (`scripts/tablet_probe.py`) and
+the 4-corner screen calibration (`scripts/run_tap_bench.py --calibrate`), where the tablet is
+only a contact sensor. The trials go on underneath as in `app` mode (`POST /api/next` per probe
+pass, one tap per trial, `GET /api/taps`), but the page keeps showing the same screen: no object
+picture, no background change, no green target ring. The scripts switch to it when they start and
+back to `app` when they end (also on an abort or Ctrl+C). If the server or the page on the tablet
+is older and does not know `probe`, the scripts stay on `app`.
+
+### Calibration steps on the probe screen
+
+While a calibration runs, the probe screen shows only its targets, on pure black with no text at
+all: every target of the plan from the start, as thin white concentric rings with a fine
+crosshair (upcoming: faint, ~38% white; active: full white, a little thicker, slowly breathing;
+done: 60% white), and every touch of this calibration as a solid red dot (`#ff2b2b`, 9 CSS px),
+kept until the calibration ends. No numbers, offsets, labels or grid. The scripts send the step
+before each spot; the page draws each touch that lands while a step is shown. It changes only
+then, never per probe pass. Without step info the probe screen is plain black (the page's own red
+touch dots are still drawn and stay until the screen changes).
+
+The calibration is a `calib` object (all positions normalised like everywhere else):
+
+```json
+{"kind": "corners", "step": 2, "steps": 4,
+ "targets": [{"x": 0.042, "y": 0.061}, {"x": 0.958, "y": 0.061},
+             {"x": 0.958, "y": 0.939}, {"x": 0.042, "y": 0.939}],
+ "approx": false, "marker": {"x": 0.958, "y": 0.061},
+ "title": null, "label": null, "hint": null}
+```
+
+- `kind`: `height` or `corners`. `step`: 1 to `steps`; `steps`: 1 to 20 (whole numbers).
+- `targets` (optional, else `null`): the whole plan, exactly one `{x, y}` per step, at most 10.
+- `approx` (optional, default `false`): the targets are only roughly placed (no trusted
+  arm-to-screen map). Kept for scripts and logs; the page shows no text.
+- `marker` (optional): this step's spot; defaults to `targets[step - 1]`, `null` without a plan.
+- `title`, `label`, `hint` (optional): short plain-text notes (at most 60, 60 and 140
+  characters; empty means none). Accepted and returned, but the page currently shows no text.
+- Anything else (unknown field, wrong type, out of range, NaN, a boolean for a number) is
+  HTTP 400 and changes nothing.
+
+Ways to send it (`POST /api/screen`):
+
+- `{"mode": "probe", "calib": {...}}`: switch to the probe screen showing that step. `calib` with
+  any other mode is HTTP 400.
+- `{"calib": {...}}` (no `mode`): only the step changes. `version` stays (no screen switch, nothing
+  to re-confirm); `calib_version` goes up. On any screen other than `probe` it changes nothing and
+  answers `{"ok": true, "ignored": true, "message": "...", ...}`, so arm scripts can always send
+  it. `{"calib": null}` clears it.
+- `{"mode": ...}` alone (any mode, also `probe` again) clears `calib`: a fresh screen.
+
+`GET /api/screen` then has `calib` (or `null`) with two more fields, and `calib_version`:
+
+```json
+{"mode": "probe", "version": 5, "calib_version": 9,
+ "calib": {"kind": "corners", "step": 2, "steps": 4, "targets": [...], "approx": false,
+           "marker": {"x": 0.958, "y": 0.061}, "title": null, "label": null, "hint": null,
+           "mm_per_px": 0.09621,
+           "points": [{"step": 1, "marker": {"x": 0.042, "y": 0.061},
+                       "touch": {"x": 0.045, "y": 0.058}}]}, "...": "..."}
+```
+
+- `points`: the touches of this calibration so far, the latest touch per step, with the spot it
+  was aimed at. A touch saved by `POST /api/tap` while the probe screen shows a step is added for
+  that step (it is still saved in `taps.csv` as usual). The points stay while later steps of the
+  same calibration (same `kind`, `steps` and `targets`) are sent; a step lower than the last one,
+  another plan or any screen switch starts with none.
+- `mm_per_px`: millimetres per **physical** pixel from `TABLET_PPI` (`null` if it is not a valid
+  number); the page only uses it for its optional 10 mm grid, which is off by default.
+- `calib_version` goes up whenever `calib` or its points change; the page redraws the targets then.
+  A page loaded before this existed ignores both fields and shows the plain probe screen.
+
+From Python: `benelux_hack.screen.show_calibration_step("corners", 2, 4, targets=[...])`. It
+never raises (a warning at most, once per server), so a screen problem can never stop the arm.
 
 The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
-The board, clock, blank and centre views live in `app/static/screen.js`, as a layer over the app.
-The 4-corner calibration mode runs inside `app` mode (see "Calibration mode" below) so taps are
-accepted as usual.
+The board, clock, blank, centre and probe views live in `app/static/screen.js`, as a
+layer over the app. The 4-corner calibration mode runs inside `app` mode (see
+"Calibration mode" below) so taps are accepted as usual; `probe` mode records taps the
+same way, so the tap bench runs it under the calm probe screen, which then draws the 4
+corner targets itself (`calib`, below).
 Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`,
-`centre`) or from Python with `benelux_hack.screen.set_screen("board")`.
+`centre`, `probe`) or from Python with `benelux_hack.screen.set_screen("board")`.
 
 ### `GET /api/screen`
 ```json
 {"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
- "modes": ["app", "board", "latency", "blank", "centre"],
- "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
+ "modes": ["app", "board", "latency", "blank", "centre", "probe"],
+ "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820],
+           "touch": false, "at": "..."},
+ "calib": null, "calib_version": 0}
 ```
-The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
+The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H&touch=1`;
 the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
 tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
 view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
-`standalone` or `browser` as in "Full screen" above.
+`standalone` or `browser` as in "Full screen" above. `touch` is `true` when the page says it sends
+touches as trial taps in the mode it shows (`touch=1`: `app` and `probe`), else `false`. A page
+loaded before `probe` mode existed sends no `touch`, so it reads `false`: the probe script uses
+this to tell that the tablet must be reloaded before the probe screen can be trusted.
 
 ### `POST /api/screen`
-Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
+Body `{"mode": "board"}` (the probe screen may also carry `calib`, or `calib` comes alone: see
+"Calibration steps on the probe screen"). Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
 `version` goes up by one on every POST, even for the same mode (e.g. to redraw the board). An
 unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not saved: a server
 restart starts in `app`.

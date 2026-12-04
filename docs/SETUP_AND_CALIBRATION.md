@@ -134,12 +134,13 @@ python scripts/run_tap_bench.py --tapper dobot --trials 5 --calibrate --yes --ou
 ```
 
 It uses the app's 4-corner calibration mode ([app/API.md](../app/API.md), "Calibration mode"): the
-iPad shows a dark screen with one white corner crosshair at a time near the 4 corners of where the
-iPad is believed to be (`bench.real_tablet()`, centred at `(220, 0)` unless `--level-file` gives a
-probed centre: iPad (A16) 11-inch, 2360 x 1640 px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm,
-inset 19 mm from each edge), logs those 4 corner taps to `results/calibration.csv` (keeping
-`results/taps.csv` clean), fits the frame by least squares, remembers the viewport `screen_px` (and
-stops if it changes mid-run), then runs 5 trials. (`--tapper sim` keeps the 10.1" simulated tablet.)
+iPad shows the calm black calibration ("probe") screen with the 4 corner targets as numbered
+white rings near the 4 corners of where the iPad is believed to be (`bench.real_tablet()`,
+centred at `(220, 0)` unless `--level-file` gives a probed centre: iPad (A16) 11-inch, 2360 x 1640
+px at 264 ppi or `TABLET_PPI`, 227.1 x 157.8 mm, inset 30 mm from each edge), logs those 4 corner
+taps to `results/calibration.csv` (keeping `results/taps.csv` clean), fits the frame by least
+squares, remembers the viewport `screen_px` (and stops if it changes mid-run), then runs 5 trials.
+(`--tapper sim` keeps the 10.1" simulated tablet.)
 
 Good: each of the 5 taps is under about 1-2 mm. If not, re-check steps 3-4 (stylus grounding,
 tablet height, full screen, finger mode off). To hand-test calibration without the arm, open

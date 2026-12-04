@@ -595,3 +595,63 @@ def test_tablet_frame_save_overwrites_retries_permission_error_and_cleans_up_tmp
         second.save(target)
     assert TabletFrame.load(target) == first
     assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]
+
+
+def test_trial_log_appends_timing_columns_after_the_plan_columns(tmp_path):
+    from benelux_hack import bench as bench_mod
+
+    path = tmp_path / "trials.csv"
+    assert LOG_COLUMNS[: len(bench_mod.BASE_LOG_COLUMNS)] == bench_mod.BASE_LOG_COLUMNS
+    assert bench_mod.BASE_LOG_COLUMNS[-1] == "time"  # the old columns, unchanged and first
+    with TrialLog(path) as log:
+        log.write(1, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0))  # no timing: all empty but cycle
+        assert log.last_timing == {}
+        timing = {"next": 0.05, "arm": 4.0, "press": float("nan"), "touch": -1.0, "bogus": 3}
+        log.write(2, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0), timing=timing)
+        assert log.last_timing["arm"] == 4.0 and "press" not in log.last_timing
+        log.write(3, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0), timing={"next": "x"})  # never raises
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    assert all(len(r) == len(LOG_COLUMNS) for r in rows)  # every row has every column
+    assert [rows[0][c] for c in bench_mod.TIMING_COLUMNS] == [""] * len(bench_mod.TIMING_COLUMNS)
+    assert rows[1]["t_next_s"] == "0.050" and rows[1]["t_arm_s"] == "4.000"
+    assert rows[1]["t_press_s"] == rows[1]["t_touch_s"] == ""  # NaN and negative are dropped
+    assert float(rows[1]["t_cycle_s"]) >= 0.0 and rows[2]["t_next_s"] == ""
+
+
+def test_run_trial_hands_the_timing_to_the_log_and_old_logs_still_work(tmp_path):
+    from benelux_hack import bench as bench_mod
+
+    timing: dict[str, float] = {}
+
+    def tap(command):
+        timing["arm"] = 1.25  # filled during the tap, read when the row is written
+        return command
+
+    path = tmp_path / "trials.csv"
+    with TrialLog(path) as log:
+        run_trial(1, (10.0, 0.0), NoCorrection(), tap, log, timing=timing)
+    assert next(csv.DictReader(path.open(encoding="utf-8")))["t_arm_s"] == "1.250"
+
+    class OldLog:  # a duck-typed log without the timing parameter
+        def write(self, trial_id, target, command, touch):
+            return 0.5
+
+    assert run_trial(2, (10.0, 0.0), NoCorrection(), tap, OldLog()) == 0.5
+    line = bench_mod.timing_summary([{"arm": 1.0, "next": 0.1}, {"arm": 3.0}])
+    assert "arm 2.00" in line and "next 0.10" in line and "2 trials" in line
+    assert "unavailable" in bench_mod.timing_summary(None)  # type: ignore[arg-type]
+
+
+def test_run_trial_scores_against_truth_but_aims_at_target():
+    """Camera targets: the arm aims at the camera point, the log scores the app's own target."""
+    from benelux_hack.bench import MeanOffsetCorrector, run_trial
+
+    aimed: list = []
+
+    def tap(command):
+        aimed.append(command)
+        return command  # a perfect arm lands exactly where it was sent
+
+    error = run_trial(1, (10.0, 0.0), MeanOffsetCorrector(), tap, truth=(13.0, 4.0))
+    assert aimed == [(10.0, 0.0)]  # aimed at the camera point
+    assert error == 5.0  # scored against the app's target: the 3-4-5 camera error shows

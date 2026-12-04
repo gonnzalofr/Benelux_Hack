@@ -40,11 +40,13 @@ from benelux_hack.bench import (  # noqa: E402
     TabletFrame,
     TrialLog,
     real_tablet,
+    timing_summary,
 )
 from benelux_hack.bench_app import (  # noqa: E402
     DEFAULT_RETRY_DELAY_S,
     AppClient,
     AppError,
+    DobotRetryGate,
     SimTapper,
     Tapper,
     TouchTimeout,
@@ -62,6 +64,7 @@ from benelux_hack.bump_pause import (  # noqa: E402
 )
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
 from benelux_hack.preflight import validate_http_url  # noqa: E402
+from benelux_hack.screen import show_probe_screen, try_set_screen  # noqa: E402
 from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
 )
@@ -69,6 +72,27 @@ from benelux_hack.vlm_grab import (  # noqa: E402
     VLMError,
     VLMGrabClient,
 )
+
+try:  # the camera target finder needs OpenCV; without it only --camera-targets is unavailable
+    from benelux_hack.camera_target import (
+        DEFAULT_CAMERA_VIEW_URL,
+        CameraTargetClient,
+        CameraTargetMiss,
+        CameraTargetResolver,
+    )
+
+    CAMERA_IMPORT_ERROR: ImportError | None = None
+except ImportError as _error:  # e.g. CI, which installs no opencv-python
+    CAMERA_IMPORT_ERROR = _error
+    DEFAULT_CAMERA_VIEW_URL = "http://127.0.0.1:8092"
+    CameraTargetClient = None
+
+    class CameraTargetMiss(RuntimeError):  # noqa: N818 (same name as the real one)
+        """Stand-in: never raised without OpenCV."""
+
+    class CameraTargetResolver:
+        """Stand-in: never created without OpenCV, so isinstance() checks are simply False."""
+
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
@@ -114,6 +138,56 @@ class DobotTapper:
     def recover(self):
         """`arm.recover` on the local arm (halt, settle, lift); None on the Jetson service."""
         return getattr(self.arm, "recover", None)
+
+
+PENCIL_CHECK_TIMEOUT_S = 8.0  # the tap has finished by then; a live touch arrives in < 1 s
+PENCIL_CHECK_TAPS = 2  # the first may only wake a sleeping Apple Pencil
+
+
+class PencilCheckFailed(RuntimeError):
+    """The check tap at the screen centre produced no touch: the stylus is not registering."""
+
+
+def pencil_check(
+    client: AppClient,
+    tapper: Tapper,
+    frame: TabletFrame,
+    timeout: float = PENCIL_CHECK_TIMEOUT_S,
+) -> None:
+    """One tap at the screen centre, on its own app trial, before any calibration or trial.
+
+    A flat or unpaired Apple Pencil taps the glass without the iPad feeling it, which otherwise
+    shows up only as a 30 s timeout on the first corner, after the run has started. The centre is
+    the point the height probe measured, so a miss here is the stylus, not the height or reach.
+    The trial is not logged and does not feed the corrector. A second tap stays on the SAME
+    trial (the picture only changes after a registered tap), unless a late touch already came in.
+    """
+    from benelux_hack.bench_app import registered_touch, tap_and_read
+
+    w, h = frame.size_px
+    centre_mm = frame.to_mm((w / 2, h / 2))
+    trial = client.next_trial()
+    for attempt in range(1, PENCIL_CHECK_TAPS + 1):
+        try:
+            if attempt > 1 and registered_touch(client, trial) is not None:
+                print("Pencil check: the first tap's touch arrived late; it registered.")
+                return
+            tap_and_read(client, tapper, trial, centre_mm, timeout)
+        except TouchTimeout as error:
+            if attempt < PENCIL_CHECK_TAPS:
+                # An idle Apple Pencil sleeps, and the touch that wakes it can be lost (seen on
+                # the bench: every first tap after a long idle missed, the next ones landed).
+                print("Pencil check: no touch on the first tap (pencil asleep?); tapping again.")
+                continue
+            raise PencilCheckFailed(
+                f"pencil check: the arm tapped the screen centre {centre_mm[0]:.1f}, "
+                f"{centre_mm[1]:.1f} mm {PENCIL_CHECK_TAPS} times and the iPad felt nothing "
+                f"({timeout:g} s each). Is the Apple Pencil charged and paired (battery widget; "
+                "plug it into the iPad's USB-C port to re-pair)? Is the page open full screen? "
+                "(--no-pencil-check skips this tap.)"
+            ) from error
+        print(f"Pencil check: the centre tap registered (tap {attempt}).")
+        return
 
 
 def frame_guess(
@@ -244,58 +318,36 @@ def _run_trial_with_retries(
     recover,
     on_retry,
     before_retry,
+    dobot_retry_gate: DobotRetryGate | None = None,
+    detect_delay_s: float = 0.0,
+    detect_jitter_s: float = 0.0,
     expected_screen_px: tuple[float, float] | None = None,
 ) -> tuple:
-    """Run one trial with retries, calling `before_retry()` after any recovery motion completes."""
-    if before_retry is None or max_retries == 0:
-        return run_app_trial_with_retries(
-            client,
-            frame,
-            corrector,
-            tapper,
-            log,
-            timeout,
-            max_retries=max_retries,
-            retry_delay_s=retry_delay_s,
-            target_resolver=target_resolver,
-            recover=recover,
-            on_retry=on_retry,
-            expected_screen_px=expected_screen_px,
-        )
-    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
-    if isinstance(retry_delay_s, bool) or not math.isfinite(retry_delay_s) or retry_delay_s < 0.0:
-        raise ValueError(f"retry_delay_s must be a finite number >= 0, got {retry_delay_s!r}")
+    """Run one trial with retries, calling `before_retry()` after any recovery motion completes.
 
-    attempt = 0
-    while True:
-        try:
-            trial, error, _ = run_app_trial_with_retries(
-                client,
-                frame,
-                corrector,
-                tapper,
-                log,
-                timeout,
-                max_retries=0,
-                retry_delay_s=0.0,
-                target_resolver=target_resolver,
-                expected_screen_px=expected_screen_px,
-            )
-            return trial, error, attempt
-        except WorkspaceError:
-            raise
-        except (TouchTimeout, DobotError) as error:
-            if attempt >= max_retries or (isinstance(error, DobotError) and recover is None):
-                raise
-            attempt += 1
-            if on_retry is not None:
-                on_retry(attempt, max_retries, error)
-            if isinstance(error, DobotError):
-                recover()
-            if retry_delay_s > 0.0:
-                time.sleep(retry_delay_s)
-            before_retry()
+    Same rules as `run_app_trial_with_retries` (which this now just calls): a retry re-taps the
+    SAME trial (no `/api/next` until the picture was tapped), an ArmPositionError or
+    WorkspaceError is never retried, a DobotError at most once until a trial succeeds again
+    (`dobot_retry_gate`), and a viewport change (`expected_screen_px`) ends the run.
+    """
+    return run_app_trial_with_retries(
+        client,
+        frame,
+        corrector,
+        tapper,
+        log,
+        timeout,
+        max_retries=max_retries,
+        retry_delay_s=retry_delay_s,
+        target_resolver=target_resolver,
+        recover=recover,
+        on_retry=on_retry,
+        dobot_retry_gate=dobot_retry_gate,
+        detect_delay_s=detect_delay_s,
+        detect_jitter_s=detect_jitter_s,
+        before_retry=before_retry,
+        expected_screen_px=expected_screen_px,
+    )
 
 
 def run(
@@ -330,7 +382,18 @@ def run(
             frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
         expected_screen_px: tuple[float, float] | None = None
         if args.calibrate:
-            cal = run_calibration_via_app(client, tapper, frame, args.timeout, inset_px)
+            # The real tablet shows the calm calibration screen for the 4 corner taps (the
+            # app's calibration mode records them the same way under it, app/API.md).
+            app_url = getattr(client, "url", None)
+            want_calm = tablet is None and isinstance(app_url, str)
+            try:
+                # Inside the try: Ctrl+C while the switch is waiting for the page still restores.
+                if want_calm:
+                    show_probe_screen(app_url)
+                cal = run_calibration_via_app(client, tapper, frame, args.timeout, inset_px)
+            finally:
+                if want_calm:
+                    try_set_screen("app", wait=2.0, server=app_url)
             frame = cal.frame
             expected_screen_px = cal.screen_px
             viewport_note = (
@@ -375,7 +438,11 @@ def run(
             if pause is not None
             else None
         )
+        timings: list[dict[str, float]] = []  # per trial, for the summary every 10 trials
+        dobot_retry_gate = DobotRetryGate()  # one DobotError retry until a trial succeeds
         with TrialLog(args.out) as log:
+            if isinstance(vlm_resolver, CameraTargetResolver):
+                log.target_source = lambda: vlm_resolver.last_source  # CSV target_source
             for k in range(args.trials):
                 if check_pause is not None:
                     check_pause()
@@ -389,7 +456,7 @@ def run(
                 ) -> None:
                     print(
                         f"warning: step {step} transient {type(err).__name__} ({err}); "
-                        f"retry {attempt}/{limit} on a fresh trial"
+                        f"retry {attempt}/{limit}: re-tapping the same trial"
                     )
 
                 trial, error, retries_used = _run_trial_with_retries(
@@ -406,9 +473,12 @@ def run(
                     on_retry=_warn_retry,
                     before_retry=check_pause,
                     expected_screen_px=expected_screen_px,
+                    dobot_retry_gate=dobot_retry_gate,
+                    detect_delay_s=getattr(args, "detect_delay", 0.0) or 0.0,
+                    detect_jitter_s=getattr(args, "detect_jitter", 0.0) or 0.0,
                 )
                 total_retries += retries_used
-                expected_id = None if last_id is None else last_id + 1 + retries_used
+                expected_id = None if last_id is None else last_id + 1  # retries keep the id
                 if expected_id is not None and trial.trial_id != expected_id:
                     print(
                         f"warning: trial ids jumped {last_id} -> {trial.trial_id}: is 'finger mode'"
@@ -417,7 +487,21 @@ def run(
                 last_id = trial.trial_id
                 errors.append(error)
                 vlm_note = ""
-                if vlm_resolver is not None and vlm_resolver.last_resolution is not None:
+                if (
+                    isinstance(vlm_resolver, CameraTargetResolver)
+                    and vlm_resolver.last_source == "app_fallback"
+                ):
+                    reason = (vlm_resolver.last_error or "").splitlines()[0][:140]
+                    vlm_note = f"  [camera miss -> app target: {reason}]"
+                elif isinstance(vlm_resolver, CameraTargetResolver) and vlm_resolver.last:
+                    cam = vlm_resolver.last
+                    gap = vlm_resolver.last_distance_mm
+                    gap_str = "?" if gap is None else f"{gap:.1f} mm"
+                    vlm_note = (
+                        f"  [camera ({cam.point_norm[0]:.3f}, {cam.point_norm[1]:.3f}) "
+                        f"vs app target {gap_str}, fit {cam.score:.2f}]"
+                    )
+                elif getattr(vlm_resolver, "last_resolution", None) is not None:
                     res = vlm_resolver.last_resolution
                     if res.used_vlm and res.prediction is not None:
                         tx, ty = res.target
@@ -432,6 +516,9 @@ def run(
                         vlm_note = "  [vlm fallback]"
                 name = trial.object or ""
                 print(f"trial {trial.trial_id:4d}  {name:<8} error {error:6.2f} mm{vlm_note}")
+                timings.append(dict(getattr(log, "last_timing", None) or {}))
+                if len(timings) % 10 == 0:
+                    print(timing_summary(timings[-10:]))
                 if getattr(corrector, "skipped_outliers", 0) > skipped_before:
                     print(
                         f"warning: trial {trial.trial_id} touch skipped as outlier "
@@ -460,7 +547,9 @@ def summarize(
     )
     if after:
         print(f"  bump peak {max(after[:5]):.2f}, last 10 {mean(errors[-10:]):.2f}")
-    if vlm_resolver is not None:
+    if isinstance(vlm_resolver, CameraTargetResolver):
+        print(vlm_resolver.summary())
+    elif vlm_resolver is not None:
         lat_str = (
             f", mean latency {mean(vlm_resolver.latencies_ms):.1f} ms"
             if vlm_resolver.latencies_ms
@@ -518,15 +607,67 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bump-at", type=int, help="sim only: knock the tablet before this trial")
     parser.add_argument("--seed", type=int, default=0, help="sim only")
     parser.add_argument("--delay", type=float, default=0.0, help="seconds between trials")
+    parser.add_argument(
+        "--detect-delay",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "demo: after each new picture, wait this long with the arm still at hover before "
+            "moving (simulated camera detection; demo value 3). Not part of the touch timeout. "
+            "Default: env DEMO_DETECT_DELAY_S, else 0"
+        ),
+    )
+    parser.add_argument(
+        "--detect-jitter",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "demo: random +- jitter (uniform) on each --detect-delay wait, clamped at 0 "
+            "(demo value 0.5). Default: env DEMO_DETECT_JITTER_S, else 0"
+        ),
+    )
     parser.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for a touch")
     parser.add_argument(
         "--tap-retries",
         type=int,
         default=0,
         help=(
-            "retries per trial, each on a fresh trial: a lost touch (no touch in time), or a "
+            "retries per trial, each re-tapping the same trial (never a new picture before a "
+            "registered tap): a lost touch (no touch in time), or a "
             "DobotError on the local arm after it halts and lifts (default: 0; a workspace "
             "error or Ctrl+C is never retried)"
+        ),
+    )
+    parser.add_argument(
+        "--camera-targets",
+        action="store_true",
+        help=(
+            "aim where the CAMERAS find the object (camera panel, GET only), not at the app's "
+            "target; the app still scores the tap against its own target. If the object is not "
+            "found on fresh frames of the same picture, the run stops (no fallback)"
+        ),
+    )
+    parser.add_argument(
+        "--camera-url",
+        default=None,
+        help=f"camera panel URL (default: CAMERA_VIEW_URL or {DEFAULT_CAMERA_VIEW_URL})",
+    )
+    parser.add_argument(
+        "--camera-timeout",
+        type=float,
+        default=2.0,
+        help="seconds of re-detecting on fresh frames before giving up (default: 2)",
+    )
+    parser.add_argument(
+        "--camera-miss",
+        choices=("stop", "fallback"),
+        default="stop",
+        help=(
+            "when the cameras cannot find the object: stop the run (default), or tap the app's "
+            "target for that trial, labelled [camera miss -> app target] and "
+            "target_source=app_fallback in the CSV"
         ),
     )
     parser.add_argument(
@@ -566,6 +707,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-pause-control", action="store_true", help="ignore the live chart's Pause button"
     )
+    parser.add_argument(
+        "--no-pencil-check",
+        action="store_true",
+        help="dobot: skip the first tap at the screen centre that checks the stylus registers",
+    )
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
     if args.trials < 1:
@@ -583,6 +729,18 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{flag} must be a finite number > 0")
     if args.tap_retries < 0:
         parser.error("--tap-retries must be >= 0")
+    for attr, flag, env in (
+        ("detect_delay", "--detect-delay", "DEMO_DETECT_DELAY_S"),
+        ("detect_jitter", "--detect-jitter", "DEMO_DETECT_JITTER_S"),
+    ):
+        if getattr(args, attr) is None:
+            env_value = config.get(env)
+            try:
+                setattr(args, attr, float(env_value) if env_value is not None else 0.0)
+            except ValueError:
+                parser.error(f"{env} must be a number of seconds, got {env_value!r}")
+        if not math.isfinite(getattr(args, attr)) or getattr(args, attr) < 0:
+            parser.error(f"{flag} must be a finite number >= 0")
     if args.corrector == "neural" and args.weights is None:
         parser.error("--weights is required when --corrector neural is used")
     if args.weights is not None and args.corrector != "neural":
@@ -615,6 +773,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     args.vlm = args.vlm or args.vlm_url is not None
+    if args.camera_targets and args.vlm:
+        parser.error("--camera-targets and --vlm both choose the target: pick one")
+    if not math.isfinite(args.camera_timeout) or args.camera_timeout <= 0:
+        parser.error("--camera-timeout must be a finite number > 0")
     vlm_client: VLMGrabClient | None = None
     if args.vlm:
         try:
@@ -669,6 +831,12 @@ def main(argv: list[str] | None = None) -> int:
         print(error)
         return 1
     print(f"Tablet app at {client.url}; logging to {args.out}")
+    if args.detect_delay > 0 or args.detect_jitter > 0:
+        spread = f" ± {args.detect_jitter:.1f}" if args.detect_jitter > 0 else ""
+        print(
+            f"Detect delay: {args.detect_delay:.1f}{spread} s per target "
+            "(simulated camera detection)"
+        )
 
     if level_tablet is not None:
         centre_str = (
@@ -682,8 +850,28 @@ def main(argv: list[str] | None = None) -> int:
             f"press={level_tablet.press_mm:g} mm"
         )
 
-    vlm_resolver: VLMTargetResolver | None = None
-    if vlm_client is not None:
+    vlm_resolver: VLMTargetResolver | CameraTargetResolver | None = None
+    if args.camera_targets:
+        if CAMERA_IMPORT_ERROR is not None:
+            print(f"Refusing --camera-targets: OpenCV is not installed ({CAMERA_IMPORT_ERROR})")
+            return 1
+        camera_url = args.camera_url or config.get("CAMERA_VIEW_URL") or DEFAULT_CAMERA_VIEW_URL
+        # New pictures reach the cameras after ~0.4-0.6 s and exposure settles by ~1.6 s: look
+        # from 1.5 s after the trial on (the detect delay, if any, already covers part of it).
+        settle = max(0.0, 1.5 - (getattr(args, "detect_delay", 0.0) or 0.0))
+        vlm_resolver = CameraTargetResolver(
+            CameraTargetClient(camera_url),
+            settle_s=settle,
+            timeout_s=args.camera_timeout,
+            on_miss=args.camera_miss,
+        )
+        try:
+            vlm_resolver.start()  # poses read fresh from the panel now, never from a file
+        except (OSError, ValueError, CameraTargetMiss) as error:
+            print(f"Refusing --camera-targets: camera panel at {camera_url}: {error}")
+            return 1
+        print(f"Camera targets from {camera_url} (the arm aims at the camera point)")
+    elif vlm_client is not None:
         vlm_resolver = VLMTargetResolver(
             vlm_client,
             app_url=client.url,
@@ -741,6 +929,8 @@ def main(argv: list[str] | None = None) -> int:
                 else (pause.hold_lock() if args.calibrate else pause)
             )
             with pause_cm, arm:
+                if not args.no_pencil_check:
+                    pencil_check(client, DobotTapper(arm), frame)
                 errors = run(
                     args,
                     client,
@@ -761,11 +951,15 @@ def main(argv: list[str] | None = None) -> int:
         DobotError,
         FileExistsError,
         PauseLockError,
+        PencilCheckFailed,
         TimeoutError,
         ValueError,
         WorkspaceError,
+        CameraTargetMiss,
     ) as error:
         print(f"Stopped: {error}")
+        if isinstance(vlm_resolver, CameraTargetResolver):
+            print(vlm_resolver.summary())
         return 1
     summarize(
         errors,

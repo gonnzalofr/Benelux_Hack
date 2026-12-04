@@ -18,13 +18,21 @@ SERVER = Path(__file__).resolve().parents[1] / "app" / "server.py"
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
+def plain_server(tmp_path, monkeypatch):
+    """A fresh server with its default settings (the "plain" style: a white ring on black)."""
     spec = importlib.util.spec_from_file_location("task_b_server", SERVER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "TAPS_FILE", tmp_path / "taps.csv")
     monkeypatch.setattr(module, "CALIBRATION_FILE", tmp_path / "calibration.csv")
     return module
+
+
+@pytest.fixture
+def server(plain_server):
+    """The server in the old "objects" style (photos, angles, scenes) that most tests here check."""
+    plain_server.settings["style"] = "objects"
+    return plain_server
 
 
 def test_tap_is_saved_with_error(server):
@@ -363,7 +371,11 @@ def test_fixed_scene_when_random_is_off(server, monkeypatch):
 def test_manual_settings_are_used_by_every_next(server):
     client = server.app.test_client()
     reply = client.get("/api/settings").get_json()
-    assert all(v is None for v in reply["settings"].values())  # random by default
+    # Random by default (the fixture chose the "objects" style).
+    assert {k: v for k, v in reply["settings"].items() if k != "style"} == dict.fromkeys(
+        ["object", "bg", "light_deg", "light", "angle"]
+    )
+    assert reply["settings"]["style"] == "objects"
     assert "wood" in reply["backgrounds"] and "mug" in reply["objects"]
 
     client.post("/api/settings", json={"object": "key", "bg": "wood", "light": 0.5})
@@ -383,7 +395,81 @@ def test_bad_settings_are_refused(server):
     assert client.post("/api/settings", json={"object": "banana"}).status_code == 400
     assert client.post("/api/settings", json={"angle": "x"}).status_code == 400
     assert client.post("/api/settings", json={"colour": "red"}).status_code == 400
-    assert all(v is None for v in client.get("/api/settings").get_json()["settings"].values())
+    assert client.post("/api/settings", json={"style": "photos"}).status_code == 400
+    after = client.get("/api/settings").get_json()["settings"]
+    assert after.pop("style") == "objects"  # unchanged
+    assert all(v is None for v in after.values())
+
+
+# -- the "plain" style (the default): a white ring on black, no picture --------------------------
+
+
+def _mm_apart(a, b, aspect):
+    """Distance between two normalised points in mm on the 227.06 mm wide iPad screen."""
+    return math.hypot((a["x"] - b["x"]) * 227.06, (a["y"] - b["y"]) * 227.06 / aspect)
+
+
+def test_plain_style_is_the_default(plain_server):
+    client = plain_server.app.test_client()
+    reply = client.get("/api/settings").get_json()
+    assert reply["settings"]["style"] == "plain" and reply["styles"] == ["plain", "objects"]
+    assert client.get("/api/current").get_json()["style"] == "plain"  # before the first trial
+
+    trial = client.post("/api/next").get_json()
+    assert trial["style"] == "plain" and trial["object"] == "target"
+    assert trial["image"] is None and trial["angle"] == 0
+    assert trial["scene"] == plain_server.PLAIN_SCENE == {"bg": "black", "light_deg": 0, "light": 0}
+    # Same shape as ever: the robot loop and the bench read these fields.
+    for key in ("trial_id", "target", "run_id", "aspect", "scene", "object", "image", "angle"):
+        assert key in trial
+    assert trial["trial_id"] == 1
+
+    # Object, angle and scene settings are not used in the plain style.
+    client.post("/api/settings", json={"object": "mug", "angle": 45, "bg": "wood"})
+    trial = client.post("/api/next", json={"object": "key"}).get_json()
+    assert trial["object"] == "target" and trial["image"] is None and trial["angle"] == 0
+    assert trial["scene"]["bg"] == "black"
+
+
+def test_plain_targets_stay_inside_the_safe_inset_and_move_far_enough(plain_server):
+    client = plain_server.app.test_client()
+    assert plain_server.PLAIN_INSET_MM == 30 and plain_server.PLAIN_MIN_MOVE_MM == 25
+    for aspect, query in ((227.06 / 145.28, None), (1180 / 820, "w=1180&h=820")):
+        if query:
+            client.get(f"/api/current?{query}")  # the page reports its screen shape
+        previous = None
+        for _ in range(300):
+            target = client.post("/api/next").get_json()["target"]
+            assert 0.132 <= target["x"] <= 0.868 and 0.2065 <= target["y"] <= 0.7935, target
+            if previous is not None:
+                assert _mm_apart(target, previous, aspect) >= 25 - 1e-6, (target, previous)
+            previous = target
+
+
+def test_plain_taps_are_scored_and_saved_like_before(plain_server):
+    client = plain_server.app.test_client()
+    trial = client.post("/api/next").get_json()
+    touch = {"x": trial["target"]["x"] + 0.01, "y": trial["target"]["y"]}
+    reply = client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": touch})
+    assert reply.status_code == 200 and reply.get_json()["error"]["dx"] == pytest.approx(0.01)
+    row = client.get("/api/taps").get_json()[0]
+    assert row["object"] == "target" and row["angle_deg"] == "0.0" and row["bg"] == "black"
+    assert sorted(row) == sorted(plain_server.CSV_COLUMNS)  # the CSV columns are unchanged
+
+
+def test_style_can_be_switched_per_setting_or_per_request(plain_server):
+    client = plain_server.app.test_client()
+    client.get("/api/current?w=1180&h=820")
+    # Per request: the old object photos, turned and on a scene.
+    trial = client.post("/api/next", json={"style": "objects", "object": "mug"}).get_json()
+    assert trial["style"] == "objects" and trial["image"] == "/static/images/mug.svg"
+    assert client.post("/api/next", json={"style": "neon"}).status_code == 400
+    # Per setting: every next trial uses it until it is set back (null = the default, plain).
+    client.post("/api/settings", json={"style": "objects"})
+    assert client.post("/api/next").get_json()["style"] == "objects"
+    reply = client.post("/api/settings", json={"style": None}).get_json()
+    assert reply["settings"]["style"] == "plain"
+    assert client.post("/api/next").get_json()["image"] is None
 
 
 def test_random_next_never_repeats_consecutive_object(server):
@@ -578,6 +664,7 @@ const elements = {
   outAngle: makeEl("outAngle"),
   allRandom: makeEl("allRandom"),
   apply: makeEl("apply"),
+  plainView: makeEl("plainView"),
 };
 
 const fetchCalls = [];
@@ -1450,6 +1537,80 @@ return { postedTaps, scheduledTimers: timers.length };
     assert res["postedTaps"][0]["calibration_id"] == "2026-12-03T15:00:00.000Z"
     assert res["postedTaps"][0]["corner"] == 0
     assert res["scheduledTimers"] == 0
+
+
+def test_tablet_page_draws_the_plain_style_like_the_calibration_screen():
+    snippet = """
+// Three red dots of earlier trials are on the stage (oldest first), plus 11 more to trim.
+const dots = [];
+for (let i = 0; i < 13; i++) {
+  const d = document.createElement("div");
+  d.removed = false;
+  d.remove = () => { d.removed = true; };
+  dots.push(d);
+}
+__elements.stage.querySelectorAll = () => dots;
+trial = { trial_id: 4, style: "plain", object: "target", image: null, angle: 0, aspect: 1.439,
+          target: { x: 0.25, y: 0.75 }, scene: { bg: "black", light_deg: 0, light: 0 } };
+draw();
+const plain = {
+  body: document.body.className, stage: __elements.stage.className,
+  photoHidden: __elements.photo.hidden, greenRingHidden: __elements.target.hidden,
+  label: __elements.label.textContent, svg: __elements.plainView.innerHTML,
+  viewHidden: __elements.plainView.hidden,
+  removed: dots.filter((d) => d.removed).length,
+  opacities: dots.filter((d) => !d.removed).map((d) => d.style.opacity),
+};
+// An old server (no style) without a picture is drawn plain too.
+trial = { trial_id: 5, image: null, target: null };
+draw();
+const noStyle = { body: document.body.className, svg: __elements.plainView.innerHTML };
+// The "objects" style is drawn as before: photo, green ring, background class.
+__elements.stage.querySelectorAll = () => [];
+trial = { trial_id: 6, style: "objects", object: "mug", image: "/static/images/mug.svg",
+          angle: 0, aspect: 1.439, target: { x: 0.6, y: 0.5 },
+          scene: { bg: "wood", light_deg: 90, light: 1 } };
+draw();
+const objects = {
+  body: document.body.className, photoHidden: __elements.photo.hidden,
+  greenRingHidden: __elements.target.hidden, viewHidden: __elements.plainView.hidden,
+};
+return { plain, noStyle, objects };
+"""
+    res = _run_tablet_page_js(snippet)
+    plain = res["plain"]
+    assert plain["body"] == "plain" and plain["stage"] == "plain"
+    assert plain["photoHidden"] and plain["greenRingHidden"] and plain["label"] == ""
+    assert plain["viewHidden"] is False
+    svg = plain["svg"]
+    # Placed at the target in % of the screen; ring and crosshair in CSS px (1180 px = 227.06 mm).
+    assert 'x="25.0000%" y="75.0000%"' in svg
+    px = 1180 / 227.06
+    assert f'r="{6.25 * px:.2f}" stroke-width="{1.5 * px:.2f}"' in svg  # 14 mm ring, 1.5 mm thick
+    assert f'r="{3.5 * px:.2f}"' in svg  # thin inner ring
+    assert f'x1="{1.5 * px:.2f}" y1="0.00" x2="{10 * px:.2f}"' in svg  # open 3 mm centre
+    assert "#fff" in svg and "text" not in svg and "#00c853" not in svg
+    # The 10 newest earlier dots stay, fading from 0.14 (oldest) to 0.50 (previous trial).
+    assert plain["removed"] == 3
+    assert plain["opacities"][0] == "0.14" and plain["opacities"][-1] == "0.50"
+    assert len(plain["opacities"]) == 10
+    assert res["noStyle"] == {"body": "plain", "svg": ""}
+    assert res["objects"] == {
+        "body": "bg-wood",
+        "photoHidden": False,
+        "greenRingHidden": False,
+        "viewHidden": True,
+    }
+
+
+def test_tablet_page_plain_style_css_matches_the_probe_screen(server):
+    page = server.app.test_client().get("/").get_data(as_text=True)
+    assert '<body class="plain">' in page and '<div id="plainView"></div>' in page
+    assert ".plain { background: #000; }" in page
+    assert "#stage.plain .touch { width: 9px; height: 9px; background: #ff2b2b; }" in page
+    assert "body.plain #status, body.plain #viewport, body.plain #label { display: none; }" in page
+    # Nothing outside the viewport may show colour (no green edge strips): the canvas is black.
+    assert "html { background: #000; }" in page and 'name="theme-color" content="#000000"' in page
 
 
 # -- post-PR-#59 endpoint hardening ----------------------------------------------------------

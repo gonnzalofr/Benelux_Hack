@@ -54,7 +54,15 @@ you to home the arm or move it by hand into the box.
 
 | What | Default | Change it with |
 |---|---|---|
-| Speed / acceleration | 25 / 25 (pydobot `speed()`: PTP ratio in %, and mm/s, mm/s²) | `DobotArm(speed=..., acceleration=...)`; above 50 needs `fast=True`; 100 is the hard cap |
+| Speeds (real mm/s) | sideways 50, vertical in free air 30, onto the glass 8; going down, the limit falls exponentially to the approach speed over the last ~10 mm above the known glass (all the way down at 8 while no tablet height is set) | `DOBOT_TRAVEL_SPEED`, `DOBOT_Z_SPEED`, `DOBOT_APPROACH_SPEED` in `.env`, or `DobotArm(travel_speed=..., z_speed=..., approach_speed=...)`; the approach speed may not exceed the other two |
+| Acceleration | 60 mm/s² | `DOBOT_ACCELERATION`, or `DobotArm(acceleration=...)` |
+| Slow-down above the glass | going down, the speed limit is the approach speed within 3 mm (+ the level file's worst residual) of the estimated glass and grows as `approach * exp((h - margin) / decay)` above it, up to the vertical speed; decay 2.5 mm, i.e. it doubles every ~1.7 mm (the height probe keeps its own 5 mm) | `DOBOT_APPROACH_MARGIN_MM` (0..60), `DOBOT_APPROACH_DECAY_MM` (0.5..60), or `DobotArm(approach_margin_mm=..., approach_decay_mm=...)` |
+| Approach boost | a small constant added to the whole descent limit: the slow zone and the press go at approach + boost (default 2 mm/s, so 8 -> 10), nothing faster; the height probe keeps 0 | `DOBOT_APPROACH_BOOST` (0..4 mm/s), or `DobotArm(approach_boost=...)` |
+| Serial transport | our own framed request/reply (`FastSerial` in `dobot.py`): flush, write, read the checked reply, a few ms per command; a lost read is asked once more, then stops with a DobotError. pydobot's own sleeps 0.1 s before each write and 0.1 s before each read (0.2 s per pose, move or speed, about 2 s of idle arm per tap) | `DOBOT_FAST_SERIAL=0` in `.env` goes back to pydobot's transport exactly as before |
+| Blocked arm / lost steps | a polled pose more than 3 mm off the straight path of the move, a move that never arrives, or a start pose outside the box raises `ArmPositionError`: never retried, the run stops and lifts straight up; until `home()` the driver refuses any sideways move. Re-home (`scripts/dobot_check.py --home`) and re-probe the height before tapping again. The Dobot reports where its steppers were told to go, so lost steps that stay on the path cannot be seen | - |
+| Speed near the glass | every segment going down is checked before it is sent, independent of the planner: its vertical speed may not exceed `descent_speed` at its end height above the plane, i.e. `approach_speed` in the slow zone; a caller's faster `speed=` is a ValueError | - |
+| USB link drops | a dead port (OSError / SerialException, e.g. "Access is denied") raises `LinkLost`; `recover()` (the `--tap-retries` path) and the stop path close it, wait up to 10 s for the port to come back, reopen it as at start (queue cleared, slow speed), then halt and lift straight up. A DobotError is retried at most once until a trial succeeds again. If the port does not come back: "USB link to the Dobot dropped; check the cable/hub" | `--tap-retries 1` or more to retry the trial |
+| Fast opt-in | any speed or acceleration above 60 (`SAFE_MAX_SPEED`) is refused | `DOBOT_FAST=1`, or `DobotArm(fast=True)`; 100 is the hard cap either way |
 | Workspace box | x 150 to 300, y -150 to 150, z -80 to 150 mm, reach (distance from the base axis) at most 310 mm | `DOBOT_Z_MIN` (allowed `[-140, -20]`, e.g. `-115` when a tall pen holder puts the tablet below `-80`), or `DobotArm(workspace=Workspace(...))` |
 | z floor | the tap z (tablet surface minus press depth); `z = 0` while no tablet height is set | `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM`, `DOBOT_Z_MIN` |
 | Press depth | 1 mm below the measured surface (max 5) | `DOBOT_PRESS_MM` |
@@ -152,7 +160,10 @@ then taps along the fitted plane instead of one flat height (local arm only, til
 - Ctrl+C requests a halt and lift to the travel height and closes the port (the driver's stop
   path); always verify visually that the stylus is clear of the glass before intervening or
   retrying, especially if any driver warning was printed;
-- slow: 10 mm/s on the local arm, and a move counts as arrived within 0.3 mm (not 1 mm).
+- slow near the glass: sideways moves and lifts at the driver's defaults (50 and 30 mm/s),
+  the way down at most 30 mm/s and slowing by the height left above the estimated glass,
+  steps near it (or with no estimate) at most 4 mm/s; a move counts as arrived within
+  0.3 mm (not 1 mm).
 
 Before the arm moves, the script asks you to tap the page once with a finger (full screen), then
 to touch it once more: that proves the app sees touches for the probe's trials. If the stylus

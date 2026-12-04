@@ -16,7 +16,7 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TextIO
@@ -38,6 +38,20 @@ LOG_COLUMNS = (
     "error_mm",
     "time",
 )
+# Where the time of one trial went (seconds, time.monotonic), as trailing columns after
+# BASE_LOG_COLUMNS so readers that go by header name are unaffected; empty when not measured.
+# next: POST /api/next (+ VLM target); arm: the whole tap call, split into to_hover (lift and hop
+# above the target), press (down to the glass and the dwell) and lift (back to hover, as far as
+# tap() waited for it); touch: waiting for the app to report the touch after tap() returned;
+# cycle: since the previous row was written (the full period, logging and pauses included);
+# detect: the demo's simulated camera-detection wait after the target is shown (--detect-delay;
+# not part of `next`, part of `cycle`), appended last so older column positions are unchanged.
+TIMING_FIELDS = ("next", "arm", "to_hover", "press", "lift", "touch", "cycle", "detect")
+TIMING_COLUMNS = tuple(f"t_{name}_s" for name in TIMING_FIELDS)
+BASE_LOG_COLUMNS = LOG_COLUMNS
+# target_source (last): where the aimed-at target came from with --camera-targets: "camera" or
+# "app_fallback" (camera miss, app target tapped); empty in the other modes.
+LOG_COLUMNS = BASE_LOG_COLUMNS + TIMING_COLUMNS + ("target_source",)
 
 
 def distance(p: Point, q: Point) -> float:
@@ -320,9 +334,10 @@ class TabletFrame:
 # y left, mm), screen top away from the arm.
 TABLET_CENTRE_MM: Point = (220.0, 0.0)
 # Calibration taps this far in from each screen edge. On the iPad the near edge is at x = 141 mm,
-# inside the Dobot's x >= 150 limit, so the corners must be inset; 19 mm keeps all four inside the
-# workspace box and reach with margin (tests/test_bench.py checks it).
-CALIBRATION_INSET_MM = 19.0
+# inside the Dobot's x >= 150 limit, so the corners must be inset (tests/test_bench.py checks the
+# box and reach). 30 mm, not 19: on the bench the arm could not get down to the glass at the near
+# corners 19 mm in (x ~ 164 mm, the holder meets the near rim first), while x ~ 174 mm worked.
+CALIBRATION_INSET_MM = 30.0
 
 
 @dataclass(frozen=True)
@@ -742,15 +757,38 @@ class TrialLog:
                 ) from None
         self._writer = csv.writer(self._file)
         self._writer.writerow(LOG_COLUMNS)
+        self._last_row_at: float | None = None  # time.monotonic() of the last row written
+        self.last_timing: dict[str, float] = {}  # TIMING_FIELDS of the last row, those measured
+        # The target_source cell: a string, or a callable read when each row is written.
+        self.target_source: str | Callable[[], str] = ""
 
     def write(
-        self, trial_id: int, target: Point, command: Point, touch: Point, at: float | None = None
+        self,
+        trial_id: int,
+        target: Point,
+        command: Point,
+        touch: Point,
+        at: float | None = None,
+        timing: Mapping[str, float] | None = None,
     ) -> float:
-        """Log one tap and return its error in mm."""
+        """Log one tap and return its error in mm. `timing`: seconds per TIMING_FIELDS name."""
         error = distance(touch, target)
         values = (*target, *command, *touch, error)
         stamp = time.time() if at is None else at
-        self._writer.writerow([trial_id, *(f"{v:.3f}" for v in values), f"{stamp:.3f}"])
+        now = time.monotonic()
+        measured = _clean_timing(timing)
+        if self._last_row_at is not None:
+            measured["cycle"] = now - self._last_row_at
+        self._last_row_at = now
+        self.last_timing = measured
+        cells = [f"{measured[name]:.3f}" if name in measured else "" for name in TIMING_FIELDS]
+        try:
+            source = self.target_source() if callable(self.target_source) else self.target_source
+        except Exception:  # a label must never stop a run
+            source = ""
+        self._writer.writerow(
+            [trial_id, *(f"{v:.3f}" for v in values), f"{stamp:.3f}", *cells, source or ""]
+        )
         self._file.flush()
         return error
 
@@ -764,15 +802,56 @@ class TrialLog:
         self.close()
 
 
+def _clean_timing(timing: object) -> dict[str, float]:
+    """The finite, non-negative TIMING_FIELDS values of `timing`; never raises."""
+    clean: dict[str, float] = {}
+    if not isinstance(timing, Mapping):
+        return clean
+    for name in TIMING_FIELDS:
+        try:
+            value = float(timing[name])
+        except Exception:
+            continue
+        if math.isfinite(value) and value >= 0.0:
+            clean[name] = value
+    return clean
+
+
+def timing_summary(timings: Sequence[Mapping[str, float]]) -> str:
+    """One line with the mean seconds per phase over `timings` (TrialLog.last_timing rows)."""
+    try:
+        parts = []
+        for name in TIMING_FIELDS:
+            values = [t[name] for t in timings if name in t]
+            if values:
+                parts.append(f"{name} {sum(values) / len(values):.2f}")
+        return f"timing over {len(timings)} trials (mean s): " + (", ".join(parts) or "none")
+    except Exception as error:  # a summary must never stop a run
+        return f"timing summary unavailable ({error!r})"
+
+
 def run_trial(
     trial_id: int,
     target: Point,
     corrector: Corrector,
     tap: Callable[[Point], Point],
     log: TrialLog | None = None,
+    timing: Mapping[str, float] | None = None,
+    truth: Point | None = None,
 ) -> float:
-    """One tap: command, tap, learn, log. `tap` sends the arm and returns the touch in mm."""
+    """One tap: command, tap, learn, log. `tap` sends the arm and returns the touch in mm.
+
+    `timing` (TIMING_FIELDS -> seconds) is read when the row is written, so `tap` may fill it.
+    `truth` (camera/VLM targets): the arm aims at `target`, but the tap is logged and scored
+    against `truth`, the app's own target, so the error includes the perception error. The
+    corrector learns from command -> touch only, so it is unaffected.
+    """
     command = corrector.command(target)
     touch = tap(command)
     corrector.update(command, touch)
-    return log.write(trial_id, target, command, touch) if log else distance(touch, target)
+    scored = target if truth is None else truth
+    if not log:
+        return distance(touch, scored)
+    if timing is None:
+        return log.write(trial_id, scored, command, touch)
+    return log.write(trial_id, scored, command, touch, None, timing)
