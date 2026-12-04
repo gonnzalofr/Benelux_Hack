@@ -321,6 +321,7 @@ const makeEl = () => ({
   append(...kids) { this.children.push(...kids); },
   replaceChildren(...kids) { this.children = kids; },
   getAttribute: () => null,
+  setAttribute(name, value) { this[`attr:${name}`] = String(value); },
   getContext: () => ({
     setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
     stroke() {}, fillText() {}, setLineDash() {}, arc() {}, fill() {}, save() {}, restore() {},
@@ -1274,3 +1275,150 @@ def test_chart_ymax_caps_plot_marks_clipped_outliers_and_preserves_true_tooltip(
     below_target = _run_chart_draw_trace("?ymax=0.5", [0.2, 0.8], hover_idx=None)
     assert below_target["layout"]["yMax"] == 0.5
     assert not [d for d in below_target["ops"]["dashedLines"] if d["strokeStyle"] == "#40b57f"]
+
+
+def test_chart_reliability_shares_far_misses_and_lost_attempts_from_id_gaps():
+    snippet = r"""
+const r = reliabilityStats([0.5, 1.5, 0.9, 6.0, 0.2], [5, 6, 8, 9, 12]);
+const long = reliabilityStats([...Array(5).fill(3.0), ...Array(20).fill(0.5)], []);
+return {
+  r,
+  longLast1: long.last1, longAll1: long.all1,
+  noIdsLost: Number.isNaN(reliabilityStats([0.5, 0.6], [NaN, NaN]).lost),
+  emptyShare: Number.isNaN(reliabilityStats([], []).all1),
+  // A new run counting trial ids from 1 again is not a lost attempt.
+  restartLost: reliabilityStats([0.5, 0.5], [40, 1]).lost,
+};
+"""
+    res = _run_chart_js("", snippet)
+    r = res["r"]
+    assert r["n"] == 5
+    assert r["all1"] == pytest.approx(0.6)  # 0.5, 0.9, 0.2 are under 1 mm
+    assert r["all2"] == pytest.approx(0.8)
+    assert r["far"] == 1
+    assert r["lost"] == 3  # ids 7, 10 and 11 were used up by attempts that logged no tap
+    assert res["longLast1"] == 1.0  # the last 20 only
+    assert res["longAll1"] == pytest.approx(0.8)
+    assert res["noIdsLost"] is True
+    assert res["emptyShare"] is True
+    assert res["restartLost"] == 0
+
+
+def test_chart_speed_leaves_pauses_out_of_seconds_per_tap_but_not_run_time():
+    snippet = r"""
+const s = speedStats([0, 4, 8, 12, 92, 96, 100]);  // an 80 s pause for a bump
+const same = speedStats([5, 5, 5]);                  // a fast simulator: taps logged ms apart
+const none = speedStats([NaN, NaN]);
+return {
+  perTap: s.perTap, perMin: s.perMin, runS: s.runS, pauses: s.pauses, pausedS: s.pausedS,
+  limit: s.limit, samples: s.samples, pauseFlags: s.gaps.map((g) => g.pause),
+  samePerMinNaN: Number.isNaN(same.perMin), sameLimit: same.limit,
+  noneNaN: Number.isNaN(none.perTap) && Number.isNaN(none.runS),
+  durations: [fmtDuration(75), fmtDuration(4000), fmtDuration(NaN)],
+};
+"""
+    res = _run_chart_js("", snippet)
+    assert res["perTap"] == pytest.approx(4.0)
+    assert res["perMin"] == pytest.approx(15.0)
+    assert res["runS"] == pytest.approx(100.0)
+    assert res["pauses"] == 1
+    assert res["pausedS"] == pytest.approx(80.0)
+    assert res["limit"] == pytest.approx(12.0)  # 3x the median gap of 4 s
+    assert res["samples"] == 5
+    assert res["pauseFlags"] == [False, False, False, True, False, False]
+    assert res["samePerMinNaN"] is True
+    assert res["sameLimit"] == 1  # the 1 s floor
+    assert res["noneNaN"] is True
+    assert res["durations"] == ["1:15", "1:06:40", "–"]
+
+
+MAP_CSV = [
+    "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+    # Corrected: touch - target = (+0.3, -0.4). Uncorrected: touch - command = (+0.1, -3.0).
+    "1,200,10,200.2,12.6,200.3,9.6,0.5,1000",
+    "2,240,-60,240.2,-57.4,240.3,-60.4,0.5,1004",
+    "4,170,50,170.2,52.6,170.3,49.6,0.5,1008",
+]
+
+
+def _map_snippet(csv_lines):
+    return (
+        f"const csv = {json.dumps(chr(10).join(csv_lines))};"
+        + r"""
+({ errors, raw, ids, times, points } = parseCsv(csv));
+updateStats(true);
+updateAnalytics();
+const read = () => ({
+  svg: __els.map.innerHTML, viewBox: __els.map["attr:viewBox"], empty: __els.mapEmpty.hidden,
+  sub: __els.mapSub.textContent, bias: __els.bias.textContent, xy: __els.biasXY.textContent,
+  label: __els.biasLabel.textContent, rawDisabled: __els.mapRaw.disabled,
+  corrPressed: __els.mapCorr.ariaPressed, rawPressed: __els.mapRaw.ariaPressed,
+});
+const first = read();
+mapMode = "uncorrected";
+renderMap();
+const second = read();
+return {
+  first, second, page: toPage(250, 30),
+  cells: ["taps", "hits", "in1", "far", "lost", "perTap", "runTime"]
+    .map((id) => __els[id].textContent),
+};
+"""
+    )
+
+
+def test_chart_screen_map_arrows_bias_and_uncorrected_view():
+    res = _run_chart_js("", _map_snippet(MAP_CSV))
+    first, second = res["first"], res["second"]
+    # Page right is arm -y and page down is arm -x: the screen as seen from the arm.
+    assert res["page"] == [-30, -250]
+    assert first["empty"] is True
+    assert len(re.findall(r'class="arr good"', first["svg"])) == 3
+    assert 'class="arr bias"' in first["svg"] and 'class="scr"' in first["svg"]
+    x0, y0, w, h = map(float, first["viewBox"].split())
+    assert w >= 227.1 + 16 and h >= 157.8 + 16
+    assert first["sub"] == "Last 3 taps, newest bold · arrows ×20"
+    assert first["bias"] == "0.50 mm up & right"
+    assert first["xy"] == "arm x +0.30 mm · y −0.40 mm"
+    assert first["label"] == "Mean offset, last 3"
+    assert (first["rawDisabled"], first["corrPressed"], first["rawPressed"]) == (
+        False,
+        "true",
+        "false",
+    )
+    # Same taps without the correction: 3 mm arrows (red), mostly to the right, same zoom.
+    assert len(re.findall(r'class="arr bad"', second["svg"])) == 3
+    assert second["bias"] == "3.00 mm right"
+    assert second["label"] == "Mean offset, last 3 uncorrected"
+    assert second["sub"] == first["sub"]
+    assert second["rawPressed"] == "true"
+    # Reliability and speed from the same log: id 3 was lost, 4 s per tap, 8 s run.
+    assert res["cells"] == ["3", "100%", "100%", "0", "1", "4.0", "0:08"]
+
+
+def test_chart_screen_map_without_command_or_target_columns():
+    no_command = [
+        "trial_id,target_x_mm,target_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+        "1,200,10,200.3,9.6,0.5,1000",
+        "2,210,20,210.3,19.6,0.5,1004",
+    ]
+    res = _run_chart_js("?map=uncorrected", _map_snippet(no_command))
+    # Without command columns only the corrected arrows exist, whatever ?map= or the buttons say.
+    for view in (res["first"], res["second"]):
+        assert view["rawDisabled"] is True
+        assert view["corrPressed"] == "true"
+        assert view["bias"] == "0.50 mm up & right"
+
+    bare = _run_chart_js("", _map_snippet(["trial_id,error_mm", "1,0.5", "2,0.7"]))
+    assert bare["first"]["empty"] is False
+    assert bare["first"]["svg"] == ""
+    assert bare["first"]["bias"] == "–"
+    assert bare["cells"][:3] == ["2", "100%", "100%"]
+    assert bare["cells"][5:] == ["–", "–"]  # no time column: no speed
+
+
+def test_chart_map_query_param_starts_on_uncorrected_arrows():
+    res = _run_chart_js("?map=uncorrected", _map_snippet(MAP_CSV))
+    assert res["first"]["rawPressed"] == "true"
+    assert res["first"]["bias"] == "3.00 mm right"
+    assert _run_chart_js("?map=bogus", "return mapMode;") == "corrected"

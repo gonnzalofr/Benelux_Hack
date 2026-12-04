@@ -97,7 +97,8 @@ def test_chart_bump_recovery_phases_viewport_clamp_keyboard_and_a11y():
     assert 'role="status"' in html
     assert 'aria-live="polite"' in html
     assert 'id="plot"' in html and 'tabindex="0"' in html
-    for selector in (".big", ".better", ".count b", ".flag", ".tip"):
+    # The reliability card's tap count is `.total b` (the card's other numbers are the .rel table).
+    for selector in (".big", ".better", ".total b", ".flag", ".tip"):
         block = re.search(rf"{re.escape(selector)}[^{{]*\{{[^}}]*tabular-nums", html)
         assert block, f"{selector} missing font-variant-numeric: tabular-nums"
 
