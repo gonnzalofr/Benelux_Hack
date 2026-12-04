@@ -53,6 +53,9 @@ SCREEN_STALE_AFTER_S = 10.0  # page polls /api/screen 4x/s; >10 s means tablet s
 # Full-screen viewports: Safari fullscreen or the Home Screen web app (as in board.py).
 FULLSCREEN_DISPLAYS = ("fullscreen", "standalone")
 WENDY_AGENT_PORT = 50051
+# Once the device is enrolled in Wendy Cloud its agent answers with mTLS on this port instead
+# (`wendy device list` shows "port": 50052, "isMTLS": true), and 50051 is closed.
+WENDY_AGENT_MTLS_PORT = 50052
 JETSON_CONNECT_TIMEOUT_S = 3.0
 VLM_TUNNEL_PORT = 8090  # GPU VLM SSH tunnel default (docs/GPU_VLM.md)
 CAMERA_VIEW_PORT = 8080  # camera_view.py port that avoids the VLM tunnel (docs/DEMO_SCRIPT.md)
@@ -1505,12 +1508,16 @@ def check_cameras_and_jetson(
             )
         else:
             rep.report("INFO", "WENDY_DEVICE not set (only needed for Jetson / WendyOS)")
-    elif port_listening(WENDY_AGENT_PORT, host=host, timeout=JETSON_CONNECT_TIMEOUT_S):
+    elif any(
+        port_listening(port, host=host, timeout=JETSON_CONNECT_TIMEOUT_S)
+        for port in (WENDY_AGENT_PORT, WENDY_AGENT_MTLS_PORT)
+    ):
         rep.report("OK", f"Jetson agent reachable at {host}")
     else:
         rep.report(
             "WARN",
-            f"Jetson {host} not reachable on port {WENDY_AGENT_PORT}. Cause: USB-C cable "
+            f"Jetson {host} not reachable on port {WENDY_AGENT_PORT} or "
+            f"{WENDY_AGENT_MTLS_PORT}. Cause: USB-C cable "
             "unplugged, the Jetson still booting (~1 min), or laptop and Jetson on different "
             "networks. Fix: reseat the USB cable, wait, then `wendy device list` (or "
             "`wendy discover`) and update WENDY_DEVICE",
