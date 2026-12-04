@@ -814,10 +814,46 @@ def _corrupt_nan_weights(path: Path) -> None:
         np.savez(handle, **arrays)
 
 
+def _corrupt_meta_type_error(path: Path) -> None:
+    import numpy as np
+
+    _write_tiny_npz(path)
+    with np.load(path) as data:
+        arrays = {k: data[k] for k in data.files}
+    arrays["meta_context_len"] = np.array([4, 8])
+    with path.open("wb") as handle:
+        np.savez(handle, **arrays)
+
+
+def _corrupt_meta_overflow(path: Path) -> None:
+    import numpy as np
+
+    _write_tiny_npz(path)
+    with np.load(path) as data:
+        arrays = {k: data[k] for k in data.files}
+    arrays["meta_context_len"] = np.array(np.inf)
+    with path.open("wb") as handle:
+        np.savez(handle, **arrays)
+
+
 @pytest.mark.parametrize(
     "corrupt",
-    [_corrupt_garbage, _corrupt_truncated, _corrupt_missing_meta, _corrupt_nan_weights],
-    ids=["garbage", "truncated", "missing-meta", "nan-weights"],
+    [
+        _corrupt_garbage,
+        _corrupt_truncated,
+        _corrupt_missing_meta,
+        _corrupt_nan_weights,
+        _corrupt_meta_type_error,
+        _corrupt_meta_overflow,
+    ],
+    ids=[
+        "garbage",
+        "truncated",
+        "missing-meta",
+        "nan-weights",
+        "meta-type-error",
+        "meta-overflow",
+    ],
 )
 def test_neural_weights_corrupt_npz_warns_cleanly(tmp_path, monkeypatch, corrupt):
     pytest.importorskip("numpy")

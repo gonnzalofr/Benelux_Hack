@@ -1243,7 +1243,15 @@ def check_neural_weights(
     except ImportError as error:
         rep.report("WARN", f"cannot dry-load {source} ({error}). Fix: pip install numpy")
         return None
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as error:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        EOFError,
+        TypeError,
+        OverflowError,
+        zipfile.BadZipFile,
+    ) as error:
         report_fetch(
             f"{source} failed to load ({type(error).__name__}: {error}). Cause: corrupt or "
             "partial copy, or an incompatible export"
