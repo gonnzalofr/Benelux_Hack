@@ -1017,7 +1017,9 @@ def recommended_env(
     # The plane is a fit: where the glass sits below it (the centre was 0.95 mm below on the
     # bench) a press of 0.5 mm stops short of the glass. Press at least the worst residual deeper.
     worst = max((abs(r) for r in result.residuals if math.isfinite(r)), default=0.0)
-    press_mm = max(press_mm, math.ceil((worst + PRESS_RESIDUAL_MARGIN_MM) * 10.0) / 10.0)
+    # round() first: a float residual like 1e-14 must not push 0.5 up to 0.6 mm.
+    needed = round((worst + PRESS_RESIDUAL_MARGIN_MM) * 10.0, 6)
+    press_mm = max(press_mm, math.ceil(needed) / 10.0)
     values = {"DOBOT_TABLET_Z": result.tablet_z, "DOBOT_PRESS_MM": press_mm}
     tap_z = result.tablet_z - press_mm
     z_min = workspace_z_min
