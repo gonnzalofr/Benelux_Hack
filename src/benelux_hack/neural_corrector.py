@@ -1108,7 +1108,7 @@ class NeuralCorrector:
         self.max_outlier_mm = max_outlier_mm
         self._history: deque[tuple[Point, Point, Point]] = deque(maxlen=self.context_len)
         self._last_command: Point | None = None
-        self._last_target: Point | None = None
+        self._last_delta: Point | None = None
         self._outlier_gate = OutlierGate()
         self.skipped_outliers: int = 0
         self.last_bump_prob: float = 0.0
@@ -1231,7 +1231,7 @@ class NeuralCorrector:
         """Clear rolling context and counters for a fresh episode."""
         self._history.clear()
         self._last_command = None
-        self._last_target = None
+        self._last_delta = None
         self._outlier_gate.reset()
         self.skipped_outliers = 0
         self.last_bump_prob = 0.0
@@ -1242,10 +1242,9 @@ class NeuralCorrector:
 
     def command(self, target: Point) -> Point:
         """Return the corrected command (mm) for `target`, clamped to `max_correction_mm`."""
+        self._last_delta = None
         if not (math.isfinite(target[0]) and math.isfinite(target[1])):
-            self._last_target = None
             return target
-        self._last_target = target
         history_rows = build_history_rows(self._history, self.centre, self.context_len)
         query_row = build_query_row(target, self.centre)
         delta, bump_logit = self._predictor(history_rows, query_row)
@@ -1255,12 +1254,14 @@ class NeuralCorrector:
         cmd = (target[0] + delta[0], target[1] + delta[1])
         if not (math.isfinite(cmd[0]) and math.isfinite(cmd[1])):
             return target
+        if self._history:
+            self._last_delta = (float(delta[0]), float(delta[1]))
         return _clamp_correction(target, cmd, self.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
         """Record a measured `(command, touch)` pair in mm, skipping non-finite or stray touches."""
-        predicted = self._last_target if self._last_target is not None else command
-        self._last_target = None
+        last_delta = self._last_delta
+        self._last_delta = None
         if not (math.isfinite(command[0]) and math.isfinite(command[1])):
             self.skipped_outliers += 1
             return
@@ -1270,6 +1271,11 @@ class NeuralCorrector:
             else (command[0] - self._last_command[0], command[1] - self._last_command[1])
         )
         self._last_command = command
+        predicted = (
+            (command[0] - last_delta[0], command[1] - last_delta[1])
+            if last_delta is not None
+            else command
+        )
         decision = self._outlier_gate.evaluate(
             command,
             touch,

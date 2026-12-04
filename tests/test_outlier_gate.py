@@ -463,7 +463,7 @@ def test_non_finite_command_or_touch_rejected_safely(kind, command, touch):
         assert corrector.history_len == 0
 
 
-def test_neural_reset_clears_pending_gate_and_last_target():
+def test_neural_reset_clears_pending_gate_and_last_delta():
     corrector = _make_neural()
     cmd = corrector.command((220.0, 0.0))
     corrector.update(cmd, (cmd[0] + 35.0, cmd[1]))
@@ -472,7 +472,7 @@ def test_neural_reset_clears_pending_gate_and_last_target():
 
     corrector.reset()
     assert corrector.skipped_outliers == 0
-    assert corrector._last_target is None
+    assert corrector._last_delta is None
     assert corrector._outlier_gate.pending_offset is None
 
     # After reset, an identical +35 mm touch must NOT pair with the pre-reset candidate.
@@ -480,6 +480,64 @@ def test_neural_reset_clears_pending_gate_and_last_target():
     corrector.update(cmd2, (cmd2[0] + 35.0, cmd2[1]))
     assert corrector.skipped_outliers == 1
     assert corrector.history_len == 0
+
+
+def test_neural_clamped_large_offset_accepts_every_consecutive_touch_pure_python():
+    """When delta=-45 mm is clamped to -15 mm, command - delta predicts target + 30 mm cleanly."""
+    # Offset = +45 mm (> 15 + 25 = 40 mm), so using target alone as predicted would give
+    # innov = 30 mm > 25 mm and drop every second ordinary tap!
+    corrector = NeuralCorrector(
+        lambda _h, _q: ((-45.0, 0.0), 0.0),
+        centre=CENTRE_MM,
+        max_correction_mm=15.0,
+        max_outlier_mm=25.0,
+    )
+    # Seed history with one valid warm-up tap so the corrector has episode context.
+    corrector.update((220.0, 0.0), (222.0, 0.0))
+    assert corrector.history_len == 1
+    assert corrector.skipped_outliers == 0
+
+    for idx in range(6):
+        target = (220.0 + idx * 2.0, -5.0 + idx)
+        cmd = corrector.command(target)
+        assert distance(cmd, target) == pytest.approx(15.0)
+        assert cmd == pytest.approx((target[0] - 15.0, target[1]))
+        # True touch lands at cmd + 45 mm = target + 30 mm; command - (-45) predicts exact landing.
+        touch = (cmd[0] + 45.0, cmd[1])
+        corrector.update(cmd, touch)
+
+    assert corrector.skipped_outliers == 0
+    assert corrector.history_len == 7
+
+
+def test_neural_clamped_large_offset_accepts_every_consecutive_touch_numpy():
+    """NumPy NeuralCorrector with delta=-45 mm clamped to -15 mm accepts consecutive taps."""
+    np = pytest.importorskip("numpy")
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=8, seed=11
+    )
+    # Zero out final projection weight and set bias so forward() outputs exact (-45.0, 0.0) mm
+    # (output is scaled by ERR_SCALE_MM = 10.0).
+    weights.params["correction_head.2.weight"] = np.zeros((2, 8), dtype=np.float32)
+    weights._wt["correction_head.2.weight"] = np.zeros((8, 2), dtype=np.float32)
+    weights.params["correction_head.2.bias"] = np.array([-4.5, 0.0], dtype=np.float32)
+
+    corrector = NeuralCorrector.from_numpy_weights(
+        weights, max_correction_mm=15.0, max_outlier_mm=25.0
+    )
+    # Seed history so the model has in-context observations.
+    corrector.update((220.0, 0.0), (221.0, 0.0))
+    assert corrector.history_len == 1
+
+    for idx in range(6):
+        target = (215.0 + idx * 3.0, 10.0 - idx * 2.0)
+        cmd = corrector.command(target)
+        assert distance(cmd, target) == pytest.approx(15.0, rel=1e-4)
+        touch = (cmd[0] + 45.0, cmd[1])
+        corrector.update(cmd, touch)
+
+    assert corrector.skipped_outliers == 0
+    assert corrector.history_len == 7
 
 
 def test_neural_corrector_with_numpy_weights_applies_shared_outlier_gate():
