@@ -66,6 +66,7 @@ DEFAULT_PLAN_TRIALS = 100
 SERVICE_START_TIMEOUT_S = 20.0
 SERVICE_POLL_S = 0.25
 FINETUNE_HOURS = 0.17  # ~10 minutes
+LIVE_CHART_TITLE_MARKER = "<title>Tap Bench Accuracy</title>"
 
 
 @dataclass
@@ -151,7 +152,14 @@ def check_tablet_app(rep: Reporter, ctx: Context) -> None:
     check_app_and_screen(rep, timeout=ctx.timeout, level="WARN", lan_ip=ctx.lan_ip)
     port = chart_port()
     if preflight.port_listening(port):
-        rep.report("OK", f"live chart listening on http://127.0.0.1:{port}/")
+        if _is_live_chart(port, timeout=ctx.timeout):
+            rep.report("OK", f"live chart listening on http://127.0.0.1:{port}/")
+        else:
+            rep.report(
+                "WARN",
+                f"port {port} is in use by something that is not the live chart. "
+                "Fix: stop that process or set CHART_PORT=<free port> in .env",
+            )
     else:
         rep.report(
             "INFO",
@@ -243,17 +251,49 @@ def stop_command(pid: int) -> str:
     return f"taskkill /PID {pid} /T /F" if os.name == "nt" else f"kill {pid}"
 
 
+def _is_app_server(port: int, *, timeout: float = HTTP_TIMEOUT_S) -> bool:
+    try:
+        payload = preflight.probe_http_json(f"http://127.0.0.1:{port}/api/current", timeout=timeout)
+    except preflight.ProbeError:
+        return False
+    return "trial_id" in payload and "run_id" in payload
+
+
+def _is_live_chart(port: int, *, timeout: float = HTTP_TIMEOUT_S) -> bool:
+    try:
+        body = preflight.probe_http_text(f"http://127.0.0.1:{port}/", timeout=timeout)
+    except preflight.ProbeError:
+        return False
+    return LIVE_CHART_TITLE_MARKER in body
+
+
+def identify_service(svc: Service, *, timeout: float = HTTP_TIMEOUT_S) -> bool:
+    """Confirm that the TCP listener on `svc.port` is actually the expected service."""
+    if svc.key == "app_server":
+        return _is_app_server(svc.port, timeout=timeout)
+    if svc.key == "live_chart":
+        return _is_live_chart(svc.port, timeout=timeout)
+    return False
+
+
 def launch_services(
     services: list[Service],
     *,
     results_dir: Path,
     wait_s: float = SERVICE_START_TIMEOUT_S,
     listening: Callable[[int], bool] = preflight.port_listening,
+    identify: Callable[[Service], bool] | None = None,
     popen: Callable[..., Any] = subprocess.Popen,
     sleep: Callable[[float], None] = time.sleep,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Start each service whose port is free; leave running ones alone (idempotent)."""
+    """Start each service whose port is free; confirm identity before reporting running/started."""
+    probe_timeout = min(HTTP_TIMEOUT_S, max(0.2, wait_s))
+    verify = (
+        identify
+        if identify is not None
+        else (lambda svc: identify_service(svc, timeout=probe_timeout))
+    )
     outcomes = []
     for svc in services:
         outcome: dict[str, Any] = {
@@ -265,30 +305,76 @@ def launch_services(
             "log": None,
         }
         if listening(svc.port):
-            outcomes.append({**outcome, "status": "already running"})
+            if verify(svc):
+                outcomes.append({**outcome, "status": "already running"})
+            else:
+                outcomes.append(
+                    {
+                        **outcome,
+                        "status": f"port {svc.port} conflict: listener is not {svc.name}",
+                    }
+                )
             continue
         log_path = results_dir / "logs" / f"{svc.key}_{run_stamp(now)}.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as log:
-            proc = popen(
-                svc.argv,
-                cwd=str(REPO_ROOT),
-                env=_child_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                **_detach_kwargs(),
+        proc: Any = None
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log:
+                proc = popen(
+                    svc.argv,
+                    cwd=str(REPO_ROOT),
+                    env=_child_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    **_detach_kwargs(),
+                )
+        except OSError as error:
+            outcomes.append(
+                {
+                    **outcome,
+                    "status": f"could not start: {error}",
+                    "pid": getattr(proc, "pid", None) if proc is not None else None,
+                    "log": display_path(log_path),
+                }
             )
+            continue
         status = f"not answering after {wait_s:g} s"
+        saw_unverified_listener = False
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
-            if listening(svc.port):
-                status = "started"
+            if proc.poll() is not None:
+                if listening(svc.port):
+                    if verify(svc):
+                        status = (
+                            f"port {svc.port} conflict: exited with code {proc.returncode} "
+                            f"(another {svc.name} instance took the port)"
+                        )
+                    else:
+                        status = (
+                            f"port {svc.port} conflict: exited with code {proc.returncode} "
+                            "(another process took the port)"
+                        )
+                else:
+                    status = f"exited with code {proc.returncode}"
                 break
+            if listening(svc.port):
+                if verify(svc):
+                    if proc.poll() is not None:
+                        status = (
+                            f"port {svc.port} conflict: exited with code {proc.returncode} "
+                            f"(another {svc.name} instance took the port)"
+                        )
+                    else:
+                        status = "started"
+                    break
+                saw_unverified_listener = True
+            sleep(SERVICE_POLL_S)
+        else:
             if proc.poll() is not None:
                 status = f"exited with code {proc.returncode}"
-                break
-            sleep(SERVICE_POLL_S)
+            elif saw_unverified_listener or (listening(svc.port) and not verify(svc)):
+                status = f"port {svc.port} conflict: listener is not {svc.name}"
         outcomes.append(
             {**outcome, "status": status, "pid": proc.pid, "log": display_path(log_path)}
         )
@@ -306,7 +392,13 @@ def print_services(outcomes: list[dict[str, Any]]) -> None:
                 f"{out['log']}; stop: {stop_command(out['pid'])})"
             )
         else:
-            print(f"FAIL  {out['name']} {out['status']}: see {out['log']}")
+            details: list[str] = []
+            if out.get("pid") is not None:
+                details.append(f"pid {out['pid']}; stop: {stop_command(out['pid'])}")
+            if out.get("log"):
+                details.append(f"see {out['log']}")
+            suffix = f" ({', '.join(details)})" if details else ""
+            print(f"FAIL  {out['name']} {out['status']}{suffix}")
 
 
 # -- --plan-data-run -----------------------------------------------------------------------------
@@ -332,6 +424,12 @@ def data_run_plan(
     port = chart_port()
     # --level-file drives the local arm only; the Jetson service keeps its own tablet height.
     level_flag = "" if remote else f" --level-file {level}"
+    gate_cal_flags = "" if remote else f" --anchor-file {anchor} --level-file {level}"
+    results_flag = (
+        ""
+        if results_dir.resolve() == (REPO_ROOT / "results").resolve()
+        else f" --results-dir {_arg(results_dir)}"
+    )
     bench = "python scripts/run_tap_bench.py --tapper dobot"
 
     lines = [
@@ -355,14 +453,17 @@ def data_run_plan(
         "  # hold the unlock button, put the stylus ~0.5-1 mm above the red dot (not touching):",
         f"  python scripts/tablet_probe.py --save-anchor --anchor-file {anchor}   # read-only",
         "  python scripts/ipad_screen.py app                 # centre mode ignores touches (423)",
-        "  # saved z below -80 mm (tall pen holder)? add DOBOT_Z_MIN=-115 to .env first",
+        f"  # {preflight.tablet_z_floor_advice()}",
         f"  python scripts/tablet_probe.py --anchor-file {anchor} --out {level}   # plan only",
         f"  python scripts/tablet_probe.py --anchor-file {anchor} --out {level} "
         "--max-travel 8 --yes   # centre + 4 corners",
         "  # copy the printed DOBOT_TABLET_Z=... line into .env, then:",
-        "  python scripts/demo_preflight.py                  # must PASS before (b)",
+        f"  python scripts/demo_preflight.py{results_flag}{gate_cal_flags}"
+        "   # must PASS before (b)",
         "",
         f"(b) {trials} real taps, classical baseline (--corrector affine)",
+        "  # stop the chart from --launch-services first (use the stop command printed under "
+        "Services)",
         f"  python scripts/live_chart.py --port {port} --csv {affine_csv}",
         f"  {bench} --corrector affine --trials {trials} --calibrate{level_flag} "
         f"--out {affine_csv}",
@@ -441,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         "ipad_url": ipad_url(ctx.lan_ip),
     }
     exit_code = 0
+    launch_ok = True
 
     if args.launch_services:
         try:
@@ -451,7 +553,8 @@ def main(argv: list[str] | None = None) -> int:
         report["services"] = outcomes
         if not args.json:
             print_services(outcomes)
-        if any(o["status"] not in ("started", "already running") for o in outcomes):
+        launch_ok = all(o["status"] in ("started", "already running") for o in outcomes)
+        if not launch_ok:
             exit_code = 1
 
     if args.plan_data_run and not args.launch_services:
@@ -461,13 +564,14 @@ def main(argv: list[str] | None = None) -> int:
         failures = count_levels(sections, "FAIL")
         warnings = count_levels(sections, "WARN")
         report.update(sections=sections, failures=failures, warnings=warnings)
-        report["ready"] = failures == 0
+        report["ready"] = failures == 0 and launch_ok
         if failures:
             exit_code = 1
         if not args.json:
+            launch_note = " (service launch failed)" if not launch_ok else ""
             print(
-                f"\nConnect-and-go: {failures} FAIL, {warnings} WARN. Fix FAIL lines first "
-                "(each names its fix); iPad URL: " + report["ipad_url"]
+                f"\nConnect-and-go: {failures} FAIL, {warnings} WARN{launch_note}. Fix FAIL lines "
+                "first (each names its fix); iPad URL: " + report["ipad_url"]
             )
 
     if args.plan_data_run:

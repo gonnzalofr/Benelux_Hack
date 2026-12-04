@@ -1000,6 +1000,19 @@ def test_board_json_and_camera_frame_validity(tmp_path, monkeypatch):
     assert any("board.json is unreadable" in m for m in _messages(rep_corrupt, "WARN"))
     assert not any("camera_frame" in r.message for r in rep_corrupt.results)
 
+    # Overflowing float (1e309 -> inf) or zero squares must warn instead of raising.
+    for bad_board in (
+        '{"screen_px": [1e309, 1640], "mm_per_px": 0.0962, "fullscreen": true}',
+        json.dumps({**_board_record(), "squares": [0, 6]}),
+    ):
+        (tmp_path / "board.json").write_text(bad_board, encoding="utf-8")
+        rep_overflow = preflight.Reporter(quiet=True)
+        preflight.check_cameras_and_jetson(
+            rep_overflow, results_dir=tmp_path, include_camera_frame=False
+        )
+        assert rep_overflow.failures == 0
+        assert any("board.json is unreadable" in m for m in _messages(rep_overflow, "WARN"))
+
 
 def test_serial_port_classification_and_listing():
     assert preflight.classify_serial_port("USB-SERIAL CH340 (COM7)") == "usb-serial"
@@ -1051,24 +1064,107 @@ def test_tablet_z_missing_or_below_floor_prints_anchor_probe_sequence(monkeypatc
     assert preflight.check_dobot_tablet_z(rep) is None
     infos = " | ".join(_messages(rep, "INFO"))
     assert "tablet_probe.py --save-anchor" in infos
-    assert "DOBOT_Z_MIN=-115" in infos
+    assert "down to -140 mm" in infos and "DOBOT_Z_MIN=-115" not in infos
     assert "tablet_probe.py --anchor-file --max-travel 8 --yes" in infos
 
-    _patch_env(monkeypatch, {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-100"})
+    # Surface z=-120 mm needs a floor below -121 mm (not a hardcoded -115 mm).
+    _patch_env(monkeypatch, {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-120"})
     rep_low = preflight.Reporter(quiet=True)
     assert preflight.check_dobot_tablet_z(rep_low, require_present=True) is None
     assert rep_low.failures == 1
     infos_low = " | ".join(_messages(rep_low, "INFO"))
-    assert "DOBOT_TABLET_Z=-100 mm is below the z floor -80 mm" in infos_low
-    assert "DOBOT_Z_MIN=-115" in infos_low
+    assert "DOBOT_TABLET_Z=-120 mm is below the z floor -80 mm" in infos_low
+    assert "DOBOT_Z_MIN=-130" in infos_low and "DOBOT_Z_MIN=-115" not in infos_low
 
+    # Following the computed recommendation makes validation pass.
     _patch_env(
         monkeypatch,
-        {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-100", "DOBOT_Z_MIN": "-115"},
+        {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-120", "DOBOT_Z_MIN": "-130"},
     )
     rep_fixed = preflight.Reporter(quiet=True)
-    assert preflight.check_dobot_tablet_z(rep_fixed) == -100.0
+    assert preflight.check_dobot_tablet_z(rep_fixed) == -120.0
     assert rep_fixed.failures == 0
+
+    # Surface above floor (-79.5) whose tap depth (-80.5) crosses the floor also gets computed fix.
+    _patch_env(monkeypatch, {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-79.5"})
+    rep_tap = preflight.Reporter(quiet=True)
+    assert preflight.check_dobot_tablet_z(rep_tap) is None
+    assert rep_tap.failures == 1
+    infos_tap = " | ".join(_messages(rep_tap, "INFO"))
+    assert "tap z -80.5 mm" in infos_tap and "DOBOT_Z_MIN=-90" in infos_tap
+
+    # Surface whose tap depth falls below HARD_Z_MIN_RANGE (-140 mm) directs hardware adjustment.
+    _patch_env(monkeypatch, {"DOBOT_PORT": "FAKE_DOBOT_PORT", "DOBOT_TABLET_Z": "-139.5"})
+    rep_hard = preflight.Reporter(quiet=True)
+    assert preflight.check_dobot_tablet_z(rep_hard) is None
+    assert rep_hard.failures == 1
+    infos_hard = " | ".join(_messages(rep_hard, "INFO"))
+    assert "hard limit -140 mm" in infos_hard and "pen holder" in infos_hard
+    assert "add DOBOT_Z_MIN=" not in infos_hard
+
+
+def test_neural_fetch_commands_quote_local_destinations_with_spaces_or_shell_chars(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    _patch_env(monkeypatch, {"CLOUDSDK_CORE_PROJECT": "demo-project"})
+
+    spaced = tmp_path / "Friday Models" / "neural_best.npz"
+    cmds = preflight.neural_fetch_commands(spaced)
+    assert '"Friday Models/neural_best.npz"' in cmds[1]
+    assert '"Friday Models/neural_best_summary.json"' in cmds[2]
+
+    dollar = tmp_path / "Friday $Team" / "neural_best.npz"
+    cmds_dollar = preflight.neural_fetch_commands(dollar)
+    assert "'Friday $Team/neural_best.npz'" in cmds_dollar[1]
+    assert "'Friday $Team/neural_best_summary.json'" in cmds_dollar[2]
+
+
+def test_check_neural_weights_handles_stat_errors_without_aborting(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    from benelux_hack.neural_corrector import NeuralCorrector
+
+    _patch_env(monkeypatch, {})
+    weights = _write_tiny_npz(tmp_path / "neural_best.npz")
+
+    # Vanished checkpoint right after the forward pass warns as unavailable and returns None.
+    real_command = NeuralCorrector.command
+
+    def command_then_remove(self: NeuralCorrector, target: tuple[float, float]):
+        result = real_command(self, target)
+        weights.unlink()
+        return result
+
+    monkeypatch.setattr(NeuralCorrector, "command", command_then_remove)
+    rep_missing = preflight.Reporter(quiet=True)
+    assert preflight.check_neural_weights(rep_missing, path=weights) is None
+    assert rep_missing.failures == 0
+    assert any("no longer present" in m for m in _messages(rep_missing, "WARN"))
+    assert any("gcloud compute scp" in m for m in _messages(rep_missing, "INFO"))
+
+    # Non-FileNotFoundError metadata error after forward pass omits size but still reports OK.
+    weights2 = _write_tiny_npz(tmp_path / "neural_best_perm.npz")
+    after_forward = {"ready": False}
+
+    def command_then_flag(self: NeuralCorrector, target: tuple[float, float]):
+        result = real_command(self, target)
+        after_forward["ready"] = True
+        return result
+
+    real_stat = Path.stat
+
+    def stat_perm_after_forward(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == weights2 and after_forward["ready"]:
+            raise PermissionError("metadata unavailable")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(NeuralCorrector, "command", command_then_flag)
+    monkeypatch.setattr(Path, "stat", stat_perm_after_forward)
+    rep_perm = preflight.Reporter(quiet=True)
+    loaded = preflight.check_neural_weights(rep_perm, path=weights2)
+    assert loaded is not None and rep_perm.failures == 0
+    oks = _messages(rep_perm, "OK")
+    assert any("neural weights load" in m and "KB" not in m for m in oks)
 
 
 def test_ipad_hints_name_lan_url_and_one_line_fix(monkeypatch):

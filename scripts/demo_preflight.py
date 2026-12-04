@@ -191,20 +191,29 @@ def check_calibration_files(
     results_dir: Path,
     *,
     active_tablet_z: float | None = None,
+    level_file: Path | None = None,
+    anchor_file: Path | None = None,
 ) -> None:
-    """Summarize `results/tablet_level.json` and `results/tablet_anchor.json` (tilt & height)."""
-    level_path = results_dir / "tablet_level.json"
+    """Summarize `tablet_level.json` and `tablet_anchor.json` (or explicit override paths)."""
+    level_path = level_file if level_file is not None else results_dir / "tablet_level.json"
+    level_name = level_path.name
     if not level_path.is_file():
-        rep.report(
-            "WARN",
-            f"{level_path.name} not found in {results_dir}: run scripts/tablet_probe.py to verify "
-            "tilt and glass height",
-        )
+        if level_file is not None:
+            rep.report(
+                "FAIL",
+                f"{display_path(level_path)} not found: run scripts/tablet_probe.py to create it",
+            )
+        else:
+            rep.report(
+                "WARN",
+                f"{level_name} not found in {results_dir}: run scripts/tablet_probe.py to verify "
+                "tilt and glass height",
+            )
     else:
         try:
             record = _load_json_dict(level_path)
         except (OSError, ValueError) as error:
-            rep.report("FAIL", f"{level_path.name} is unreadable or invalid JSON ({error})")
+            rep.report("FAIL", f"{level_name} is unreadable or invalid JSON ({error})")
         else:
             tilt = finite_number(record.get("tilt_deg"))
             centre = record.get("centre") if isinstance(record.get("centre"), dict) else {}
@@ -222,7 +231,7 @@ def check_calibration_files(
                 if r is not None
             ]
             max_res = max(residuals) if residuals else None
-            warnings = _parse_warnings_field(level_path.name, record, rep)
+            warnings = _parse_warnings_field(level_name, record, rep)
             parts: list[str] = []
             if centre_z is not None:
                 parts.append(f"centre z={centre_z:.2f} mm")
@@ -240,9 +249,9 @@ def check_calibration_files(
                 or (max_res is not None and max_res > RESIDUAL_WARN_MM)
                 or bool(warnings)
             )
-            rep.report("WARN" if has_issue else "OK", f"tablet_level.json: {summary}")
+            rep.report("WARN" if has_issue else "OK", f"{level_name}: {summary}")
             for warning in warnings:
-                rep.report("WARN", f"tablet_level.json warning: {warning}")
+                rep.report("WARN", f"{level_name} warning: {warning}")
             ref_z = rec_z if rec_z is not None else centre_z
             if (
                 active_tablet_z is not None
@@ -251,24 +260,32 @@ def check_calibration_files(
             ):
                 rep.report(
                     "WARN",
-                    f"active tablet z ({active_tablet_z:.2f} mm) differs from tablet_level.json "
+                    f"active tablet z ({active_tablet_z:.2f} mm) differs from {level_name} "
                     f"({ref_z:.2f} mm) by {abs(active_tablet_z - ref_z):.2f} mm",
                 )
 
-    anchor_path = results_dir / "tablet_anchor.json"
+    anchor_path = anchor_file if anchor_file is not None else results_dir / "tablet_anchor.json"
+    anchor_name = anchor_path.name
     if not anchor_path.is_file():
-        rep.report("INFO", f"{anchor_path.name} not found in {results_dir} (optional anchor file)")
+        if anchor_file is not None:
+            rep.report(
+                "FAIL",
+                f"{display_path(anchor_path)} not found: run scripts/tablet_probe.py "
+                "--save-anchor to create it",
+            )
+        else:
+            rep.report("INFO", f"{anchor_name} not found in {results_dir} (optional anchor file)")
     else:
         try:
             record = _load_json_dict(anchor_path)
         except (OSError, ValueError) as error:
-            rep.report("FAIL", f"{anchor_path.name} is unreadable or invalid JSON ({error})")
+            rep.report("FAIL", f"{anchor_name} is unreadable or invalid JSON ({error})")
         else:
             anchor_z = _extract_anchor_z(record)
             z_above = finite_number(record.get("z_above_glass"))
             tilt = finite_number(record.get("tilt_deg"))
             xy = _extract_anchor_xy(record)
-            warnings = _parse_warnings_field(anchor_path.name, record, rep)
+            warnings = _parse_warnings_field(anchor_name, record, rep)
             stamp = record.get("timestamp") or record.get("saved_at")
             parts = []
             if anchor_z is not None:
@@ -291,9 +308,9 @@ def check_calibration_files(
                 parts.append(f"at {stamp}")
             summary = ", ".join(parts) or f"keys={sorted(record)}"
             has_issue = (tilt is not None and tilt > TILT_WARN_DEG) or bool(warnings)
-            rep.report("WARN" if has_issue else "OK", f"tablet_anchor.json: {summary}")
+            rep.report("WARN" if has_issue else "OK", f"{anchor_name}: {summary}")
             for warning in warnings:
-                rep.report("WARN", f"tablet_anchor.json warning: {warning}")
+                rep.report("WARN", f"{anchor_name} warning: {warning}")
             if (
                 active_tablet_z is not None
                 and anchor_z is not None
@@ -301,7 +318,7 @@ def check_calibration_files(
             ):
                 rep.report(
                     "WARN",
-                    f"active tablet z ({active_tablet_z:.2f} mm) differs from tablet_anchor.json "
+                    f"active tablet z ({active_tablet_z:.2f} mm) differs from {anchor_name} "
                     f"({anchor_z:.2f} mm) by {abs(active_tablet_z - anchor_z):.2f} mm",
                 )
 
@@ -350,7 +367,8 @@ def format_demo_commands(
         f"Friday Demo v1 commands (--corrector affine, matching --jump-mm {jump} & ?bump={jump}):",
         "  1. Tablet app (if not running):",
         "     python app/server.py",
-        "  2. Live chart on the run's CSV (open in browser / projector):",
+        "  2. Live chart on the run's CSV (stop any chart already on this port, e.g. from "
+        "--launch-services; open in browser / projector):",
         f"     python scripts/live_chart.py --port {port} --csv {affine_csv}",
         f"     URL: http://127.0.0.1:{port}/?bump={jump}",
         "  3. Live Dobot demo run, safe baseline (dry-run checklist first; add --yes only",
@@ -385,6 +403,8 @@ def run_preflight(
     *,
     app_url: str | None = None,
     results_dir: Path | None = None,
+    level_file: Path | None = None,
+    anchor_file: Path | None = None,
     timeout: float = HTTP_TIMEOUT_S,
     quiet: bool = False,
 ) -> tuple[Reporter, str | None, NeuralWeights | None]:
@@ -392,7 +412,13 @@ def run_preflight(
     rep = Reporter(quiet=quiet)
     results = results_dir or (config.REPO_ROOT / "results")
     active_z = check_env_and_dobot(rep, timeout=timeout)
-    check_calibration_files(rep, results, active_tablet_z=active_z)
+    check_calibration_files(
+        rep,
+        results,
+        active_tablet_z=active_z,
+        level_file=level_file,
+        anchor_file=anchor_file,
+    )
     resolved_app = check_app_and_screen(rep, app_url=app_url, timeout=timeout)
     check_cameras_and_jetson(rep, results_dir=results, timeout=timeout)
     neural = check_neural_weights(rep, results_dir=results)
@@ -767,6 +793,16 @@ def main(argv: list[str] | None = None) -> int:
         help="directory containing tablet_level.json / tablet_anchor.json (default: results/)",
     )
     parser.add_argument(
+        "--level-file",
+        type=Path,
+        help="explicit tablet level JSON to validate (default: <results-dir>/tablet_level.json)",
+    )
+    parser.add_argument(
+        "--anchor-file",
+        type=Path,
+        help="explicit tablet anchor JSON to validate (default: <results-dir>/tablet_anchor.json)",
+    )
+    parser.add_argument(
         "--jump-mm",
         type=float,
         default=DEFAULT_JUMP_MM,
@@ -802,6 +838,8 @@ def main(argv: list[str] | None = None) -> int:
     rep, resolved_app, neural = run_preflight(
         app_url=args.app_url,
         results_dir=args.results_dir,
+        level_file=args.level_file,
+        anchor_file=args.anchor_file,
         timeout=args.timeout,
     )
     print()

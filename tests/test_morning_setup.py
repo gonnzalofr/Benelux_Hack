@@ -179,7 +179,12 @@ def test_plan_data_run_never_names_an_existing_file(tmp_path, offline):
     assert "--corrector neural --weights" in plan
     assert "python -m benelux_hack.bench_fit" in plan
     assert "gcloud compute scp sim-l4:" in plan  # weights missing: fetch first
+    gate_line = next(line for line in plan.splitlines() if "demo_preflight.py" in line)
+    assert "--results-dir" in gate_line
+    assert "--anchor-file" in gate_line and "tablet_anchor_2.json" in gate_line
+    assert "--level-file" in gate_line and "tablet_level_2.json" in gate_line
     bench_section = plan.split("\n(b) ")[1].split("\n(c) ")[0]
+    assert "stop the chart from --launch-services" in bench_section
     assert "run_tap_bench.py" in bench_section
     assert "--yes" not in bench_section  # bench runs print their checklist first
 
@@ -269,6 +274,7 @@ def test_launch_services_is_idempotent(tmp_path):
             results_dir=tmp_path,
             wait_s=5.0,
             listening=lambda port: port in up,
+            identify=lambda svc: svc.port in up,
             popen=fake_popen,
             sleep=lambda _s: None,
             now=NOW,
@@ -328,6 +334,201 @@ def test_main_launch_services_json_includes_services_and_status(
     rc = morning.main(["--launch-services", "--json", "--results-dir", str(tmp_path)])
     report = json.loads(capsys.readouterr().out)
     assert rc == 0
+    assert report["ready"] is True
     assert len(calls) == 1 and [s.key for s in calls[0]] == ["app_server", "live_chart"]
     assert [s["status"] for s in report["services"]] == ["already running"] * 2
     assert len(report["sections"]) == 6
+
+
+def test_main_launch_services_failure_sets_ready_false_even_without_status_fails(
+    tmp_path, offline, monkeypatch, capsys
+):
+    morning = load_morning()
+
+    def fake_launch(services: list[Any], *, results_dir: Path) -> list[dict[str, Any]]:
+        return [
+            {"service": services[0].key, "name": services[0].name, "status": "started"},
+            {"service": services[1].key, "name": services[1].name, "status": "exited with code 1"},
+        ]
+
+    monkeypatch.setattr(morning, "launch_services", fake_launch)
+
+    rc = morning.main(["--launch-services", "--json", "--results-dir", str(tmp_path)])
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert report["failures"] == 0
+    assert report["ready"] is False
+
+
+def test_launch_services_records_oserror_and_preserves_prior_outcomes(tmp_path, capsys):
+    morning = load_morning()
+    up: set[int] = set()
+
+    def flaky_popen(argv: list[str], **kwargs: Any) -> FakeProc:
+        if "server.py" in argv[-1]:
+            up.add(5999)
+            return FakeProc(pid=101)
+        raise OSError("spawn permission denied")
+
+    outcomes = morning.launch_services(
+        _services(morning),
+        results_dir=tmp_path,
+        wait_s=1.0,
+        listening=lambda port: port in up,
+        identify=lambda svc: svc.port in up,
+        popen=flaky_popen,
+        sleep=lambda _s: None,
+        now=NOW,
+    )
+    assert outcomes[0]["status"] == "started" and outcomes[0]["pid"] == 101
+    assert outcomes[1]["status"] == "could not start: spawn permission denied"
+    assert outcomes[1]["pid"] is None
+    assert outcomes[1]["log"].endswith("live_chart_20261204_0910.log")
+    morning.print_services(outcomes)
+    out = capsys.readouterr().out
+    assert "OK    started tablet app" in out
+    assert "FAIL  live chart could not start: spawn permission denied" in out
+
+
+def test_launch_services_reports_port_conflict_before_and_after_spawn(tmp_path, capsys):
+    morning = load_morning()
+    launched: list[list[str]] = []
+
+    # Case 1: unrelated process already holds the port -> no launch, conflict reported.
+    outcomes = morning.launch_services(
+        _services(morning)[:1],
+        results_dir=tmp_path,
+        wait_s=0.1,
+        listening=lambda _port: True,
+        identify=lambda _svc: False,
+        popen=lambda argv, **kw: launched.append(argv) or FakeProc(pid=1),
+        sleep=lambda _s: None,
+        now=NOW,
+    )
+    assert launched == []
+    assert "conflict" in outcomes[0]["status"]
+    assert outcomes[0]["pid"] is None and outcomes[0]["log"] is None
+    morning.print_services(outcomes)
+    out = capsys.readouterr().out
+    assert "FAIL  tablet app port 5999 conflict" in out and "see None" not in out
+
+    # Case 2: unrelated process takes port after initial check and our spawned proc exits.
+    checks = {"n": 0}
+
+    def port_taken_after_initial(_port: int) -> bool:
+        checks["n"] += 1
+        return checks["n"] > 1
+
+    outcomes2 = morning.launch_services(
+        _services(morning)[:1],
+        results_dir=tmp_path,
+        wait_s=0.1,
+        listening=port_taken_after_initial,
+        identify=lambda _svc: False,
+        popen=lambda argv, **kw: FakeProc(pid=88, returncode=1),
+        sleep=lambda _s: None,
+        now=NOW,
+    )
+    assert outcomes2[0]["status"] != "started"
+    assert "conflict" in outcomes2[0]["status"] and "exited with code 1" in outcomes2[0]["status"]
+
+    # Case 3: another instance of the same service takes the port and our spawned proc exits.
+    checks2 = {"n": 0}
+
+    def same_service_raced(_port: int) -> bool:
+        checks2["n"] += 1
+        return checks2["n"] > 1
+
+    outcomes3 = morning.launch_services(
+        _services(morning)[:1],
+        results_dir=tmp_path,
+        wait_s=0.1,
+        listening=same_service_raced,
+        identify=lambda _svc: True,
+        popen=lambda argv, **kw: FakeProc(pid=89, returncode=1),
+        sleep=lambda _s: None,
+        now=NOW,
+    )
+    assert outcomes3[0]["status"] != "started"
+    assert "conflict" in outcomes3[0]["status"]
+
+    # Case 4: unrelated process holds port while our proc is still alive -> conflict, not started.
+    checks3 = {"n": 0}
+
+    def taken_while_alive(_port: int) -> bool:
+        checks3["n"] += 1
+        return checks3["n"] > 1
+
+    outcomes4 = morning.launch_services(
+        _services(morning)[:1],
+        results_dir=tmp_path,
+        wait_s=0.05,
+        listening=taken_while_alive,
+        identify=lambda _svc: False,
+        popen=lambda argv, **kw: FakeProc(pid=90, returncode=None),
+        sleep=lambda _s: None,
+        now=NOW,
+    )
+    assert outcomes4[0]["status"] != "started"
+    assert "conflict" in outcomes4[0]["status"]
+
+
+def test_identify_service_verifies_real_http_identities():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    morning = load_morning()
+
+    def start_server(routes: dict[str, tuple[int, str, bytes]]):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                status, ctype, body = routes.get(self.path, (404, "text/plain", b"not found"))
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_port
+
+    app_srv, app_port = start_server(
+        {"/api/current": (200, "application/json", b'{"trial_id": 0, "run_id": "r1"}')}
+    )
+    chart_srv, chart_port = start_server(
+        {"/": (200, "text/html; charset=utf-8", b"<html><title>Tap Bench Accuracy</title></html>")}
+    )
+    other_srv, other_port = start_server(
+        {"/": (200, "text/html; charset=utf-8", b"<html><title>Unrelated App</title></html>")}
+    )
+    try:
+        assert morning.identify_service(morning.Service("app_server", "app", app_port, []))
+        assert not morning.identify_service(morning.Service("app_server", "app", other_port, []))
+        assert not morning.identify_service(morning.Service("app_server", "app", chart_port, []))
+
+        assert morning.identify_service(morning.Service("live_chart", "chart", chart_port, []))
+        assert not morning.identify_service(morning.Service("live_chart", "chart", other_port, []))
+        assert not morning.identify_service(morning.Service("live_chart", "chart", app_port, []))
+        assert not morning.identify_service(morning.Service("unknown", "x", app_port, []))
+    finally:
+        for srv in (app_srv, chart_srv, other_srv):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_plan_omits_results_dir_on_gate_for_default_results_dir(offline):
+    morning = load_morning()
+    lines = morning.data_run_plan(
+        results_dir=morning.REPO_ROOT / "results",
+        weights_path=morning.REPO_ROOT / "results" / "neural_best.npz",
+        neural=None,
+        now=NOW,
+    )
+    gate_line = next(line for line in lines if "demo_preflight.py" in line)
+    assert "--results-dir" not in gate_line
+    assert "--anchor-file" in gate_line and "--level-file" in gate_line

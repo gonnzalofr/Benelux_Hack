@@ -29,7 +29,7 @@ gcloud compute scp sim-l4:neural_runs/overnight/best_summary.json results/neural
 
 If `ls` shows a newer ablation folder (e.g. `exp2_wide_d192_l4/`) or another teammate's `/home/<user>/neural_runs/...` path, copy from that exact path instead. If the VM is already
 off, use the team's backup copy (work@vitruvian). No weights? The affine baseline still runs; only
-step 4 below waits. `results/neural_best.npz` is the default path; set `NEURAL_WEIGHTS=` in `.env`
+plan step (d) (the neural run) waits. `results/neural_best.npz` is the default path; set `NEURAL_WEIGHTS=` in `.env`
 to use another file.
 
 ## 08:35–09:10 Connect and go
@@ -67,16 +67,18 @@ to use another file.
    touching) and run `tablet_probe.py --save-anchor`, then **`ipad_screen.py app` before probing**
    (centre mode ignores touches with HTTP 423), then `tablet_probe.py --anchor-file ...
    --max-travel 8 --yes` (the probe automatically starts 5 mm above the saved pose, so 6 mm leaves
-   too little margin if the anchor sat >1 mm off the glass). Saved z below
-   -80 mm? Add `DOBOT_Z_MIN=-115` to `.env` first. Copy the printed `DOBOT_TABLET_Z=` into `.env`.
-7. **Gate** (1 min): `python scripts/demo_preflight.py` must say `PASSED`. It also prints the
+   too little margin if the anchor sat >1 mm off the glass). Saved z minus press depth (default 1 mm)
+   below -80 mm? Set `DOBOT_Z_MIN` in `.env` below `saved z - press` (down to `-140` mm; if lower
+   than `-140` mm, re-measure and adjust the pen holder). Copy the printed `DOBOT_TABLET_Z=` into `.env`.
+7. **Gate** (1 min): run the `python scripts/demo_preflight.py --anchor-file ... --level-file ...`
+   command printed at the end of plan step (a) — it must say `PASSED`. It also prints the
    ready-to-run affine and neural commands.
 
 ## 09:10–11:30 Data
 
 | When | Run | Notes |
 | --- | --- | --- |
-| 09:10 | Plan step (b): 100+ taps, `--corrector affine` | Chart on the same CSV (`--csv`). Re-run with `--yes` after the checklist |
+| 09:10 | Plan step (b): 100+ taps, `--corrector affine` | Stop the `--launch-services` chart first, then start the chart on the affine CSV (`--csv`). Re-run with `--yes` after the checklist |
 | ~09:40 | Plan step (c): `python -m benelux_hack.bench_fit <affine csv>` | Read-only. Note `noise_mm`, `bumps`, `recommended_jump_mm` |
 | ~09:45 | Plan step (d): 100+ taps, `--corrector neural --weights results/neural_best.npz` | Its own CSV; restart the chart on it |
 | while (d) runs | Optional plan step (e): ~10 min training anchored to the real taps (`--trials-csv`) | Own folder; switch weights only if its composite beats tonight's |
@@ -92,7 +94,7 @@ to use another file.
 | `DOBOT_PORT=... is not connected` | USB cable unplugged, or Windows gave it a new COM number | Read the `detected serial ports` line; set the port marked `likely Dobot` (CH340 / CH9102 / CP210x) as `DOBOT_PORT=` in `.env`. A Bluetooth COM port is never the arm |
 | `no serial ports detected` | Dobot off, cable unplugged, or driver missing | Switch the Dobot on, reseat USB, re-run |
 | `DOBOT_TABLET_Z not set` | Height not measured today | Plan step (a): anchor + probe, copy the printed line |
-| `DOBOT_TABLET_Z=... is below the z floor -80 mm` | Tall pen holder: the glass is lower than the default floor | Add `DOBOT_Z_MIN=-115` to `.env` |
+| `DOBOT_TABLET_Z=... is below the z floor ...` | Tall pen holder: the glass (or tap depth) is lower than the active floor | Set `DOBOT_Z_MIN` in `.env` to the value printed in `Fix` (below surface z minus press, down to `-140` mm), or re-measure and adjust the pen holder if below `-140` mm |
 | Probe never registers a touch | iPad left in centre mode (touches get HTTP 423), or finger mode on | `python scripts/ipad_screen.py app`; finger mode off |
 | `WorkspaceError: reach ... beyond 310 mm` during `--calibrate` | iPad centre too far off the arm's x axis | Slide the iPad to centre near (220, 0), re-save the anchor |
 | `tablet app not reachable` | `app/server.py` not running | `python scripts/morning_setup.py --launch-services` |

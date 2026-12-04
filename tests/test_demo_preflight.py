@@ -662,3 +662,128 @@ def test_unset_dobot_port_lists_detected_ports_and_env_line(tmp_path, monkeypatc
     assert any("neither DOBOT_PORT nor DOBOT_URL" in m for m in messages)
     assert "Fix: set this line in .env: DOBOT_PORT=FAKE_USB" in messages
     assert any("Fix 2:" in m and "--save-anchor" in m for m in messages)
+
+
+def test_check_calibration_files_uses_explicit_level_and_anchor_paths(tmp_path):
+    preflight = load_preflight()
+    # Stale default pair is clean, while explicit fresh pair has tilt/anchor warnings.
+    _write_level_json(tmp_path / "tablet_level.json", z=-52.0, tilt=0.1)
+    _write_anchor_json(tmp_path / "tablet_anchor.json", z=-52.0, tilt=0.1)
+
+    fresh_level = tmp_path / "tablet_level_2.json"
+    fresh_anchor = tmp_path / "tablet_anchor_2.json"
+    _write_level_json(fresh_level, z=-55.0, tilt=1.9)
+    fresh_anchor.write_text(
+        json.dumps({"centre": {"x": 220.0, "y": -32.0, "z": -55.0}}), encoding="utf-8"
+    )
+
+    rep = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(
+        rep,
+        tmp_path,
+        active_tablet_z=-52.0,
+        level_file=fresh_level,
+        anchor_file=fresh_anchor,
+    )
+    warns = " | ".join(r.message for r in rep.results if r.level == "WARN")
+    assert rep.failures == 0
+    assert "tablet_level_2.json: centre z=-55.00 mm, tilt=1.90 deg" in warns
+    assert "differs from tablet_level_2.json" in warns
+    assert "y=-32.0 mm" in warns
+    assert "tablet_level.json" not in warns and "tablet_anchor.json" not in warns
+
+    # Missing explicit level/anchor files must FAIL instead of falling back to old files.
+    rep_missing = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(
+        rep_missing,
+        tmp_path,
+        level_file=tmp_path / "tablet_level_3.json",
+        anchor_file=tmp_path / "tablet_anchor_3.json",
+    )
+    fails = [r.message for r in rep_missing.results if r.level == "FAIL"]
+    assert any("tablet_level_3.json" in m for m in fails)
+    assert any("tablet_anchor_3.json" in m for m in fails)
+
+
+def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, capsys):
+    preflight = load_preflight()
+    env_file = tmp_path / ".env"
+    env_file.write_text("# test\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    _write_level_json(results_dir / "tablet_level.json", z=-52.0, tilt=0.1)
+    _write_anchor_json(results_dir / "tablet_anchor.json", z=-52.0, tilt=0.1)
+    fresh_level = results_dir / "tablet_level_2.json"
+    fresh_anchor = results_dir / "tablet_anchor_2.json"
+    _write_level_json(fresh_level, z=-53.0, tilt=0.2)
+    _write_anchor_json(fresh_anchor, z=-53.0, tilt=0.2)
+
+    app_srv, app_url, _ = _start_json_server(
+        {
+            "/api/current": (200, {"trial_id": 0, "run_id": "r1"}),
+            "/api/screen": (
+                200,
+                {
+                    "mode": "app",
+                    "version": 1,
+                    "shown": {
+                        "version": 1,
+                        "mode": "app",
+                        "display": "fullscreen",
+                        "at": _fresh_timestamp(),
+                    },
+                },
+            ),
+        }
+    )
+    dobot_srv, dobot_url, _ = _start_json_server(
+        {
+            "/health": (
+                200,
+                {"ok": True, "connected": False, "busy": False, "tablet": {"surface_z": -53.0}},
+            )
+        }
+    )
+    try:
+        env = {"DOBOT_URL": dobot_url}
+        monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: env.get(name))
+
+        rc = preflight.main(
+            [
+                "--app-url",
+                app_url,
+                "--results-dir",
+                str(results_dir),
+                "--level-file",
+                str(fresh_level),
+                "--anchor-file",
+                str(fresh_anchor),
+            ]
+        )
+        out = capsys.readouterr().out
+        assert rc == 0, out
+        assert "tablet_level_2.json: centre z=-53.00 mm" in out
+        assert "tablet_anchor_2.json: z=-53.00 mm" in out
+        assert "stop any chart already on this port" in out
+
+        # Missing explicit level file fails the gate even though default tablet_level.json exists.
+        rc_missing = preflight.main(
+            [
+                "--app-url",
+                app_url,
+                "--results-dir",
+                str(results_dir),
+                "--level-file",
+                str(results_dir / "tablet_level_9.json"),
+                "--anchor-file",
+                str(fresh_anchor),
+            ]
+        )
+        out_missing = capsys.readouterr().out
+        assert rc_missing == 1
+        assert "tablet_level_9.json" in out_missing
+    finally:
+        for srv in (app_srv, dobot_srv):
+            srv.shutdown()
+            srv.server_close()

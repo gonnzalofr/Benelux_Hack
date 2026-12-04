@@ -14,6 +14,9 @@ import io
 import ipaddress
 import json
 import math
+import os
+import re
+import shlex
 import shutil
 import socket
 import time
@@ -31,6 +34,7 @@ from benelux_hack import config
 from benelux_hack.dobot import (
     DEFAULT_Z_MIN,
     HARD_Z_MIN_RANGE,
+    MAX_PRESS_MM,
     TABLET_Z_RANGE,
     DobotArm,
     TabletSetup,
@@ -388,6 +392,35 @@ def probe_http_json(
     return payload
 
 
+def probe_http_text(
+    url: str,
+    *,
+    timeout: float = HTTP_TIMEOUT_S,
+    max_bytes: int = MAX_HTTP_BYTES,
+    headers: dict[str, str] | None = None,
+) -> str:
+    """Read-only HTTP GET returning up to `max_bytes` decoded as UTF-8 (bounded total deadline)."""
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    has_auth = any(k.lower() == "authorization" for k in (headers or {}))
+    deadline = time.monotonic() + timeout
+    opener = build_http_opener(
+        url,
+        has_auth=has_auth,
+        extra_handlers=_deadline_handlers(deadline, timeout),
+    )
+    try:
+        with opener.open(req, timeout=timeout) as reply:
+            raw = _read_bounded(reply, max_bytes, deadline, timeout)
+    except ProbeError:
+        raise
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise ProbeError(f"HTTP {error.code}", status=error.code) from error
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
+        raise ProbeError(str(error)) from error
+    return raw.decode("utf-8", errors="replace")
+
+
 def finite_number(value: Any) -> float | None:
     """Parse a finite float from int/float/str (rejecting booleans and huge ints), else None."""
     if isinstance(value, bool):
@@ -600,6 +633,11 @@ def check_dobot_tablet_z(
             return None
         rep.report("INFO", f"DOBOT_Z_MIN={z_floor:g} mm")
 
+    raw_press = config.get("DOBOT_PRESS_MM")
+    press_mm = finite_number(raw_press) if raw_press is not None else TabletSetup.press_mm
+    valid_press = press_mm is not None and 0.0 <= press_mm <= MAX_PRESS_MM
+    active_press = press_mm if (valid_press and press_mm is not None) else TabletSetup.press_mm
+
     missing_msg = (
         "DOBOT_TABLET_Z not set: probe or measure tablet glass height before tapping "
         "(docs/DOBOT.md)"
@@ -607,7 +645,7 @@ def check_dobot_tablet_z(
     raw_tablet_z = config.get("DOBOT_TABLET_Z")
     if raw_tablet_z is None:
         rep.report("FAIL" if require_present else "WARN", missing_msg)
-        report_tablet_z_fix(rep)
+        report_tablet_z_fix(rep, press_mm=active_press, active_z_min=z_floor)
         return None
 
     # Reuse the driver's read-only config validation so preflight matches DobotArm.from_config().
@@ -616,19 +654,42 @@ def check_dobot_tablet_z(
     except ValueError as error:
         rep.report("FAIL", str(error))
         tablet_z = finite_number(raw_tablet_z)
-        if tablet_z is not None and tablet_z < z_floor:
-            rep.report(
-                "INFO",
-                f"Cause: DOBOT_TABLET_Z={tablet_z:g} mm is below the z floor {z_floor:g} mm "
-                "(a tall stylus holder puts the glass lower than the default floor)",
+        if (
+            tablet_z is not None
+            and valid_press
+            and press_mm is not None
+            and tablet_z <= TABLET_Z_RANGE[1]
+            and (tablet_z - press_mm) < z_floor
+        ):
+            tap_z = tablet_z - press_mm
+            if tablet_z < z_floor:
+                rep.report(
+                    "INFO",
+                    f"Cause: DOBOT_TABLET_Z={tablet_z:g} mm is below the z floor {z_floor:g} mm "
+                    "(a tall stylus holder puts the glass lower than the active floor)",
+                )
+            else:
+                rep.report(
+                    "INFO",
+                    f"Cause: tap z {tap_z:g} mm (DOBOT_TABLET_Z={tablet_z:g} mm minus "
+                    f"{press_mm:g} mm press) is below the z floor {z_floor:g} mm",
+                )
+            report_tablet_z_fix(
+                rep,
+                surface_z=tablet_z,
+                press_mm=press_mm,
+                active_z_min=z_floor,
             )
-            report_tablet_z_fix(rep)
         return None
 
     tablet = arm.tablet
     if tablet is None:
         rep.report("FAIL" if require_present else "WARN", missing_msg)
-        report_tablet_z_fix(rep)
+        report_tablet_z_fix(
+            rep,
+            press_mm=press_mm if (valid_press and press_mm is not None) else TabletSetup.press_mm,
+            active_z_min=z_floor,
+        )
         return None
 
     rep.report(
@@ -726,7 +787,75 @@ def report_serial_port_hints(rep: Reporter, present_ports: dict[str, str] | None
         )
 
 
-def tablet_z_fix_steps() -> list[str]:
+Z_MIN_MARGIN_MM = 5.0
+
+
+def recommended_z_min(
+    surface_z: float,
+    *,
+    press_mm: float = TabletSetup.press_mm,
+    active_z_min: float = DEFAULT_Z_MIN,
+) -> float | None:
+    """Compute a `DOBOT_Z_MIN` inside `HARD_Z_MIN_RANGE` covering `surface_z - press_mm`, or None.
+
+    Returns None when the required tap depth falls below `HARD_Z_MIN_RANGE[0]` (cannot be solved by
+    lowering `DOBOT_Z_MIN`) or when the inputs are invalid.
+    """
+    if not (
+        math.isfinite(surface_z)
+        and math.isfinite(press_mm)
+        and 0.0 <= press_mm <= MAX_PRESS_MM
+        and math.isfinite(active_z_min)
+    ):
+        return None
+    hard_low, hard_high = HARD_Z_MIN_RANGE
+    tap_z = surface_z - press_mm
+    if tap_z < hard_low:
+        return None
+    if tap_z >= active_z_min:
+        return active_z_min if hard_low <= active_z_min <= hard_high else None
+    candidate = max(hard_low, math.floor((tap_z - Z_MIN_MARGIN_MM) / 5.0) * 5.0)
+    if not (hard_low <= candidate <= hard_high and candidate <= tap_z):
+        return None
+    return candidate
+
+
+def tablet_z_floor_advice(
+    *,
+    surface_z: float | None = None,
+    press_mm: float = TabletSetup.press_mm,
+    active_z_min: float = DEFAULT_Z_MIN,
+) -> str:
+    """Actionable `DOBOT_Z_MIN` guidance from `surface_z`, `press_mm`, and `HARD_Z_MIN_RANGE`."""
+    hard_low, hard_high = HARD_Z_MIN_RANGE
+    if surface_z is not None:
+        tap_z = surface_z - press_mm
+        rec = recommended_z_min(surface_z, press_mm=press_mm, active_z_min=active_z_min)
+        if rec is None:
+            return (
+                f"measured z {surface_z:g} mm (tap z {tap_z:g} mm with {press_mm:g} mm press) "
+                f"needs a z floor below the hard limit {hard_low:g} mm: re-measure the tablet "
+                "height and adjust the pen holder or end-effector setup"
+            )
+        if tap_z < active_z_min:
+            return (
+                f"add DOBOT_Z_MIN={rec:g} to .env (covers surface z {surface_z:g} mm minus "
+                f"{press_mm:g} mm press clearance inside [{hard_low:g}, {hard_high:g}] mm)"
+            )
+    return (
+        f"if saved z minus {press_mm:g} mm press clearance is below {active_z_min:g} mm "
+        f"(tall pen holder): set DOBOT_Z_MIN in .env below saved z - {press_mm:g} mm "
+        f"(down to {hard_low:g} mm); if below {hard_low:g} mm, re-measure the tablet and adjust "
+        "the pen holder or end-effector setup"
+    )
+
+
+def tablet_z_fix_steps(
+    *,
+    surface_z: float | None = None,
+    press_mm: float = TabletSetup.press_mm,
+    active_z_min: float = DEFAULT_Z_MIN,
+) -> list[str]:
     """The exact red-dot anchor + probe sequence that measures DOBOT_TABLET_Z (docs/DOBOT.md)."""
     return [
         "python scripts/ipad_screen.py centre   (red centre dot on the iPad)",
@@ -735,8 +864,7 @@ def tablet_z_fix_steps() -> list[str]:
         "python scripts/tablet_probe.py --save-anchor   (read-only, saves the pose)",
         "python scripts/ipad_screen.py app   (centre mode ignores touches with HTTP 423, so "
         "switch back before probing)",
-        f"if the saved z is below {DEFAULT_Z_MIN:g} mm (tall pen holder): add DOBOT_Z_MIN=-115 "
-        "to .env",
+        tablet_z_floor_advice(surface_z=surface_z, press_mm=press_mm, active_z_min=active_z_min),
         "python scripts/tablet_probe.py --anchor-file   (prints the probe plan; nothing moves)",
         "python scripts/tablet_probe.py --anchor-file --max-travel 8 --yes   (5-point probe; "
         "the start is 5 mm above the saved pose)",
@@ -744,8 +872,15 @@ def tablet_z_fix_steps() -> list[str]:
     ]
 
 
-def report_tablet_z_fix(rep: Reporter) -> None:
-    for number, step in enumerate(tablet_z_fix_steps(), start=1):
+def report_tablet_z_fix(
+    rep: Reporter,
+    *,
+    surface_z: float | None = None,
+    press_mm: float = TabletSetup.press_mm,
+    active_z_min: float = DEFAULT_Z_MIN,
+) -> None:
+    steps = tablet_z_fix_steps(surface_z=surface_z, press_mm=press_mm, active_z_min=active_z_min)
+    for number, step in enumerate(steps, start=1):
         rep.report("INFO", f"Fix {number}: {step}")
 
 
@@ -1018,18 +1153,31 @@ def resolve_neural_weights_path(results_dir: Path | None = None) -> tuple[Path, 
     return (results_dir or config.REPO_ROOT / "results") / DEFAULT_NEURAL_WEIGHTS_NAME, False
 
 
+def quote_shell_arg(value: str, *, windows: bool | None = None) -> str:
+    """Quote a CLI argument safely for the documented shells (PowerShell and POSIX sh)."""
+    if value and re.fullmatch(r"[A-Za-z0-9._:/-]+", value):
+        return value
+    # When no expansion characters appear, double quotes work across PowerShell, bash/zsh, and cmd.
+    if value and re.fullmatch(r"[A-Za-z0-9._:/\\ \-\[\]()+]+", value) and not value.endswith("\\"):
+        return f'"{value}"'
+    is_win = (os.name == "nt") if windows is None else windows
+    if is_win:
+        return "'" + value.replace("'", "''") + "'"
+    return shlex.quote(value)
+
+
 def neural_fetch_commands(local_path: Path) -> list[str]:
     """gcloud commands that copy tonight's `best.npz` (+ summary) from sim-l4 to `local_path`."""
     project = config.get("CLOUDSDK_CORE_PROJECT") or "<PROJECT_ID>"
     flags = f"--zone={SIM_VM_ZONE} --project={project}"
     summary_path = local_path.with_name(f"{local_path.stem}_summary.json")
+    local_dest = quote_shell_arg(display_path(local_path))
+    summary_dest = quote_shell_arg(display_path(summary_path))
     return [
         f"gcloud compute ssh {SIM_VM} {flags} -- ls -t /home/*/{SIM_VM_RESULTS}/*/best.npz"
         "   # newest first: use that exact path instead of neural_runs/overnight/ if it differs",
-        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best.npz "
-        f"{display_path(local_path)} {flags}",
-        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best_summary.json "
-        f"{display_path(summary_path)} {flags}",
+        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best.npz {local_dest} {flags}",
+        f"gcloud compute scp {SIM_VM}:{SIM_VM_BEST_DIR}/best_summary.json {summary_dest} {flags}",
     ]
 
 
@@ -1102,6 +1250,15 @@ def check_neural_weights(
         )
         return None
 
+    size_kb: float | None = None
+    try:
+        size_kb = path.stat().st_size / 1024
+    except FileNotFoundError:
+        report_fetch(f"tonight's neural weights are no longer present at {source}")
+        return None
+    except OSError:
+        size_kb = None
+
     summary, summary_path, summary_error = _read_weights_summary(path)
     step: int | None = None
     composite: float | None = None
@@ -1111,7 +1268,9 @@ def check_neural_weights(
         raw_step = summary.get("step")
         step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
         composite = finite_number(summary.get("composite_mean_mm"))
-    details = [f"context_len={corrector.context_len}", f"{path.stat().st_size / 1024:.0f} KB"]
+    details = [f"context_len={corrector.context_len}"]
+    if size_kb is not None:
+        details.append(f"{size_kb:.0f} KB")
     if step is not None:
         details.append(f"step={step}")
     if composite is not None:
@@ -1233,7 +1392,23 @@ def _check_board_json(rep: Reporter, results_dir: Path, missing_level: str) -> N
     try:
         data = _load_json_object(board_path)
         spec = spec_from_record(data)
-    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        square_mm = spec.square_mm
+        if not (
+            spec.screen_px[0] > 0
+            and spec.screen_px[1] > 0
+            and math.isfinite(square_mm)
+            and square_mm > 0
+        ):
+            raise ValueError("board dimensions must be positive and finite")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+        OverflowError,
+        ZeroDivisionError,
+    ) as error:
         rep.report(
             "WARN",
             f"board.json is unreadable or invalid ({error}). Fix: python scripts/ipad_screen.py "
@@ -1246,7 +1421,7 @@ def _check_board_json(rep: Reporter, results_dir: Path, missing_level: str) -> N
         return
     rep.report(
         "OK",
-        f"board.json: {spec.screen_px[0]}x{spec.screen_px[1]} px, square {spec.square_mm:.2f} mm, "
+        f"board.json: {spec.screen_px[0]}x{spec.screen_px[1]} px, square {square_mm:.2f} mm, "
         "full screen",
     )
 
