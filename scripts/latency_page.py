@@ -27,14 +27,43 @@ from benelux_hack.latency import DICTIONARY, N_IDS, SLOT_MS, marker_bits  # noqa
 
 DEFAULT_PORT = 8061
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8">
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Latency clock</title>
-<style>html,body{margin:0;height:100%;background:#fff;overflow:hidden;touch-action:none}
-canvas{position:fixed;left:0;top:0}
-#info{position:fixed;bottom:4px;left:8px;font:13px system-ui;color:#555}</style>
-</head><body><canvas id="c"></canvas><div id="info">syncing</div><script>
+<style>
+:root { color-scheme: light; --font: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; }
+html, body {
+  margin: 0; height: 100%; background: #fff; overflow: hidden; touch-action: none;
+  font-family: var(--font); -webkit-font-smoothing: antialiased;
+}
+canvas { position: fixed; left: 0; top: 0; }
+#info {
+  position: fixed;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  left: max(10px, env(safe-area-inset-left));
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 4px 10px; border-radius: 999px;
+  background: rgba(255, 255, 255, .92);
+  border: 1px solid rgba(15, 23, 42, .12);
+  color: #334155; font-size: 12.5px; font-weight: 500;
+  font-variant-numeric: tabular-nums; pointer-events: none;
+}
+#info::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: #d97706; flex: none;
+}
+#info[data-state="ok"]::before { background: #16a34a; }
+#info[data-state="err"]::before { background: #dc2626; }
+body:focus-visible { outline: 2px solid #2563eb; outline-offset: -4px; }
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head><body>
+<canvas id="c" role="img" aria-label="Time-coded ArUco latency clock marker"></canvas>
+<div id="info" role="status" aria-live="polite" aria-atomic="true" data-state="syncing">
+  Syncing clock…
+</div><script>
 const SLOT = __SLOT__, N = __N__, BITS = __BITS__;
 const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
 const info = document.getElementById("info");
@@ -74,10 +103,12 @@ function draw(id) {
 function frame() {
   if (offset !== null) {
     const now = performance.now() + offset;
-    const id = Math.floor(now / SLOT) % N;
+    const id = ((Math.floor(now / SLOT) % N) + N) % N;
     if (id !== shown) {
       draw(id); shown = id;
-      info.textContent = "id " + id + "  rtt " + rtt.toFixed(1) + " ms";
+      info.dataset.state = "ok";
+      info.textContent = "ID " + String(id).padStart(2, "0") + " · RTT " + rtt.toFixed(1)
+        + " ms · tap for fullscreen";
     }
   }
   requestAnimationFrame(frame);
@@ -93,7 +124,7 @@ layout();
 sync(12).then(() => {
   requestAnimationFrame(frame);
   setInterval(() => sync(6).catch(() => {}), 10000);
-}).catch(e => { info.textContent = "sync failed: " + e; });
+}).catch(e => { info.dataset.state = "err"; info.textContent = "Sync failed: " + e; });
 </script></body></html>
 """
 

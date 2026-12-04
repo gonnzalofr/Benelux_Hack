@@ -497,25 +497,33 @@ PAGE_HTML = """\
 <title>Dobot Tap Bench Simulator</title>
 <style>
   :root {
-    --bg: #0c1118;
-    --panel: #131b26;
-    --card: #192434;
-    --border: #253449;
-    --text: #e6edf5;
-    --muted: #8ea1b8;
-    --green: #22c55e;
-    --red: #ef4444;
-    --amber: #f59e0b;
-    --blue: #38bdf8;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    --bg: #08090a;
+    --panel: #111214;
+    --card: #17191d;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #f7f8f8;
+    --muted: #9ca2ad;
+    --text-3: #7c818c;
+    --accent: #7c84f6;
+    --focus: #a5abff;
+    --green: #40b57f;
+    --red: #d9434a;
+    --amber: #e8a23a;
+    --blue: #5bc0f8;
+    --mono: "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    color-scheme: dark;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    background: var(--bg);
+    background:
+      radial-gradient(1000px 460px at 50% -10%, rgba(124, 132, 246, 0.13), transparent 62%),
+      var(--bg);
     color: var(--text);
     font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
     min-height: 100vh;
     display: flex;
     flex-direction: column;
@@ -524,53 +532,72 @@ PAGE_HTML = """\
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 20px;
+    padding: 12px max(16px, 1.8vw);
     border-bottom: 1px solid var(--border);
-    background: var(--panel);
+    background: rgba(17, 18, 20, 0.86);
+    backdrop-filter: blur(8px);
     gap: 12px;
     flex-wrap: wrap;
   }
-  .title-wrap { display: flex; align-items: center; gap: 12px; }
-  h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.01em; }
+  .title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .logo {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #a5abff, var(--accent) 55%, #4b52c8);
+    box-shadow: 0 0 14px rgba(124, 132, 246, 0.4);
+    flex: none;
+  }
+  h1 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -0.01em; }
   .pill {
     font-size: 12px;
-    padding: 3px 9px;
+    padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--card);
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.03);
     color: var(--muted);
     font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
   }
-  .pill.fitted { border-color: #1d4ed8; color: #93c5fd; background: #0f2344; }
+  .pill.fitted {
+    border-color: rgba(124, 132, 246, 0.45);
+    color: #c7cbff;
+    background: rgba(124, 132, 246, 0.14);
+  }
   .layout {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(420px, 1fr) 350px;
+    grid-template-columns: minmax(0, 1fr) 356px;
     gap: 16px;
-    padding: 16px 20px;
-    max-width: 1440px;
+    padding: 16px max(16px, 1.8vw) 20px;
+    max-width: 1480px;
     width: 100%;
     margin: 0 auto;
   }
+  .stage, .sidebar { min-width: 0; }
   @media (max-width: 920px) {
     .layout { grid-template-columns: 1fr; }
   }
   .stage {
-    background: var(--panel);
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.006)),
+      var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 12px 36px rgba(0, 0, 0, 0.34);
+    border-radius: 14px;
     padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     position: relative;
   }
   #benchCanvas {
     width: 100%;
-    height: 580px;
+    height: clamp(360px, 62vh, 600px);
     display: block;
-    border-radius: 8px;
-    background: #0a0f16;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: #0b0c0e;
   }
   .stage-bar {
     display: flex;
@@ -596,14 +623,18 @@ PAGE_HTML = """\
     gap: 12px;
   }
   .card {
-    background: var(--panel);
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.006)),
+      var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 10px 30px rgba(0, 0, 0, 0.28);
+    border-radius: 14px;
     padding: 14px;
   }
   .card h2 {
     margin: 0 0 10px 0;
-    font-size: 12px;
+    font-size: 11.5px;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.08em;
     color: var(--muted);
@@ -615,23 +646,41 @@ PAGE_HTML = """\
   }
   button {
     appearance: none;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-strong);
     background: var(--card);
     color: var(--text);
     padding: 9px 12px;
-    border-radius: 8px;
+    border-radius: 9px;
+    font-family: inherit;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.12s, border-color 0.12s, transform 0.06s;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
   }
-  button:hover { background: #223147; border-color: #3a5170; }
+  button:hover { background: #21242b; border-color: rgba(255, 255, 255, 0.28); }
   button:active { transform: translateY(1px); }
-  button.primary { background: #14532d; border-color: #22c55e; color: #dcfce7; }
-  button.primary:hover { background: #166534; }
-  button.running { background: #78350f; border-color: #f59e0b; color: #fef3c7; }
-  button.bump { background: #3b2307; border-color: #d97706; color: #fde68a; }
-  button.bump:hover { background: #523009; }
+  button:focus-visible, select:focus-visible, input[type=range]:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  button.primary {
+    background: rgba(64, 181, 127, 0.18);
+    border-color: rgba(64, 181, 127, 0.65);
+    color: #d8f8e8;
+  }
+  button.primary:hover { background: rgba(64, 181, 127, 0.28); border-color: var(--green); }
+  button.running {
+    background: rgba(232, 162, 58, 0.2);
+    border-color: rgba(232, 162, 58, 0.7);
+    color: #fef3c7;
+  }
+  button.running:hover { background: rgba(232, 162, 58, 0.3); border-color: var(--amber); }
+  button.bump {
+    background: rgba(217, 67, 74, 0.14);
+    border-color: rgba(217, 67, 74, 0.55);
+    color: #ffd6d8;
+  }
+  button.bump:hover { background: rgba(217, 67, 74, 0.24); border-color: var(--red); }
   .field {
     display: flex;
     flex-direction: column;
@@ -643,18 +692,19 @@ PAGE_HTML = """\
     justify-content: space-between;
     font-size: 12px;
     color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
   select, input[type=range] {
     width: 100%;
-    accent-color: var(--blue);
+    accent-color: var(--accent);
   }
   select {
     background: var(--card);
     color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
     padding: 8px 10px;
-    font-size: 13px;
+    font-size: 12.5px;
     font-family: var(--mono);
   }
   .stats {
@@ -665,7 +715,7 @@ PAGE_HTML = """\
   .stat {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 9px 10px;
   }
   .stat .k { font-size: 11px; color: var(--muted); }
@@ -674,24 +724,26 @@ PAGE_HTML = """\
     font-size: 18px;
     font-weight: 700;
     font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
   }
   .good { color: var(--green); }
   .warn { color: var(--amber); }
   .bad { color: var(--red); }
   #chartCanvas {
     width: 100%;
-    height: 115px;
+    height: 124px;
     display: block;
-    background: #0a0f16;
+    background: #0b0c0e;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
   }
   .kv {
     display: grid;
     grid-template-columns: auto 1fr;
-    gap: 5px 12px;
+    gap: 6px 12px;
     font-size: 12px;
     font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
   }
   .kv .k { color: var(--muted); }
   .kv .v { text-align: right; color: var(--text); }
@@ -699,22 +751,30 @@ PAGE_HTML = """\
     position: absolute;
     top: 22px;
     left: 24px;
-    padding: 6px 11px;
-    border-radius: 8px;
-    background: rgba(217, 119, 6, 0.92);
-    color: #fffbeb;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(232, 162, 58, 0.5);
+    background: rgba(17, 18, 20, 0.92);
+    backdrop-filter: blur(8px);
+    color: #fef3c7;
     font-size: 12px;
     font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.2s;
+    transition: opacity 0.18s ease;
   }
   .toast.show { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    button, .toast { transition: none; }
+    button:active { transform: none; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="title-wrap">
+    <span class="logo" aria-hidden="true"></span>
     <h1>Dobot Magician Tap Bench Simulator</h1>
     <span id="sourceBadge" class="pill">Default SimTablet</span>
   </div>
@@ -722,28 +782,53 @@ PAGE_HTML = """\
 </header>
 
 <main class="layout">
-  <section class="stage">
-    <div id="toast" class="toast">Tablet bumped!</div>
-    <canvas id="benchCanvas"></canvas>
+  <section class="stage" aria-label="Interactive top-down bench simulation">
+    <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true">
+      Tablet bumped!
+    </div>
+    <canvas
+      id="benchCanvas"
+      role="img"
+      aria-label="Top-down Dobot Magician arm and tablet simulator"
+    ></canvas>
     <div class="stage-bar">
       <div class="legend">
-        <span><i class="dot" style="background:#22c55e"></i>Target</span>
-        <span><i class="dot" style="background:#ef4444"></i>Click landing</span>
-        <span><i class="dot" style="background:#f59e0b"></i>Error / physical shift</span>
-        <span><i class="dot" style="background:#38bdf8"></i>Commanded stylus</span>
+        <span><i class="dot" aria-hidden="true" style="background:#40b57f"></i>Target</span>
+        <span><i class="dot" aria-hidden="true" style="background:#d9434a"></i>Click landing</span>
+        <span>
+          <i class="dot" aria-hidden="true" style="background:#e8a23a"></i>Error / physical shift
+        </span>
+        <span>
+          <i class="dot" aria-hidden="true" style="background:#5bc0f8"></i>Commanded stylus
+        </span>
       </div>
       <span>Click anywhere on the tablet to tap that target</span>
     </div>
   </section>
 
   <aside class="sidebar">
-    <div class="card">
+    <section class="card" aria-label="Simulation controls">
       <h2>Controls</h2>
       <div class="btn-grid">
-        <button id="toggleBtn" class="primary">Start</button>
-        <button id="stepBtn">Step 1 Tap</button>
-        <button id="bumpBtn" class="bump">Bump Tablet</button>
-        <button id="resetBtn">Reset</button>
+        <button
+          type="button"
+          id="toggleBtn"
+          class="primary"
+          aria-pressed="false"
+          title="Start or pause auto-tapping (Space)"
+        >Start</button>
+        <button type="button" id="stepBtn" title="Run one tap trial (N)">Step 1 Tap</button>
+        <button
+          type="button"
+          id="bumpBtn"
+          class="bump"
+          title="Shift and rotate the simulated tablet (B)"
+        >Bump Tablet</button>
+        <button
+          type="button"
+          id="resetBtn"
+          title="Reset trial history and corrector (R)"
+        >Reset</button>
       </div>
       <div class="field">
         <label for="correctorSel"><span>Corrector</span><span id="jumpLabel"></span></label>
@@ -757,9 +842,9 @@ PAGE_HTML = """\
         <label for="speedRange"><span>Speed</span><span id="speedVal">1.5x</span></label>
         <input id="speedRange" type="range" min="0.5" max="4.0" step="0.25" value="1.5" />
       </div>
-    </div>
+    </section>
 
-    <div class="card">
+    <section class="card" aria-label="Live simulation statistics">
       <h2>Live Stats</h2>
       <div class="stats">
         <div class="stat"><div class="k">Trial #</div><div id="statTrial" class="v">0</div></div>
@@ -770,14 +855,18 @@ PAGE_HTML = """\
         <div class="stat"><div class="k">Bumps</div><div id="statBumps" class="v">0</div></div>
       </div>
       <div style="margin-top:10px">
-        <canvas id="chartCanvas"></canvas>
+        <canvas
+          id="chartCanvas"
+          role="img"
+          aria-label="Recent tap error history in millimetres"
+        ></canvas>
       </div>
-    </div>
+    </section>
 
-    <div class="card">
+    <section class="card" aria-label="Tablet model parameters">
       <h2>Tablet Model</h2>
       <div id="modelKv" class="kv"></div>
-    </div>
+    </section>
   </aside>
 </main>
 
@@ -831,6 +920,12 @@ PAGE_HTML = """\
 
   function speedFactor() {
     return parseFloat(speedRange.value) || 1.5;
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
   }
 
   function showToast(msg) {
@@ -968,7 +1063,7 @@ PAGE_HTML = """\
     const h = chartCanvas.clientHeight;
     chartCtx.clearRect(0, 0, w, h);
 
-    const pad = { l: 30, r: 8, t: 10, b: 18 };
+    const pad = { l: 42, r: 10, t: 12, b: 18 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
     const pts = s.history.slice(-80);
@@ -979,9 +1074,18 @@ PAGE_HTML = """\
     const xToPx = (i) =>
       pts.length <= 1 ? pad.l + pw / 2 : pad.l + (i / (pts.length - 1)) * pw;
 
-    // 1 mm recovery guide line
+    // Sub-1 mm on-target floor wash + dashed 1 mm guide line
     const y1 = yToPx(1.0);
-    chartCtx.strokeStyle = "rgba(34, 197, 94, 0.35)";
+    chartCtx.fillStyle = "rgba(64, 181, 127, 0.085)";
+    chartCtx.beginPath();
+    chartCtx.moveTo(pad.l, y1);
+    chartCtx.lineTo(pad.l + pw, y1);
+    chartCtx.lineTo(pad.l + pw, pad.t + ph);
+    chartCtx.lineTo(pad.l, pad.t + ph);
+    chartCtx.closePath();
+    chartCtx.fill();
+
+    chartCtx.strokeStyle = "rgba(64, 181, 127, 0.55)";
     chartCtx.setLineDash([4, 4]);
     chartCtx.beginPath();
     chartCtx.moveTo(pad.l, y1);
@@ -989,14 +1093,18 @@ PAGE_HTML = """\
     chartCtx.stroke();
     chartCtx.setLineDash([]);
 
-    chartCtx.fillStyle = "#64748b";
-    chartCtx.font = "10px ui-monospace, monospace";
-    chartCtx.fillText(yMax.toFixed(0) + "m", 3, pad.t + 8);
-    chartCtx.fillText("1.0", 3, y1 + 3);
-    chartCtx.fillText("0", 12, pad.t + ph + 2);
+    chartCtx.save();
+    chartCtx.fillStyle = "#9ca2ad";
+    chartCtx.font = "10px ui-monospace, Consolas, monospace";
+    chartCtx.textAlign = "right";
+    chartCtx.fillText(yMax.toFixed(0) + " mm", pad.l - 6, pad.t + 8);
+    chartCtx.fillText("1 mm", pad.l - 6, y1 + 3);
+    chartCtx.fillText("0", pad.l - 6, pad.t + ph + 2);
+    chartCtx.restore();
 
     if (pts.length === 0) {
-      chartCtx.fillStyle = "#475569";
+      chartCtx.fillStyle = "#7c818c";
+      chartCtx.font = "11px Inter, system-ui, sans-serif";
       chartCtx.fillText("No taps yet", pad.l + 10, pad.t + ph / 2);
       return;
     }
@@ -1005,7 +1113,7 @@ PAGE_HTML = """\
     pts.forEach((p, i) => {
       if (!p.bumped_before) return;
       const x = xToPx(i);
-      chartCtx.strokeStyle = "rgba(245, 158, 11, 0.65)";
+      chartCtx.strokeStyle = "rgba(217, 67, 74, 0.75)";
       chartCtx.setLineDash([3, 3]);
       chartCtx.beginPath();
       chartCtx.moveTo(x, pad.t);
@@ -1015,8 +1123,8 @@ PAGE_HTML = """\
     });
 
     // Error polyline
-    chartCtx.strokeStyle = "#38bdf8";
-    chartCtx.lineWidth = 1.6;
+    chartCtx.strokeStyle = "#7c84f6";
+    chartCtx.lineWidth = 1.8;
     chartCtx.beginPath();
     let started = false;
     pts.forEach((p, i) => {
@@ -1038,14 +1146,14 @@ PAGE_HTML = """\
     pts.forEach((p, i) => {
       const x = xToPx(i);
       if (p.missed || p.error_mm === null) {
-        chartCtx.fillStyle = "#ef4444";
+        chartCtx.fillStyle = "#d9434a";
         chartCtx.fillRect(x - 2.5, pad.t + 1, 5, 5);
         return;
       }
       const y = yToPx(p.error_mm);
-      chartCtx.fillStyle = p.error_mm < 1.0 ? "#22c55e" : p.error_mm < 3.0 ? "#f59e0b" : "#ef4444";
+      chartCtx.fillStyle = p.error_mm < 1.0 ? "#40b57f" : p.error_mm < 3.0 ? "#e8a23a" : "#d9434a";
       chartCtx.beginPath();
-      chartCtx.arc(x, y, 2.3, 0, Math.PI * 2);
+      chartCtx.arc(x, y, 2.4, 0, Math.PI * 2);
       chartCtx.fill();
     });
   }
@@ -1068,7 +1176,7 @@ PAGE_HTML = """\
 
     // Update arm animation
     if (anim.moving) {
-      const rawT = Math.min(1, (now - anim.moveStart) / anim.moveMs);
+      const rawT = anim.moveMs <= 0 ? 1 : Math.min(1, (now - anim.moveStart) / anim.moveMs);
       const t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
       anim.armNow = [
         anim.armFrom[0] + (anim.armTo[0] - anim.armFrom[0]) * t,
@@ -1107,18 +1215,21 @@ PAGE_HTML = """\
     ctx.stroke();
     ctx.restore();
 
-    // Label workspace
-    const [wlx, wly] = mmToCanvas([ws.x[1] + 7, ws.y[1]], view);
-    ctx.fillStyle = "rgba(148, 163, 184, 0.65)";
-    ctx.font = "11px ui-monospace, monospace";
-    ctx.fillText("Dobot workspace [150..300] x [-150..150] mm, R <= 310 mm", wlx, wly);
+    // Label workspace (centered so it never clips off the right edge on narrow viewports)
+    const [, wly] = mmToCanvas([ws.x[1] + 7, 0], view);
+    ctx.save();
+    ctx.fillStyle = "rgba(156, 162, 173, 0.85)";
+    ctx.font = "11px ui-monospace, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("Dobot workspace [150..300] x [-150..150] mm, R <= 310 mm", view.ox, wly);
+    ctx.restore();
 
     // Physical shifted tablet ghost outline
     drawPolygon(state.tablet.actual_corners_mm, view);
     ctx.save();
-    ctx.fillStyle = "rgba(245, 158, 11, 0.05)";
+    ctx.fillStyle = "rgba(232, 162, 58, 0.06)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.45)";
+    ctx.strokeStyle = "rgba(232, 162, 58, 0.5)";
     ctx.lineWidth = 1.4;
     ctx.setLineDash([6, 4]);
     ctx.stroke();
@@ -1132,22 +1243,22 @@ PAGE_HTML = """\
     const tabH = bry - tly;
 
     ctx.save();
-    ctx.fillStyle = "#111a28";
-    ctx.strokeStyle = "#334155";
+    ctx.fillStyle = "#16181d";
+    ctx.strokeStyle = "#323640";
     ctx.lineWidth = 6;
     ctx.beginPath();
     ctx.roundRect(tlx - 7, tly - 7, tabW + 14, tabH + 14, 12);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = "#0e1726";
-    ctx.strokeStyle = "#475569";
+    ctx.fillStyle = "#0e1014";
+    ctx.strokeStyle = "#484d59";
     ctx.lineWidth = 1.5;
     ctx.fillRect(tlx, tly, tabW, tabH);
     ctx.strokeRect(tlx, tly, tabW, tabH);
 
     // Subtle 20 mm grid on tablet
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
     ctx.lineWidth = 1;
     for (let x = 160; x <= 280; x += 20) {
       const [gx0, gy0] = mmToCanvas([x, 109], view);
@@ -1175,7 +1286,7 @@ PAGE_HTML = """\
       const isLast = !anim.moving && idx === shown.length - 1;
       const alpha = isLast ? 0.95 : 0.16 + 0.45 * (idx / Math.max(1, shown.length));
       const [tx, ty] = mmToCanvas(step.touch_mm, view);
-      ctx.fillStyle = "rgba(239, 68, 68, " + alpha.toFixed(2) + ")";
+      ctx.fillStyle = "rgba(217, 67, 74, " + alpha.toFixed(2) + ")";
       ctx.beginPath();
       ctx.arc(tx, ty, isLast ? 5.2 : 3.2, 0, Math.PI * 2);
       ctx.fill();
@@ -1188,7 +1299,7 @@ PAGE_HTML = """\
     if (activeTarget) {
       const [gx, gy] = mmToCanvas(activeTarget, view);
       ctx.save();
-      ctx.strokeStyle = "#22c55e";
+      ctx.strokeStyle = "#40b57f";
       ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.arc(gx, gy, 10, 0, Math.PI * 2);
@@ -1198,7 +1309,7 @@ PAGE_HTML = """\
       ctx.lineTo(gx + 14, gy);
       ctx.moveTo(gx, gy - 14);
       ctx.lineTo(gx, gy + 14);
-      ctx.strokeStyle = "rgba(34, 197, 94, 0.55)";
+      ctx.strokeStyle = "rgba(64, 181, 127, 0.55)";
       ctx.lineWidth = 1.1;
       ctx.stroke();
       ctx.restore();
@@ -1210,20 +1321,20 @@ PAGE_HTML = """\
         const [gx, gy] = mmToCanvas(ls.target_mm, view);
         const [rx, ry] = mmToCanvas(ls.touch_mm, view);
         ctx.save();
-        ctx.strokeStyle = "#f59e0b";
+        ctx.strokeStyle = "#e8a23a";
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(gx, gy);
         ctx.lineTo(rx, ry);
         ctx.stroke();
         ctx.fillStyle = "#fef3c7";
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "11px ui-monospace, Consolas, monospace";
         ctx.fillText(ls.error_mm.toFixed(2) + " mm", (gx + rx) / 2 + 8, (gy + ry) / 2 - 6);
         ctx.restore();
       } else if (ls.missed) {
         const [mx, my] = mmToCanvas(ls.command_mm, view);
         ctx.save();
-        ctx.strokeStyle = "#ef4444";
+        ctx.strokeStyle = "#d9434a";
         ctx.lineWidth = 2.4;
         ctx.beginPath();
         ctx.moveTo(mx - 7, my - 7);
@@ -1232,7 +1343,7 @@ PAGE_HTML = """\
         ctx.lineTo(mx - 7, my + 7);
         ctx.stroke();
         ctx.fillStyle = "#fca5a5";
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "11px ui-monospace, Consolas, monospace";
         ctx.fillText("MISS (" + ls.miss_reason + ")", mx + 10, my + 4);
         ctx.restore();
       }
@@ -1242,7 +1353,7 @@ PAGE_HTML = """\
     if (hoverMm && pointInNominalTablet(hoverMm)) {
       const [hx, hy] = mmToCanvas(hoverMm, view);
       ctx.save();
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.strokeStyle = "rgba(91, 192, 248, 0.5)";
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.arc(hx, hy, 7, 0, Math.PI * 2);
@@ -1257,8 +1368,8 @@ PAGE_HTML = """\
         const [px, py] = mmToCanvas(anim.pulsePos, view);
         ctx.save();
         ctx.strokeStyle = anim.pulseMissed
-          ? "rgba(239, 68, 68, " + (1 - pt).toFixed(2) + ")"
-          : "rgba(56, 189, 248, " + (1 - pt).toFixed(2) + ")";
+          ? "rgba(217, 67, 74, " + (1 - pt).toFixed(2) + ")"
+          : "rgba(91, 192, 248, " + (1 - pt).toFixed(2) + ")";
         ctx.lineWidth = 2.5;
         ctx.beginPath();
         ctx.arc(px, py, 6 + pt * 26, 0, Math.PI * 2);
@@ -1339,7 +1450,7 @@ PAGE_HTML = """\
         tipR = 6.5 + 3.5 * Math.sin((pt / 0.45) * Math.PI);
       }
     }
-    ctx.fillStyle = "#38bdf8";
+    ctx.fillStyle = "#5bc0f8";
     ctx.strokeStyle = "#0c4a6e";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -1348,8 +1459,8 @@ PAGE_HTML = """\
     ctx.stroke();
 
     // Base label
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "11px ui-monospace, monospace";
+    ctx.fillStyle = "#9ca2ad";
+    ctx.font = "11px ui-monospace, Consolas, monospace";
     ctx.textAlign = "center";
     ctx.fillText("Dobot Base (0, 0)", bx, by + 38);
     ctx.restore();
@@ -1381,7 +1492,8 @@ PAGE_HTML = """\
       anim.armFrom = [...anim.armNow];
       anim.armTo = [...next.arm.position_mm];
       anim.moveStart = performance.now();
-      anim.moveMs = Math.max(85, Math.round(420 / speedFactor()));
+      const reduced = prefersReducedMotion();
+      anim.moveMs = reduced ? 0 : Math.max(85, Math.round(420 / speedFactor()));
       anim.pendingTarget = step ? step.target_mm : null;
       anim.moving = true;
       anim.onDone = () => {
@@ -1393,9 +1505,14 @@ PAGE_HTML = """\
         }
         state = next;
         renderStats(state);
-        anim.pulseStart = performance.now();
-        anim.pulsePos = step && !step.missed ? step.touch_mm : next.arm.position_mm;
-        anim.pulseMissed = Boolean(step && step.missed);
+        if (prefersReducedMotion()) {
+          anim.pulsePos = null;
+          anim.pulseMissed = false;
+        } else {
+          anim.pulseStart = performance.now();
+          anim.pulsePos = step && !step.missed ? step.touch_mm : next.arm.position_mm;
+          anim.pulseMissed = Boolean(step && step.missed);
+        }
         if (step && step.missed) showToast("Tap missed (" + step.miss_reason + ")");
         inFlight = false;
         if (queuedTarget) {
@@ -1417,6 +1534,7 @@ PAGE_HTML = """\
   function updateRunBtn() {
     toggleBtn.textContent = running ? "Pause" : "Start";
     toggleBtn.className = running ? "running" : "primary";
+    toggleBtn.setAttribute("aria-pressed", String(running));
   }
 
   toggleBtn.addEventListener("click", () => {
@@ -1474,6 +1592,17 @@ PAGE_HTML = """\
   correctorSel.addEventListener("change", () => doReset(correctorSel.value));
   speedRange.addEventListener("input", () => {
     speedVal.textContent = speedFactor().toFixed(2).replace(/0$/, "") + "x";
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    const tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = ev.key.toLowerCase();
+    if (k === " " && tag !== "BUTTON") { ev.preventDefault(); toggleBtn.click(); }
+    else if (k === "n") stepBtn.click();
+    else if (k === "b") bumpBtn.click();
+    else if (k === "r") resetBtn.click();
   });
 
   benchCanvas.addEventListener("mousemove", (ev) => {

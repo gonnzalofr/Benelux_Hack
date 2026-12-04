@@ -6,13 +6,13 @@
 <title>Tap Bench Accuracy</title>
 <style>
   /* Dark, quiet and high-contrast for a projector: readable from 3 m, no external assets.
-     Colours were checked for colour-blind separation and 3:1 contrast on --surface. */
+     Colours were checked for colour-blind separation and >=4.5:1 text contrast on --surface. */
   :root {
     --page: #08090a; --surface: #111214; --border: rgba(255, 255, 255, .08);
     --border-strong: rgba(255, 255, 255, .16);
-    --text: #f7f8f8; --text-2: #8a8f98; --text-3: #62666d;
+    --text: #f7f8f8; --text-2: #9ca2ad; --text-3: #7c818c;
     --grid: #1d1e21; --dot: #5d6270;
-    --accent: #7c84f6; --good: #40b57f; --warn: #e8a23a; --bad: #d9434a;
+    --accent: #7c84f6; --focus: #a5abff; --good: #40b57f; --warn: #e8a23a; --bad: #d9434a;
     --success-text: #53c587;
     --font: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
     color-scheme: dark;
@@ -51,16 +51,24 @@
   .topbar-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .pause-btn { font: inherit; font-size: clamp(13px, 1.05vw, 16px); font-weight: 600;
     padding: 8px 16px; border-radius: 999px; cursor: pointer; color: var(--warn);
-    border: 1.5px solid var(--warn); background: rgba(232, 162, 58, .08); }
+    border: 1.5px solid var(--warn); background: rgba(232, 162, 58, .08);
+    max-width: 100%; text-wrap: balance;
+    transition: background .15s ease, border-color .15s ease, box-shadow .15s ease, transform .08s ease; }
   .pause-btn[hidden] { display: none; }
+  .pause-btn:hover:not(:disabled) { background: rgba(232, 162, 58, .17); border-color: #f3b552; }
+  .pause-btn:active:not(:disabled) { transform: translateY(1px); }
+  .pause-btn:focus-visible, #plot:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
   .pause-btn:disabled { cursor: not-allowed; opacity: .6; }
   .pause-btn.pausing { color: #1a1200; background: #f2c94c; border-color: #f2c94c; }
+  .pause-btn.pausing:hover:not(:disabled) { background: #f7d66b; border-color: #f7d66b; }
   .pause-btn.safe, .pause-btn.unverified { font-size: clamp(16px, 1.6vw, 26px); font-weight: 700;
     padding: 12px 22px; letter-spacing: .01em; }
   .pause-btn.safe { color: #04140b; background: var(--good); border-color: var(--good);
     box-shadow: 0 0 0 4px rgba(64, 181, 127, .3), 0 0 28px rgba(64, 181, 127, .55); }
+  .pause-btn.safe:hover:not(:disabled) { background: #4ec68f; border-color: #4ec68f; }
   .pause-btn.unverified { color: #fff; background: var(--bad); border-color: var(--bad);
     box-shadow: 0 0 0 4px rgba(217, 67, 74, .3); }
+  .pause-btn.unverified:hover:not(:disabled) { background: #e3555c; border-color: #e3555c; }
 
   /* Cards */
   .card { position: relative; min-width: 0; border: 1px solid var(--border); border-radius: 14px;
@@ -79,7 +87,7 @@
   .object[hidden] { display: none; }
   .object-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
   .object-name { display: flex; align-items: baseline; gap: 10px; color: var(--text-2);
-    font-size: clamp(12px, 1vw, 15px); }
+    font-size: clamp(12px, 1vw, 15px); font-variant-numeric: tabular-nums; }
   .object-name b { color: var(--text); font-size: clamp(20px, 1.9vw, 30px); font-weight: 600;
     letter-spacing: -.02em; text-transform: capitalize; }
   /* A copy of the tablet screen, zoomed on its middle; its shape is the tablet's, as tall as the
@@ -126,7 +134,7 @@
   .object-key .mark.hit { width: 7px; height: 7px; box-shadow: none; }
   .hero-row { display: flex; align-items: baseline; gap: .2em; margin-top: 6px; }
   .big { font-size: clamp(72px, 9.5vw, 168px); font-weight: 600; line-height: .9;
-    letter-spacing: -.045em;
+    letter-spacing: -.045em; font-variant-numeric: tabular-nums;
     background: linear-gradient(180deg, #ffffff 30%, #a9aebb);
     -webkit-background-clip: text; background-clip: text; color: transparent; }
   .big.fresh { animation: fresh .45s ease-out; }
@@ -145,7 +153,7 @@
   .compare { display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
   .compare-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
   .better { font-size: clamp(34px, 3.8vw, 64px); font-weight: 600; letter-spacing: -.035em;
-    line-height: 1; }
+    line-height: 1; font-variant-numeric: tabular-nums; text-align: right; }
   .better small { display: block; margin-top: 6px; font-size: clamp(12px, 1vw, 15px);
     font-weight: 500; letter-spacing: 0; color: var(--success-text); }
   .better small.worse { color: var(--bad); }
@@ -163,9 +171,9 @@
   /* Taps */
   .count { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
   .count b { display: block; font-size: clamp(34px, 3.8vw, 64px); font-weight: 600;
-    letter-spacing: -.035em; line-height: 1; margin-top: 6px; }
+    letter-spacing: -.035em; line-height: 1; margin-top: 6px; font-variant-numeric: tabular-nums; }
   .count p { margin: 0; color: var(--text-2); font-size: clamp(12px, 1vw, 15px); }
-  .count p strong { color: var(--text); font-weight: 600; }
+  .count p strong { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
 
   /* Chart */
   .chart-card { display: grid; grid-template-rows: auto 1fr; padding: clamp(14px, 1.4vw, 22px)
@@ -192,17 +200,21 @@
   .k.target { width: 16px; border-top: 2px dashed var(--good); }
   .k.bump { width: 2px; height: 14px; background: var(--bad); }
   .plot { position: relative; min-height: 0; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y;
+    border-radius: 8px; }
   .flag { position: absolute; top: 6px; display: inline-flex; align-items: center; gap: 8px;
     padding: 5px 11px; border-radius: 999px; white-space: nowrap; pointer-events: none;
-    border: 1px solid var(--border-strong); background: rgba(17, 18, 20, .88);
-    backdrop-filter: blur(6px); font-size: clamp(12px, 1vw, 15px); color: var(--text); }
+    border: 1px solid var(--border-strong); background: rgba(17, 18, 20, .90);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+    backdrop-filter: blur(6px); font-size: clamp(12px, 1vw, 15px); color: var(--text);
+    font-variant-numeric: tabular-nums; }
   .flag i { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
   .flag em { font-style: normal; color: var(--text-2); }
   .flag em.ok::before { content: "✓ "; color: var(--good); }
   .tip { position: absolute; z-index: 2; min-width: 150px; padding: 10px 12px; border-radius: 10px;
     pointer-events: none; border: 1px solid var(--border-strong); background: rgba(22, 23, 26, .96);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, .5); font-size: 13px; color: var(--text-2); }
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5); font-size: 13px; color: var(--text-2);
+    font-variant-numeric: tabular-nums; }
   .tip .v { color: var(--text); font-size: 18px; font-weight: 600; }
   .tip .v.clipped { color: var(--warn); }
   .tip .row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
@@ -220,7 +232,8 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .live.on .pulse, .big.fresh { animation: none; }
-    .fill { transition: none; }
+    .fill, .pause-btn { transition: none; }
+    .pause-btn:active:not(:disabled) { transform: none; }
   }
 </style>
 </head>
@@ -231,16 +244,16 @@
       <span>/ self-calibrating accuracy</span></div>
     <div class="topbar-right">
       <button type="button" class="pause-btn" id="pauseBtn" hidden aria-live="polite">Pause for Bump</button>
-      <div class="live" id="live"><span class="pulse" aria-hidden="true"></span>
+      <div class="live" id="live" role="status" aria-live="polite" aria-atomic="true"><span class="pulse" aria-hidden="true"></span>
         <span id="status">Waiting for taps…</span></div>
     </div>
   </header>
 
-  <section class="top">
+  <section class="top" aria-label="Key accuracy metrics">
     <article class="card hero">
       <div class="label">Last tap error</div>
       <div class="hero-row"><span class="big" id="last">–</span><span class="unit">mm</span></div>
-      <div class="chip" id="chip"><i aria-hidden="true"></i><span id="chipText">Waiting for the first tap</span></div>
+      <div class="chip" id="chip" role="status" aria-live="polite"><i aria-hidden="true"></i><span id="chipText">Waiting for the first tap</span></div>
     </article>
 
     <!-- The object of the last tap, as the tablet showed it: the picture, its target and where the
@@ -248,7 +261,7 @@
     <article class="card object" id="replay" hidden>
       <div class="object-head">
         <div class="label">Object</div>
-        <div class="object-key"><span><i class="mark ring"></i>target</span><span><i class="mark hit"></i>tap</span></div>
+        <div class="object-key"><span><i class="mark ring" aria-hidden="true"></i>target</span><span><i class="mark hit" aria-hidden="true"></i>tap</span></div>
       </div>
       <div class="object-name"><b id="objName">–</b><span id="objMeta"></span></div>
       <div class="screen" id="screen" role="img" aria-label="The last target and tap on the tablet">
@@ -275,23 +288,23 @@
     </article>
   </section>
 
-  <section class="card chart-card">
+  <section class="card chart-card" aria-label="Error per tap chart">
     <div class="chart-head">
       <div>
         <div class="title">Error per tap</div>
         <div class="subtitle">Distance from the target, in mm. The line is a rolling mean of 5 taps that restarts after a bump.</div>
       </div>
       <div class="legend">
-        <span><i class="k dot"></i>Each tap</span>
-        <span><i class="k line"></i>Rolling mean</span>
-        <span><i class="k target"></i>1 mm target</span>
-        <span><i class="k bump"></i>Bump</span>
+        <span><i class="k dot" aria-hidden="true"></i>Each tap</span>
+        <span><i class="k line" aria-hidden="true"></i>Rolling mean</span>
+        <span><i class="k target" aria-hidden="true"></i>1 mm target</span>
+        <span><i class="k bump" aria-hidden="true"></i>Bump</span>
         <span class="cfg-pill" id="bumpPill">Bump ≥ 2.0 mm</span>
         <span class="cfg-pill cap" id="ymaxPill" hidden></span>
       </div>
     </div>
     <div class="plot" id="plotBox">
-      <canvas id="plot" role="img" aria-label="Error per tap in millimetres"></canvas>
+      <canvas id="plot" tabindex="0" role="img" aria-label="Error per tap in millimetres. Use Left and Right arrow keys to inspect individual taps."></canvas>
       <div id="flags"></div>
       <div class="tip" id="tip" hidden></div>
     </div>
@@ -628,10 +641,19 @@ function draw() {
   const step = Math.max(10, Math.ceil(n / 8 / 10) * 10);
   for (let i = 0; i < n; i += step) g.fillText(String(i), X(i), h - pad.b + 10);
 
-  // 1 mm target: a dashed threshold (named in the legend, so no label to collide with the data).
+  // 1 mm target: a soft emerald on-target floor band + dashed threshold (named in the legend).
   if (TARGET_MM <= yMax) {
-    g.strokeStyle = css("--good"); g.globalAlpha = .8; g.setLineDash([6, 6]); g.lineWidth = 1.5;
-    g.beginPath(); g.moveTo(pad.l, Y(TARGET_MM)); g.lineTo(w - pad.r, Y(TARGET_MM)); g.stroke();
+    const targetTop = Y(TARGET_MM), targetBottom = h - pad.b;
+    const targetWash = g.createLinearGradient(0, targetTop, 0, targetBottom);
+    targetWash.addColorStop(0, "rgba(64, 181, 127, .085)");
+    targetWash.addColorStop(1, "rgba(64, 181, 127, .015)");
+    g.fillStyle = targetWash;
+    g.beginPath();
+    g.moveTo(pad.l, targetTop); g.lineTo(w - pad.r, targetTop);
+    g.lineTo(w - pad.r, targetBottom); g.lineTo(pad.l, targetBottom);
+    g.lineTo(pad.l, targetTop); g.fill();
+    g.strokeStyle = css("--good"); g.globalAlpha = .85; g.setLineDash([6, 6]); g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(pad.l, targetTop); g.lineTo(w - pad.r, targetTop); g.stroke();
     g.setLineDash([]); g.globalAlpha = 1;
   }
   if (!errors.length) return;
@@ -639,15 +661,38 @@ function draw() {
   const marks = bumps(errors, rolling(errors));
   const roll = rolling(errors, marks);
 
-  // Bumps: a red hairline, and a flag saying how many taps the arm took to get back under 1 mm.
+  // Bumps: shade the bump-to-recovery window so pre-bump, spike and recovery read from 3 m,
+  // draw a crimson vertical hairline, and place a non-clipping recovery badge at the top.
   const rows = []; // right edge of the last flag in each row
+  const bumpMeta = [];
   marks.forEach((i, k) => {
+    const nextLimit = marks[k + 1] ?? errors.length;
+    const back = recovery(i, roll, nextLimit);
+    bumpMeta.push({ i, back });
+    const phaseEnd = back !== null ? i + back : nextLimit - 1;
+    const bx = X(i);
+    const ex = Math.max(X(phaseEnd), bx + 6);
+    const band = g.createLinearGradient(bx, 0, ex, 0);
+    if (back !== null) {
+      band.addColorStop(0, "rgba(217, 67, 74, .11)");
+      band.addColorStop(0.55, "rgba(232, 162, 58, .05)");
+      band.addColorStop(1, "rgba(64, 181, 127, .07)");
+    } else {
+      band.addColorStop(0, "rgba(217, 67, 74, .12)");
+      band.addColorStop(1, "rgba(217, 67, 74, .03)");
+    }
+    g.fillStyle = band;
+    g.beginPath();
+    g.moveTo(bx, pad.t); g.lineTo(ex, pad.t);
+    g.lineTo(ex, h - pad.b); g.lineTo(bx, h - pad.b);
+    g.lineTo(bx, pad.t); g.fill();
+
     g.strokeStyle = css("--bad"); g.lineWidth = 1.5;
-    g.beginPath(); g.moveTo(X(i), pad.t - 4); g.lineTo(X(i), h - pad.b); g.stroke();
-    const back = recovery(i, roll, marks[k + 1] ?? errors.length);
+    g.beginPath(); g.moveTo(bx, pad.t - 4); g.lineTo(bx, h - pad.b); g.stroke();
     const flag = document.createElement("div");
     flag.className = "flag";
     const dot = document.createElement("i");
+    dot.setAttribute?.("aria-hidden", "true");
     const note = document.createElement("em");
     if (back === null) note.textContent = "recovering…";
     else {
@@ -656,10 +701,11 @@ function draw() {
     }
     flag.append(dot, "Bump", note);
     $("flags").append(flag);
-    // Start the flag at the line, or end it there when it would run off the right edge. Bumps
-    // close together get their flags on separate rows instead of on top of each other.
+    // Start the flag at the line, or end it there when it would run off the right edge; always
+    // clamp inside the plot bounds so narrow viewports never clip a badge.
     const width = flag.offsetWidth;
-    const left = X(i) - 6 + width > w - 4 ? X(i) + 6 - width : X(i) - 6;
+    const rawLeft = bx - 6 + width > w - 4 ? bx + 6 - width : bx - 6;
+    const left = Math.max(4, Math.min(rawLeft, Math.max(4, w - width - 4)));
     let row = rows.findIndex((end) => left > end + 8);
     if (row < 0) row = rows.length;
     rows[row] = left + width;
@@ -715,6 +761,26 @@ function draw() {
     g.restore();
   }
 
+  // Bump spike accent and emerald recovery milestone nodes on top of the curve.
+  for (const { i, back } of bumpMeta) {
+    const bx = X(i), by = Y(errors[i]);
+    g.fillStyle = "rgba(217, 67, 74, .22)";
+    g.beginPath(); g.arc(bx, by, 9, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = css("--surface");
+    g.beginPath(); g.arc(bx, by, 5.5, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = css("--bad");
+    g.beginPath(); g.arc(bx, by, 3.5, 0, 2 * Math.PI); g.fill();
+    if (back !== null) {
+      const rx = X(i + back), ry = Y(roll[i + back]);
+      g.fillStyle = "rgba(64, 181, 127, .24)";
+      g.beginPath(); g.arc(rx, ry, 8.5, 0, 2 * Math.PI); g.fill();
+      g.fillStyle = css("--surface");
+      g.beginPath(); g.arc(rx, ry, 5, 0, 2 * Math.PI); g.fill();
+      g.fillStyle = css("--good");
+      g.beginPath(); g.arc(rx, ry, 3.2, 0, 2 * Math.PI); g.fill();
+    }
+  }
+
   // The newest point: an end-dot with a surface ring and a halo.
   const last = roll.length - 1;
   g.fillStyle = "rgba(124, 132, 246, .18)";
@@ -746,17 +812,19 @@ function draw() {
   const row = document.createElement("div");
   row.className = "row";
   const key = document.createElement("i");
+  key.setAttribute?.("aria-hidden", "true");
   const meanValue = document.createElement("b");
   meanValue.textContent = `${fmt(roll[hover])} mm`;
   row.append(key, "Rolling mean", meanValue);
   tip.replaceChildren(head, value, row);
   tip.hidden = false;
-  const left = X(hover) + 14 + tip.offsetWidth > w ? X(hover) - 14 - tip.offsetWidth : X(hover) + 14;
+  const rawLeft = X(hover) + 14 + tip.offsetWidth > w - 4 ? X(hover) - 14 - tip.offsetWidth : X(hover) + 14;
+  const left = Math.max(4, Math.min(rawLeft, Math.max(4, w - tip.offsetWidth - 4)));
   tip.style.left = `${left}px`;
   tip.style.top = `${Math.max(pad.t, Math.min(Y(errors[hover]) - tip.offsetHeight / 2, h - pad.b - tip.offsetHeight))}px`;
 }
 
-// Hover (mouse) or tap and drag (touch): snap to the nearest tap.
+// Hover (mouse), tap and drag (touch), or keyboard arrow scrub: snap to the nearest tap.
 function onPointer(ev) {
   if (!errors.length || !layout) return;
   const { l, r, n, w } = layout;
@@ -768,6 +836,18 @@ function onPointer(ev) {
 function clearHover() {
   if (hover !== null) { hover = null; draw(); }
 }
+function onPlotKey(ev) {
+  if (!errors.length) return;
+  let next = hover;
+  if (ev.key === "ArrowRight") next = hover === null ? 0 : Math.min(errors.length - 1, hover + 1);
+  else if (ev.key === "ArrowLeft") next = hover === null ? errors.length - 1 : Math.max(0, hover - 1);
+  else if (ev.key === "Home") next = 0;
+  else if (ev.key === "End") next = errors.length - 1;
+  else if (ev.key === "Escape") { ev.preventDefault(); clearHover(); return; }
+  else return;
+  ev.preventDefault();
+  if (next !== hover) { hover = next; draw(); }
+}
 $("plot").addEventListener("pointermove", onPointer);
 $("plot").addEventListener("pointerdown", onPointer);
 // On touch/pen, lifting or scroll-cancelling dismisses the tooltip instead of leaving it stuck.
@@ -776,6 +856,8 @@ $("plot").addEventListener("pointerup", (ev) => {
 });
 $("plot").addEventListener("pointercancel", clearHover);
 $("plot").addEventListener("pointerleave", clearHover);
+$("plot").addEventListener("keydown", onPlotKey);
+$("plot").addEventListener("blur", clearHover);
 
 function setStatus(text, state) {
   $("status").textContent = text;
