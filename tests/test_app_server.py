@@ -1460,8 +1460,8 @@ def test_post_tap_validates_payload_and_never_poisons_taps_csv(server):
     trial = client.post("/api/next", json={"object": "mug"}).get_json()
     tid = trial["trial_id"]
 
-    # Malformed JSON, non-object JSON, and oversized body -> 400 / 413 JSON (never 500).
-    for raw_body in ("{bad", "[1]", "null", '"hi"', "123"):
+    # Malformed JSON, invalid UTF-8, non-object JSON, and oversized body -> 400 / 413 JSON.
+    for raw_body in (b"{bad", b"\xff\xfe", b"[1]", b"null", b'"hi"', b"123"):
         res = client.post("/api/tap", data=raw_body, content_type="application/json")
         assert res.status_code == 400, raw_body
         assert res.get_json()["ok"] is False
@@ -1532,6 +1532,26 @@ def test_post_tap_validates_payload_and_never_poisons_taps_csv(server):
     assert ok_res.status_code == 200
     assert ok_res.get_json()["ok"] is True
     assert len(client.get("/api/taps").get_json()) == 1
+
+    # Integer pixel fields stay clean integers in taps.csv (not "563.0" / "1180.0").
+    trial2 = client.post("/api/next", json={"object": "key"}).get_json()
+    ok_px = client.post(
+        "/api/tap",
+        json={
+            "trial_id": trial2["trial_id"],
+            "touch": {"x": 0.5, "y": 0.5},
+            "touch_px": {"x": 563, "y": 480},
+            "screen_px": {"w": 1180, "h": 820},
+        },
+    )
+    assert ok_px.status_code == 200
+    row2 = client.get("/api/taps").get_json()[-1]
+    assert (row2["touch_px_x"], row2["touch_px_y"], row2["screen_w"], row2["screen_h"]) == (
+        "563",
+        "480",
+        "1180",
+        "820",
+    )
 
 
 def test_post_tap_single_lock_prevents_screen_mode_toctou_race(server, monkeypatch):

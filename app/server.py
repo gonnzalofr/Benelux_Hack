@@ -224,8 +224,8 @@ def parse_json_number(
     *,
     min_value: float | None = None,
     positive: bool = False,
-) -> float:
-    """Turn a strict JSON number (int/float, never bool or str) into a finite float."""
+) -> int | float:
+    """Turn a strict JSON number (int/float, never bool or str) into a finite number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number")
     try:
@@ -238,12 +238,12 @@ def parse_json_number(
         raise ValueError(f"{name} must be > 0")
     if min_value is not None and number < min_value:
         raise ValueError(f"{name} must be >= {min_value}")
-    return number
+    return value if isinstance(value, int) else number
 
 
 def parse_json_object(label: str) -> dict:
     """Read an optional JSON object body. Empty counts as {}; malformed JSON raises ValueError."""
-    if not request.get_data(as_text=True).strip():
+    if not request.get_data().strip():
         return {}
     raw = request.get_json(force=True, silent=True)
     if not isinstance(raw, dict):
@@ -1069,8 +1069,13 @@ def get_screen():
             shown_version = int(raw_shown)
         except ValueError:
             return jsonify({"ok": False, "message": f"shown {raw_shown!r} must be an integer"}), 400
-        if shown_version < -1:
-            return jsonify({"ok": False, "message": "shown must be an integer >= -1"}), 400
+        if not -1 <= shown_version <= MAX_TRIAL_ID:
+            return (
+                jsonify(
+                    {"ok": False, "message": f"shown must be an integer in -1..{MAX_TRIAL_ID}"}
+                ),
+                400,
+            )
         shown_mode = args.get("mode")
         if shown_mode is not None and shown_mode not in SCREEN_MODES:
             msg = f"unknown shown mode {shown_mode!r}: use one of {', '.join(SCREEN_MODES)}"

@@ -716,11 +716,12 @@ const flush = async () => {{
 def test_post_screen_rejects_non_object_and_malformed_json_with_400(server):
     client = server.app.test_client()
     for raw_body, content_type in (
-        ("[1]", "application/json"),
-        ('"board"', "application/json"),
-        ("123", "application/json"),
-        ("{bad", "application/json"),
-        ("not json", "text/plain"),
+        (b"[1]", "application/json"),
+        (b'"board"', "application/json"),
+        (b"123", "application/json"),
+        (b"{bad", "application/json"),
+        (b"\xff\xfe", "application/json"),
+        (b"not json", "text/plain"),
     ):
         reply = client.post("/api/screen", data=raw_body, content_type=content_type)
         assert reply.status_code == 400, (raw_body, content_type)
@@ -743,6 +744,7 @@ def test_get_screen_validates_shown_params_and_rejects_nonfinite_css_px(server):
         "shown=2&mode=board&display=fullscreen&w=abc&h=820",
         "shown=abc&mode=board&display=fullscreen&w=1180&h=820",
         "shown=-2&mode=board&display=fullscreen&w=1180&h=820",
+        "shown=10000000000&mode=board&display=fullscreen&w=1180&h=820",
         "shown=2&mode=disco&display=fullscreen&w=1180&h=820",
         "shown=2&mode=board&display=popup&w=1180&h=820",
     )
