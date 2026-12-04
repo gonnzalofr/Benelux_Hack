@@ -330,7 +330,7 @@ def test_calibration_through_real_flask_app_keeps_taps_csv_clean(tmp_path, monke
     client._call = call
 
     # Pre-populate an older completed calibration so we prove the run never reuses it.
-    tablet_old = quiet_tablet(offset_mm=(10.0, 10.0))
+    tablet_old = quiet_tablet(offset_mm=(6.0, 6.0))
     old_cal = run_calibration_via_app(
         client, SimTapper(client, tablet_old), nominal_frame(), timeout=1.0
     )
@@ -1277,3 +1277,346 @@ def test_cli_rejects_a_bad_detect_delay_or_jitter(value, flag, capsys):
         script.main(["--tapper", "sim", f"{flag}={value}"])
     assert exc_info.value.code == 2
     assert f"{flag} must be a finite number >= 0" in capsys.readouterr().err
+
+
+# -- HTTP client hardening -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:5000",
+        "http://user:pass@127.0.0.1:5000",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:5000?x=1",
+        "http://127.0.0.1:5000#frag",
+    ],
+)
+def test_app_client_and_default_url_reject_unsafe_or_invalid_urls(monkeypatch, bad_url):
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("APP_PORT", raising=False)
+    with pytest.raises(ValueError):
+        AppClient(bad_url)
+    monkeypatch.setenv("APP_URL", bad_url)
+    with pytest.raises(ValueError):
+        default_url()
+
+
+@pytest.mark.parametrize("bad_port", ["abc", "0", "-5", "65536"])
+def test_default_url_rejects_invalid_app_port(monkeypatch, bad_port):
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("APP_URL", raising=False)
+    monkeypatch.setenv("APP_PORT", bad_port)
+    with pytest.raises(ValueError, match="APP_PORT"):
+        default_url()
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"http_timeout_s": 0},
+        {"http_timeout_s": -1.0},
+        {"http_timeout_s": float("nan")},
+        {"http_timeout_s": True},
+        {"poll_s": -0.1},
+        {"poll_s": float("inf")},
+        {"poll_s": False},
+    ],
+)
+def test_app_client_rejects_invalid_timeouts(kw):
+    with pytest.raises(ValueError):
+        AppClient("http://127.0.0.1:5000", **kw)
+
+
+def test_app_client_bounds_reads_wraps_bad_json_bypasses_proxy_and_closes_http_error(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from benelux_hack import bench_app
+
+    mode = {"reply": (200, b'{"trial_id": 1, "target": null}')}
+
+    class HardeningHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            status, body = mode["reply"]
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HardeningHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # Loopback requests must bypass ambient proxies.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
+
+        client = AppClient(base_url, http_timeout_s=3.0)
+        assert client.current()["trial_id"] == 1
+
+        # Bounded response read rejects oversized payloads cleanly as AppError.
+        monkeypatch.setattr(bench_app, "MAX_RESPONSE_BYTES", 64)
+        mode["reply"] = (200, b'{"pad": "' + b"x" * 128 + b'"}')
+        with pytest.raises(AppError, match="exceeds"):
+            client.current()
+
+        # Malformed JSON and invalid UTF-8 raise AppError (not raw JSONDecodeError/UnicodeError).
+        monkeypatch.setattr(bench_app, "MAX_RESPONSE_BYTES", 4096)
+        for bad_body in (b"{not json", b"\xff\xfe"):
+            mode["reply"] = (200, bad_body)
+            with pytest.raises(AppError, match="invalid JSON"):
+                client.current()
+
+        # Unexpected JSON root types raise AppError.
+        mode["reply"] = (200, b"[1, 2]")
+        with pytest.raises(AppError, match="expected JSON object"):
+            client.current()
+        mode["reply"] = (200, b"{}")
+        with pytest.raises(AppError, match="expected JSON list"):
+            client.taps()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # HTTPError must bound its body read and always close() in finally.
+    read_sizes: list[int | None] = []
+    closed = {"count": 0}
+
+    class SpyHTTPError(urllib.error.HTTPError):
+        def read(self, amt=None):
+            read_sizes.append(amt)
+            return b"bad request details"
+
+        def close(self):
+            closed["count"] += 1
+            super().close()
+
+    def raise_http_error(req, *, timeout, has_auth=False):
+        raise SpyHTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"err"))
+
+    monkeypatch.setattr(bench_app, "open_http", raise_http_error)
+    client = AppClient("http://127.0.0.1:5000")
+    with pytest.raises(AppError, match="HTTP 400"):
+        client.current()
+    assert closed["count"] == 1
+    assert len(read_sizes) == 1 and read_sizes[0] is not None and read_sizes[0] > 0
+
+
+@pytest.mark.parametrize(
+    "read_exc_factory",
+    [
+        lambda: TimeoutError("timed out reading error body"),
+        lambda: OSError("connection reset"),
+        lambda: ValueError("read of closed file"),
+        lambda: __import__("http.client").client.IncompleteRead(b""),
+    ],
+)
+def test_app_client_converts_http_error_body_read_failure_to_app_error_and_closes(
+    monkeypatch, read_exc_factory
+):
+    import io
+    import urllib.error
+
+    from benelux_hack import bench_app
+
+    closed = {"count": 0}
+    read_sizes: list[int | None] = []
+    read_exc = read_exc_factory()
+
+    class FailingReadHTTPError(urllib.error.HTTPError):
+        def read(self, amt=None):
+            read_sizes.append(amt)
+            raise read_exc
+
+        def close(self):
+            closed["count"] += 1
+            super().close()
+
+    def raise_http_error(req, *, timeout, has_auth=False):
+        raise FailingReadHTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(bench_app, "open_http", raise_http_error)
+    client = AppClient("http://127.0.0.1:5000")
+    with pytest.raises(AppError, match="HTTP 503"):
+        client.current()
+    assert closed["count"] == 1
+    assert read_sizes == [bench_app._MAX_ERROR_BODY_BYTES]
+
+
+def test_sim_tapper_skips_off_glass_landings_and_posts_on_glass_edge_taps(app, client):
+    tablet = quiet_tablet(offset_mm=(0.0, 0.0), rotation_deg=0.0, scale=1.0)
+    tapper = SimTapper(client, tablet)
+
+    # Off-glass landing (far past the 10.1" tablet edge) must NOT POST /api/tap.
+    t_miss = client.next_trial()
+    tapper.tap(t_miss.trial_id, (400.0, 0.0))
+    assert app.rows == []
+
+    # Exact edge landing (0.0 and 1.0 normalised corners) still posts cleanly.
+    t_edge = client.next_trial()
+    tapper.tap(t_edge.trial_id, norm_to_mm(tablet.frame, (0.0, 1.0)))
+    assert len(app.rows) == 1
+    assert float(app.rows[0]["touch_x"]) == pytest.approx(0.0, abs=1e-9)
+    assert float(app.rows[0]["touch_y"]) == pytest.approx(1.0, abs=1e-9)
+
+
+# -- run_tap_bench.py CLI bounds, collinear calibration, and NeuralCorrector centre ----------
+
+
+@pytest.mark.parametrize(
+    ("flag_args", "expected_err"),
+    [
+        (["--trials", "0"], "--trials must be >= 1"),
+        (["--trials", "-5"], "--trials must be >= 1"),
+        (["--delay", "-0.1"], "--delay must be a finite number >= 0"),
+        (["--delay", "nan"], "--delay must be a finite number >= 0"),
+        (["--delay", "inf"], "--delay must be a finite number >= 0"),
+        (["--timeout", "0"], "--timeout must be a finite number > 0"),
+        (["--timeout", "-1"], "--timeout must be a finite number > 0"),
+        (["--timeout", "nan"], "--timeout must be a finite number > 0"),
+        (["--timeout", "inf"], "--timeout must be a finite number > 0"),
+    ],
+)
+def test_cli_rejects_invalid_trials_delay_and_timeout(flag_args, expected_err, capsys):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit) as exc_info:
+        script.main(["--tapper", "sim", *flag_args])
+    assert exc_info.value.code == 2
+    assert expected_err in capsys.readouterr().err
+
+
+def test_cli_validates_server_url_and_defers_default_url_resolution(tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("APP_URL", raising=False)
+    monkeypatch.setenv("APP_PORT", "99999")
+
+    # Bad APP_PORT in env must not crash parse_args when --server is explicitly provided.
+    assert script.main(["--tapper", "dobot", "--server", "http://unused"]) == 2
+    capsys.readouterr()
+
+    # Bad APP_PORT when --server is omitted exits 1 cleanly (not an uncaught ValueError).
+    rc_env = script.main(["--tapper", "sim", "--trials", "1", "--out", str(tmp_path / "a.csv")])
+    assert rc_env == 1
+    assert "Bad server URL" in capsys.readouterr().out
+
+    # Unsafe --server scheme or invalid port exits 1 cleanly.
+    for bad_server in ("file:///etc/passwd", "http://127.0.0.1:70000"):
+        rc = script.main(
+            [
+                "--tapper",
+                "sim",
+                "--trials",
+                "1",
+                "--server",
+                bad_server,
+                "--out",
+                str(tmp_path / "b.csv"),
+            ]
+        )
+        assert rc == 1
+        assert "Bad server URL" in capsys.readouterr().out
+
+
+def test_cli_exits_cleanly_on_collinear_calibration_taps(client, tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench()
+
+    class CollinearTapper:
+        def __init__(self, c, _tablet) -> None:
+            self.client = c
+
+        def tap(self, trial_id, _command_mm) -> None:
+            self.client.post_tap(trial_id, (0.5, 0.5), SIZE_PX)
+
+    monkeypatch.setattr(script, "AppClient", lambda _url: client)
+    monkeypatch.setattr(script, "SimTapper", CollinearTapper)
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--calibrate",
+            "--trials",
+            "1",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 1
+    assert "Stopped:" in capsys.readouterr().out
+
+
+def test_make_corrector_and_calibrate_pass_calibrated_centre_to_neural_corrector(
+    client, tmp_path, monkeypatch
+):
+    pytest.importorskip("numpy")
+    from benelux_hack.bench import real_tablet
+    from benelux_hack.neural_corrector import NeuralCorrector, NumpyTransformerWeights
+
+    script = _load_run_tap_bench()
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=7, centre_mm=(220.0, 0.0)
+    )
+    npz_path = tmp_path / "model.npz"
+    weights.save_npz(npz_path)
+
+    # 1) make_corrector passes the frame's actual centre to NeuralCorrector (not hardcoded 220, 0).
+    shifted_frame = real_tablet().frame((245.0, -18.5))
+    direct = script.make_corrector("neural", shifted_frame, weights=npz_path)
+    assert isinstance(direct, NeuralCorrector)
+    assert direct.centre == pytest.approx((245.0, -18.5))
+
+    # 2) main() with --calibrate updates the preloaded NeuralCorrector to the calibrated centre.
+    created: list[NeuralCorrector] = []
+    real_make = script.make_corrector
+
+    def spy_make(*args, **kwargs):
+        c = real_make(*args, **kwargs)
+        if isinstance(c, NeuralCorrector):
+            created.append(c)
+        return c
+
+    monkeypatch.setattr(script, "AppClient", lambda _url: client)
+    monkeypatch.setattr(script, "make_corrector", spy_make)
+    monkeypatch.setattr(
+        script,
+        "SimTablet",
+        lambda seed=0: quiet_tablet(offset_mm=(8.0, -5.0), rotation_deg=0.0, scale=1.0),
+    )
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--calibrate",
+            "--corrector",
+            "neural",
+            "--weights",
+            str(npz_path),
+            "--trials",
+            "2",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 0
+    assert len(created) == 1
+    assert created[0].centre == pytest.approx((212.0, 5.0), abs=1e-2)

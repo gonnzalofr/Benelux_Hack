@@ -1611,3 +1611,183 @@ def test_tablet_page_plain_style_css_matches_the_probe_screen(server):
     assert "body.plain #status, body.plain #viewport, body.plain #label { display: none; }" in page
     # Nothing outside the viewport may show colour (no green edge strips): the canvas is black.
     assert "html { background: #000; }" in page and 'name="theme-color" content="#000000"' in page
+
+
+# -- post-PR-#59 endpoint hardening ----------------------------------------------------------
+
+
+def test_post_tap_validates_payload_and_never_poisons_taps_csv(server):
+    client = server.app.test_client()
+    trial = client.post("/api/next", json={"object": "mug"}).get_json()
+    tid = trial["trial_id"]
+
+    # Malformed JSON, invalid UTF-8, non-object JSON, and oversized body -> 400 / 413 JSON.
+    for raw_body in (b"{bad", b"\xff\xfe", b"[1]", b"null", b'"hi"', b"123"):
+        res = client.post("/api/tap", data=raw_body, content_type="application/json")
+        assert res.status_code == 400, raw_body
+        assert res.get_json()["ok"] is False
+
+    # Non-finite JSON literals (NaN/Infinity) and huge overflow ints -> 400 JSON.
+    for raw_body in (
+        f'{{"trial_id": {tid}, "touch": {{"x": NaN, "y": 0.5}}}}',
+        f'{{"trial_id": {tid}, "touch": {{"x": 0.5, "y": Infinity}}}}',
+        f'{{"trial_id": {tid}, "touch": {{"x": -Infinity, "y": 0.5}}}}',
+        f'{{"trial_id": {tid}, "touch": {{"x": {"9" * 400}, "y": 0.5}}}}',
+    ):
+        res = client.post("/api/tap", data=raw_body, content_type="application/json")
+        assert res.status_code == 400, raw_body
+        assert res.get_json()["ok"] is False
+
+    # Invalid structured payloads must be rejected with 400 and never written to taps.csv.
+    bad_payloads = [
+        {},
+        {"trial_id": tid},
+        {"trial_id": tid, "touch": None},
+        {"trial_id": tid, "touch": [0.5, 0.5]},
+        {"trial_id": tid, "touch": {"x": 0.5}},
+        {"trial_id": tid, "touch": {"x": True, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": "0.5", "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": "abc", "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": -0.01, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": 1.01, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": -0.001}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 1.5}},
+        {"trial_id": "abc", "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": "1", "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": True, "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": 1.5, "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": -1, "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": 10**12, "touch": {"x": 0.5, "y": 0.5}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "touch_px": "bad"},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "touch_px": [10, 20]},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "touch_px": {"x": True, "y": 20}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "screen_px": "bad"},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "screen_px": {"w": 0, "h": 800}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "screen_px": {"w": -10, "h": 800}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "screen_px": {"w": True, "h": 800}},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "run_id": 123},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "run_id": "bad\nline"},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "run_id": "x" * 200},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "corner": -1},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "corner": 4},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "corner": True},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "client_time_ms": -5},
+        {"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "client_time_ms": True},
+    ]
+    for bad in bad_payloads:
+        res = client.post("/api/tap", json=bad)
+        assert res.status_code == 400, bad
+        assert res.get_json()["ok"] is False
+
+    # Oversized JSON payload rejected with HTTP 413 JSON.
+    oversized = json.dumps({"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "pad": "x" * 70_000})
+    too_big = client.post("/api/tap", data=oversized, content_type="application/json")
+    assert too_big.status_code == 413
+    assert too_big.get_json()["ok"] is False
+
+    assert not server.TAPS_FILE.exists()
+    assert client.get("/api/taps").status_code == 200
+    assert client.get("/api/taps").get_json() == []
+
+    # Explicit null optional fields ("touch_px": null, "screen_px": null) work cleanly.
+    ok_res = client.post(
+        "/api/tap",
+        json={"trial_id": tid, "touch": {"x": 0.5, "y": 0.5}, "touch_px": None, "screen_px": None},
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.get_json()["ok"] is True
+    assert len(client.get("/api/taps").get_json()) == 1
+
+    # Inclusive boundary endpoints 0.0 and 1.0 are valid touch coordinates.
+    for corner_touch in ({"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0, "y": 1}):
+        t_edge = client.post("/api/next", json={"object": "mug"}).get_json()
+        edge_res = client.post(
+            "/api/tap", json={"trial_id": t_edge["trial_id"], "touch": corner_touch}
+        )
+        assert edge_res.status_code == 200, corner_touch
+        assert edge_res.get_json()["ok"] is True
+
+    # Integer pixel fields stay clean integers in taps.csv (not "563.0" / "1180.0").
+    trial2 = client.post("/api/next", json={"object": "key"}).get_json()
+    ok_px = client.post(
+        "/api/tap",
+        json={
+            "trial_id": trial2["trial_id"],
+            "touch": {"x": 0.5, "y": 0.5},
+            "touch_px": {"x": 563, "y": 480},
+            "screen_px": {"w": 1180, "h": 820},
+        },
+    )
+    assert ok_px.status_code == 200
+    row2 = client.get("/api/taps").get_json()[-1]
+    assert (row2["touch_px_x"], row2["touch_px_y"], row2["screen_w"], row2["screen_h"]) == (
+        "563",
+        "480",
+        "1180",
+        "820",
+    )
+
+
+def test_post_tap_single_lock_prevents_screen_mode_toctou_race(server, monkeypatch):
+    client = server.app.test_client()
+    trial = client.post("/api/next", json={"object": "mug"}).get_json()
+
+    # Spy on server.lock: if POST /api/tap releases the lock after checking screen["mode"] and
+    # before writing the tap, flip screen["mode"] to "board" in that TOCTOU window.
+    real_lock = server.lock
+    acquires = 0
+
+    class ToctouLock:
+        def __enter__(self):
+            nonlocal acquires
+            real_lock.acquire()
+            acquires += 1
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if acquires == 1:
+                server.screen["mode"] = "board"
+            real_lock.release()
+            return False
+
+    monkeypatch.setattr(server, "lock", ToctouLock())
+    res = client.post(
+        "/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    )
+    # Single-lock design acquires `lock` exactly once (atomic mode check + save).
+    assert acquires == 1
+    assert res.status_code == 200
+
+    # Once switched to "board", subsequent taps see mode != "app" under that same lock -> 423.
+    blocked = client.post(
+        "/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    )
+    assert blocked.status_code == 423
+
+
+def test_get_taps_skips_corrupted_rows_without_500(server):
+    header = ",".join(server.CSV_COLUMNS)
+    bad_row = ",".join(["notanint", "mug"] + [""] * (len(server.CSV_COLUMNS) - 2))
+    good_row = ",".join(["2", "mug"] + [""] * (len(server.CSV_COLUMNS) - 2))
+    server.TAPS_FILE.write_text(f"{header}\n{bad_row}\n{good_row}\n", encoding="utf-8")
+
+    res = server.app.test_client().get("/api/taps")
+    assert res.status_code == 200
+    rows = res.get_json()
+    assert [r["trial_id"] for r in rows] == ["2"]
+
+
+def test_default_port_validates_app_port_range(server, monkeypatch):
+    from benelux_hack import config
+
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
+    monkeypatch.delenv("APP_PORT", raising=False)
+    assert server.default_port() == 5000
+
+    monkeypatch.setenv("APP_PORT", "5055")
+    assert server.default_port() == 5055
+
+    for bad_port in ("0", "-1", "65536", "99999", "notaport"):
+        monkeypatch.setenv("APP_PORT", bad_port)
+        with pytest.raises(SystemExit):
+            server.default_port()

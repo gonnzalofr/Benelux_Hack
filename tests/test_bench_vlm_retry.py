@@ -750,3 +750,36 @@ def test_a_dobot_error_is_retried_once_until_a_trial_succeeds():
     # Lost touches are not arm failures: they keep their own retry budget.
     tapper = FlakyTapper(client, [LOST, LOST])
     assert _retry(client, tapper, max_retries=3, dobot_retry_gate=gate)[2] == 2
+
+
+def test_resolver_validates_app_url_and_bypasses_ambient_proxy_on_loopback(tmp_path, monkeypatch):
+    import urllib.request
+
+    vlm = FakeVLM()
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://user:pass@127.0.0.1:5000",
+        "http://127.0.0.1:70000",
+    ):
+        with pytest.raises(ValueError):
+            VLMTargetResolver(vlm, app_url=bad_url, static_dir=tmp_path)
+
+    server = _serve(_ImageHandler)
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
+
+        resolver = VLMTargetResolver(
+            vlm, app_url=f"http://127.0.0.1:{server.server_port}/", static_dir=tmp_path
+        )
+        res = resolver.resolve(_trial(image="/static/images/remote.png"))
+        assert res.used_vlm is True
+        assert vlm.calls == [("mug", "image/png")]
+    finally:
+        server.shutdown()
+        server.server_close()

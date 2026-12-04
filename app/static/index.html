@@ -10,7 +10,7 @@
 <head>
   <meta charset="utf-8">
   <!-- Stop the tablet from zooming or scrolling when the stylus taps. -->
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <!-- Opened from the iPad home screen, the page runs without Safari's address bar (like full screen). -->
   <meta name="apple-mobile-web-app-capable" content="yes">
   <!-- Black browser chrome / status bar around the page, so the camera sees no colour there. -->
@@ -18,10 +18,28 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <title>Grasp test bench</title>
   <style>
-    html, body { margin: 0; height: 100%; overflow: hidden; color: #333;
-                 font-family: sans-serif; touch-action: none; user-select: none;
-                 /* iPad: a long press must not select, "lift" or pop a menu on the picture. */
-                 -webkit-user-select: none; -webkit-touch-callout: none; }
+    :root {
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      --ink: #18181b;
+      --ink-muted: #52525b;
+      --pill-bg: rgba(255, 255, 255, .88);
+      --pill-border: rgba(0, 0, 0, .14);
+      --pill-shadow: 0 2px 10px rgba(0, 0, 0, .12), inset 0 1px 0 rgba(255, 255, 255, .75);
+      --focus: #2563eb;
+    }
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      color: var(--ink);
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      /* iPad: a long press must not select, "lift" or pop a menu on the picture. */
+      -webkit-touch-callout: none;
+    }
     /* Anything outside the page's viewport (the strips above and below it in full screen, or
        an overscroll) is painted with the html background: keep it black in every mode. Without
        this the body's random background (e.g. bg-green) showed there as coloured edge lines. */
@@ -57,19 +75,137 @@
     /* The light: brighter near the lamp, darker far away. Drawn over the photo, under the ring.
        pointer-events: none lets touches go through it. */
     #light { position: absolute; inset: 0; pointer-events: none; }
-    #label { position: absolute; top: 40%; width: 100%; text-align: center; font-size: 6vw; opacity: .4; }
+    #label { position: absolute; top: 40%; width: 100%; text-align: center; font-size: 6vw;
+             font-weight: 500; opacity: .45; pointer-events: none; }
     .dot { position: absolute; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
     /* Green ring with a thin white edge, easy to see on light and dark objects. */
     #target { width: 40px; height: 40px; border: 4px solid #00c853; box-sizing: border-box;
-              box-shadow: 0 0 0 2px #fff, inset 0 0 0 2px #fff; }
-    /* Calibration mode: thin white crosshair + small ring centred on target, caption in centre. */
+              box-shadow: 0 0 0 2px #fff, inset 0 0 0 2px #fff, 0 2px 10px rgba(0, 0, 0, .25); }
+    /* Calibration mode: thin white crosshair + small ring + centre pip on target, caption in centre. */
     #calTarget { position: absolute; width: 64px; height: 64px; transform: translate(-50%, -50%);
-                 pointer-events: none; }
+                 pointer-events: none; filter: drop-shadow(0 0 2px rgba(0, 0, 0, .75)); }
     #calTarget svg { display: block; width: 100%; height: 100%; }
-    #calText { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-               font-size: 16px; color: rgba(255,255,255,.78); pointer-events: none;
-               text-align: center; }
-    .touch { width: 14px; height: 14px; background: #f33; }
+    #calText {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, .08);
+      border: 1px solid rgba(255, 255, 255, .18);
+      font-size: 15px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: .01em;
+      color: #f4f4f5;
+      pointer-events: none;
+      text-align: center;
+      white-space: nowrap;
+    }
+    .touch {
+      width: 16px;
+      height: 16px;
+      background: #ef4444;
+      box-shadow: 0 0 0 2.5px #fff, 0 2px 6px rgba(0, 0, 0, .35);
+    }
+    /* Frosted high-contrast pills so text stays crisp on every table texture and surface. */
+    #status, #controls, #viewport {
+      position: absolute;
+      background: var(--pill-bg);
+      color: var(--ink);
+      border: 1px solid var(--pill-border);
+      box-shadow: var(--pill-shadow);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    #status {
+      left: max(12px, env(safe-area-inset-left));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      max-width: calc(100vw - 24px);
+      padding: 6px 12px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.3;
+    }
+    #controls {
+      right: max(12px, env(safe-area-inset-right));
+      top: max(12px, env(safe-area-inset-top));
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px 2px 10px;
+      border-radius: 12px;
+      font-size: 14px;
+    }
+    #controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 4px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    #controls input[type=checkbox] {
+      width: 18px;
+      height: 18px;
+      margin: 0;
+      accent-color: var(--focus);
+      cursor: pointer;
+    }
+    #calibrateBtn {
+      min-height: 44px;
+      padding: 0 14px;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid rgba(0, 0, 0, .18);
+      background: rgba(255, 255, 255, .92);
+      color: var(--ink);
+      cursor: pointer;
+      transition: background-color 120ms ease, transform 80ms ease;
+    }
+    #calibrateBtn:hover { background: #fff; }
+    #calibrateBtn:active { transform: scale(.98); }
+    #gear {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 44px;
+      min-height: 44px;
+      padding: 0;
+      font-size: 20px;
+      line-height: 1;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+      transition: background-color 120ms ease, transform 80ms ease;
+    }
+    #gear:hover { background: rgba(0, 0, 0, .06); }
+    #gear:active { transform: scale(.96); }
+    /* Dark-mode calibration HUD: calm dark frosted pills with zero screen glare. */
+    body.bg-calibration #status,
+    body.bg-calibration #controls,
+    body.bg-calibration #viewport {
+      background: rgba(24, 24, 27, .86);
+      color: #f4f4f5;
+      border-color: rgba(255, 255, 255, .18);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, .45);
+    }
+    body.bg-calibration #calibrateBtn {
+      background: rgba(255, 255, 255, .1);
+      color: #f4f4f5;
+      border-color: rgba(255, 255, 255, .24);
+    }
+    body.bg-calibration #gear { color: #f4f4f5; }
+    body.bg-calibration #gear:hover { background: rgba(255, 255, 255, .12); }
     /* "plain" style (the default, app/API.md "Style"): like the calibration (probe) screen. Pure
        black, one white ring target, red touch dots, no picture and no text. The status line,
        the viewport line and the label are hidden; the finger-mode / gear corner is invisible
@@ -81,38 +217,120 @@
     #stage.plain .touch { width: 9px; height: 9px; background: #ff2b2b; }
     body.plain #status, body.plain #viewport, body.plain #label { display: none; }
     body.plain #controls { opacity: 0; background: transparent; color: #fff; }
-    /* Small white pills so the text is readable on every background. */
-    #status, #controls { position: absolute; font-size: 14px; padding: 3px 8px; border-radius: 8px;
-                         background: rgba(255,255,255,.75); color: #222; }
-    #status { left: 8px; bottom: 8px; }
-    #controls { right: 8px; top: 8px; }
-    #calibrateBtn { margin-left: 8px; padding: 2px 8px; font-size: 13px; border-radius: 6px;
-                    border: 1px solid #999; background: #f4f4f4; color: #222; cursor: pointer; }
-    #gear { margin-left: 8px; font-size: 18px; border: none; background: none; cursor: pointer; }
     /* Settings panel: opened with the gear button. Each setting is "random" or a chosen value. */
-    #panel { position: absolute; right: 8px; top: 44px; width: 290px; padding: 12px 14px;
-             border-radius: 12px; background: rgba(255,255,255,.95); color: #222; font-size: 14px;
-             box-shadow: 0 6px 24px rgba(0,0,0,.25); }
-    #panel h3 { margin: 0 0 8px; font-size: 16px; }
-    #panel .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-    #panel .row > span { width: 92px; }
-    #panel select, #panel input[type=range] { flex: 1; }
-    #panel output { width: 40px; text-align: right; }
+    #panel {
+      position: absolute;
+      right: max(12px, env(safe-area-inset-right));
+      top: calc(max(12px, env(safe-area-inset-top)) + 56px);
+      width: min(320px, calc(100vw - 24px));
+      max-height: calc(100dvh - 88px);
+      overflow-y: auto;
+      box-sizing: border-box;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, .96);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(0, 0, 0, .14);
+      color: var(--ink);
+      font-size: 14px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, .24);
+    }
+    #panel h3 { margin: 0 0 10px; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+    #panel .row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+    #panel .row > span { width: 96px; font-weight: 500; color: #27272a; }
+    #panel .row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 44px;
+      cursor: pointer;
+    }
+    #panel input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--focus); }
+    #panel select {
+      flex: 1;
+      min-height: 44px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(0, 0, 0, .2);
+      background: #fff;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 14px;
+    }
+    #panel input[type=range] {
+      flex: 1;
+      min-height: 44px;
+      margin: 0;
+      accent-color: var(--focus);
+    }
+    #panel output {
+      width: 48px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      color: var(--ink);
+    }
     #panel .buttons { display: flex; gap: 8px; margin-top: 12px; }
-    #panel button { flex: 1; padding: 6px; border-radius: 8px; border: 1px solid #999; background: #f4f4f4; }
-    #panel .note { font-size: 12px; color: #666; margin-top: 8px; }
+    #panel button {
+      flex: 1;
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(0, 0, 0, .18);
+      background: #f4f4f5;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, transform 80ms ease;
+    }
+    #panel button:hover { background: #e4e4e7; }
+    #panel button:active { transform: scale(.98); }
+    #panel #apply { background: #18181b; color: #fff; border-color: #18181b; }
+    #panel #apply:hover { background: #27272a; }
+    #panel .note { font-size: 12px; color: var(--ink-muted); margin-top: 10px; line-height: 1.4; }
     /* Small pill: viewport size, pixel ratio, full screen or not. Compare it with the
        calibration board page: both must show the same numbers. */
-    #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #333;
-                background: rgba(255,255,255,.65); padding: 2px 6px; border-radius: 6px;
-                pointer-events: none; }
+    #viewport {
+      right: max(12px, env(safe-area-inset-right));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      color: #27272a;
+      pointer-events: none;
+    }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+    body.bg-calibration button:focus-visible,
+    body.bg-calibration input:focus-visible {
+      outline-color: #60a5fa;
+    }
     /* Screen modes (screen.js): board, latency clock, blank, centre or probe cover the whole app
        (strictly above #controls and #panel so the gear/settings UI never leaks over them). */
     #screenLayer { position: fixed; inset: 0; z-index: 1000; background: #fff; overflow: hidden; }
     #screenLayer.blank { background: #000; }
     #boardImg, #clock { position: fixed; left: 0; top: 0; image-rendering: pixelated; }
-    #boardHint, #clockInfo { position: fixed; bottom: 4px; left: 8px; font: 13px system-ui;
-                             color: #555; background: #fff; }
+    #boardHint, #clockInfo {
+      position: fixed;
+      bottom: max(10px, env(safe-area-inset-bottom));
+      left: max(10px, env(safe-area-inset-left));
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 0, 0, .14);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, .08);
+      font-family: var(--font);
+      font-size: 12.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      background: rgba(255, 255, 255, .94);
+    }
     #centreView { position: fixed; inset: 0; background: #fff; }
     #centreView svg { display: block; width: 100%; height: 100%; }
     /* "probe" mode (the calibrations): pure black, no text. Touches on it are red dots (kept for
@@ -127,6 +345,15 @@
     #calibSvg { position: absolute; inset: 0; width: 100%; height: 100%; }
     #calibSvg .breathe { animation: calibBreathe 3s ease-in-out infinite; }
     @keyframes calibBreathe { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
+
+
+    @media (max-width: 640px) {
+      #status { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 34px); }
+      #viewport { left: max(12px, env(safe-area-inset-left)); right: auto; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
   </style>
 </head>
 <body class="plain">
@@ -135,31 +362,32 @@
     <div id="light"></div>
     <div id="label"></div>
     <div id="target" class="dot" hidden></div>
-    <!-- Calibration mode: thin white crosshair + small ring on target, caption well away from corners. -->
+    <!-- Calibration mode: thin white crosshair + small ring + centre pip on target, caption well away from corners. -->
     <div id="calTarget" hidden>
       <svg viewBox="-32 -32 64 64" aria-hidden="true">
         <line x1="-32" y1="0" x2="32" y2="0" stroke="#fff" stroke-width="1.5"/>
         <line x1="0" y1="-32" x2="0" y2="32" stroke="#fff" stroke-width="1.5"/>
         <circle cx="0" cy="0" r="10" fill="none" stroke="#fff" stroke-width="1.5"/>
+        <circle cx="0" cy="0" r="2" fill="#fff"/>
       </svg>
     </div>
-    <div id="calText" hidden></div>
+    <div id="calText" role="status" aria-live="polite" hidden></div>
     <!-- The "plain" style's white ring target (drawPlain). Touch dots are added after it. -->
     <div id="plainView"></div>
   </div>
-  <div id="status">Connecting...</div>
+  <div id="status" role="status" aria-live="polite">Connecting...</div>
   <div id="viewport"></div>
   <div id="controls">
     <!-- Finger mode: the page asks for targets itself (testing without the robot).
          Off by default so it never steals the robot loop's trials. Open /?finger=1 to start with it on. -->
     <label><input type="checkbox" id="fingerMode"> finger mode</label>
-    <button id="calibrateBtn" hidden title="Walk the 4 calibration corners (finger mode)">Calibrate</button>
-    <button id="gear" title="Settings">⚙</button>
+    <button id="calibrateBtn" type="button" hidden title="Walk the 4 calibration corners (finger mode)">Calibrate</button>
+    <button id="gear" type="button" aria-label="Settings" aria-expanded="false" aria-controls="panel" title="Settings">⚙</button>
   </div>
 
   <!-- Settings: choose the object, background and light yourself, or leave them on "random".
        Saved on the server, so the robot loop uses them too. Same as POST /api/settings (API.md). -->
-  <div id="panel" hidden>
+  <div id="panel" role="dialog" aria-label="Trial settings" hidden>
     <h3>Settings</h3>
     <div class="row"><span>Object</span><select id="setObject"></select></div>
     <div class="row"><span>Background</span><select id="setBg"></select></div>
@@ -177,8 +405,8 @@
     <div class="row"><input type="range" id="setAngle" min="-180" max="180" value="0">
       <output id="outAngle">0°</output></div>
     <div class="buttons">
-      <button id="allRandom">All random</button>
-      <button id="apply"><b>Apply</b></button>
+      <button id="allRandom" type="button">All random</button>
+      <button id="apply" type="button"><b>Apply</b></button>
     </div>
     <div class="note">Used from the next target. In finger mode, Apply shows a new target right away.</div>
   </div>
@@ -186,8 +414,8 @@
        a blank screen, the centre alignment dot or the calm calibration ("probe") screen
        (POST /api/screen, see app/API.md). Hidden in "app" mode. -->
   <div id="screenLayer" hidden>
-    <div id="boardView" hidden><img id="boardImg" alt="ChArUco board"><div id="boardHint"></div></div>
-    <div id="clockView" hidden><canvas id="clock"></canvas><div id="clockInfo">syncing</div></div>
+    <div id="boardView" hidden><img id="boardImg" alt="ChArUco board"><div id="boardHint" role="status" aria-live="polite"></div></div>
+    <div id="clockView" hidden><canvas id="clock"></canvas><div id="clockInfo" role="status" aria-live="polite">syncing</div></div>
     <div id="centreView" hidden>
       <svg width="100%" height="100%" aria-label="Centre alignment dot">
         <line x1="0" y1="50%" x2="100%" y2="50%" stroke="#ccc" stroke-width="1" shape-rendering="crispEdges"/>
@@ -211,6 +439,11 @@
     let nextTimer = null;  // pending finger-mode timer before requesting the next target
 
     const $ = (id) => document.getElementById(id);
+    const setAttr = (el, k, v) => { if (el && typeof el.setAttribute === "function") el.setAttribute(k, String(v)); };
+    function setPanelOpen(open) {
+      $("panel").hidden = !open;
+      setAttr($("gear"), "aria-expanded", open);
+    }
     $("fingerMode").checked = new URLSearchParams(location.search).get("finger") === "1";
 
     // Only show the manual "Calibrate" button when finger mode is on (never calls /api/next off).
@@ -244,6 +477,7 @@
     // The first tap only asks for full screen (it is not sent as a trial tap, see onTouch).
     // It runs on "click" because browsers only allow full screen right after a real tap.
     function enterFullscreen() {
+      if (navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {});
       if (fullscreenAsked) return;
       fullscreenAsked = true;
       if (displayMode() === "browser") {
@@ -443,7 +677,7 @@
       $("light").hidden = true;
       $("label").textContent = "";
       $("target").hidden = true;
-      $("panel").hidden = true;
+      setPanelOpen(false);
       document.body.className = "bg-calibration";
       $("stage").className = "bg-calibration";
       if (trial.target) {
@@ -472,7 +706,7 @@
         $("target").style.top = trial.target.y * 100 + "%";
       }
       // Clear the app's old red dots. Not the probe screen's: they stay for the whole calibration.
-      $("stage").querySelectorAll(".touch").forEach((el) => el.remove());
+      document.querySelectorAll("#stage .touch").forEach((el) => el.remove());
     }
 
     // Ask the server what to show. Called about 3 times a second (see API.md "Flow").
@@ -507,6 +741,8 @@
 
     // Every touch (finger, stylus or mouse) ends up here.
     async function onTouch(ev) {
+      // Ignore secondary multi-touch fingers/palms so only the primary pointer triggers a tap.
+      if (ev && ev.isPrimary === false) return;
       // Not full screen yet: this first tap only goes full screen (enterFullscreen, on "click").
       if (!fullscreenAsked && displayMode() === "browser") return;
       // The board, latency clock, blank or centre screen is showing: not a trial tap (screen.js).
@@ -730,7 +966,10 @@
       return changed;
     }
 
-    $("gear").addEventListener("click", () => { $("panel").hidden = !$("panel").hidden; });
+    $("gear").addEventListener("click", () => setPanelOpen($("panel").hidden));
+    document.addEventListener("keydown", (ev) => {
+      if (ev && ev.key === "Escape" && !$("panel").hidden) setPanelOpen(false);
+    });
     $("panel").addEventListener("input", onPanelEdit);
     $("panel").addEventListener("change", onPanelEdit);
     $("apply").addEventListener("click", () => saveSettings(panelValues()));
