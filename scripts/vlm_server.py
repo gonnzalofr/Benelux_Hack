@@ -174,6 +174,19 @@ class _HFVisionBackend:
     def _resolve_model_class(self, transformers: Any) -> Any:
         raise NotImplementedError
 
+    def _uses_pixel_coords(self) -> bool:
+        """Return True if this model emits native pixel coordinates (e.g. Qwen2.5-VL).
+
+        Generic HF VLMs loaded via `hf_auto` (such as Qwen2-VL) may emit 0..1000 normalized
+        integer coordinates rather than pixel coordinates, so only opt into pixel scaling when
+        running `Qwen2VLBackend` or a Qwen2.5-VL model.
+        """
+        model_type = str(getattr(getattr(self._model, "config", None), "model_type", "")).lower()
+        if model_type == "qwen2_5_vl":
+            return True
+        lowered = self.model_name.lower()
+        return "qwen2.5-vl" in lowered or "qwen2_5_vl" in lowered or "qwen2.5_vl" in lowered
+
     def _coord_image_size(self, inputs: Any, image: Any) -> tuple[int, int]:
         """Return the pixel `(width, height)` frame matching the model's coordinate outputs.
 
@@ -306,7 +319,9 @@ class _HFVisionBackend:
                 padding=True,
                 return_tensors="pt",
             )
-            coord_size = self._coord_image_size(inputs, image)
+            coord_size = (
+                self._coord_image_size(inputs, image) if self._uses_pixel_coords() else None
+            )
             target_device = next(self._model.parameters()).device
             inputs = {
                 key: value.to(target_device) if hasattr(value, "to") else value
@@ -334,6 +349,9 @@ class Qwen2VLBackend(_HFVisionBackend):
     """Qwen2.5-VL inference backend (`Qwen2_5_VLForConditionalGeneration`, bf16 on CUDA)."""
 
     backend_name = "qwen2_vl"
+
+    def _uses_pixel_coords(self) -> bool:
+        return True
 
     def _resolve_model_class(self, transformers: Any) -> Any:
         model_cls = getattr(transformers, "Qwen2_5_VLForConditionalGeneration", None)

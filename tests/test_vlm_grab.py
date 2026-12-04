@@ -964,6 +964,7 @@ def _install_fake_vlm_inference_modules(
     decoded_text: str,
     image_grid_thw=None,
     patch_size=14,
+    model_type: str = "",
 ):
     """Install lightweight fake torch/transformers/PIL modules for end-to-end backend tests."""
 
@@ -1004,7 +1005,7 @@ def _install_fake_vlm_inference_modules(
     fake_torch.inference_mode = contextlib.nullcontext
 
     class FakeModel:
-        config = types.SimpleNamespace(is_encoder_decoder=False)
+        config = types.SimpleNamespace(is_encoder_decoder=False, model_type=model_type)
 
         def to(self, _device):
             return self
@@ -1079,16 +1080,30 @@ def _install_fake_vlm_inference_modules(
 def test_hf_and_qwen_backends_scale_native_pixel_outputs(monkeypatch):
     server_mod = load_script("vlm_server")
 
-    # 1. HFAutoBackend without image_grid_thw falls back to (image.width, image.height).
+    # 1. HFAutoBackend with Qwen2.5-VL (no image_grid_thw) falls back to (image.width, height).
     _install_fake_vlm_inference_modules(
         monkeypatch,
         image_size=(800, 500),
         decoded_text='{"x": 400, "y": 250, "reasoning": "mug handle"}',
         image_grid_thw=None,
+        model_type="qwen2_5_vl",
     )
-    hf_backend = server_mod.HFAutoBackend(model_name="org/fake-vlm", device="cpu")
-    x, y, reason = hf_backend.predict(b"fake-png", object_name="mug")
+    hf_qwen25 = server_mod.HFAutoBackend(model_name="Qwen/Qwen2.5-VL-7B-Instruct", device="cpu")
+    x, y, reason = hf_qwen25.predict(b"fake-png", object_name="mug")
     assert (x, y, reason) == (pytest.approx(0.5), pytest.approx(0.5), "mug handle")
+
+    # 1b. HFAutoBackend with generic / Qwen2-VL model preserves 0..1000 coordinate convention.
+    _install_fake_vlm_inference_modules(
+        monkeypatch,
+        image_size=(800, 500),
+        decoded_text='{"x": 500, "y": 250, "reasoning": "qwen2 1000-grid"}',
+        image_grid_thw=[[1, 36, 58]],
+        patch_size=14,
+        model_type="qwen2_vl",
+    )
+    hf_qwen2 = server_mod.HFAutoBackend(model_name="Qwen/Qwen2-VL-7B-Instruct", device="cpu")
+    x, y, reason = hf_qwen2.predict(b"fake-png", object_name="mug")
+    assert (x, y, reason) == (pytest.approx(0.5), pytest.approx(0.25), "qwen2 1000-grid")
 
     # 2. Qwen2VLBackend uses image_grid_thw * patch_size when present:
     #    800x500 smart-resized to 812x504 -> grid_h=36, grid_w=58, patch_size=14.
