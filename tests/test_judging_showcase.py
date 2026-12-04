@@ -480,11 +480,18 @@ rTail.onload();
 checks.js_paired_tail_missing_coord =
   byId.realCsvResult.innerHTML.includes("unavailable");
 
-// Two-bump CSV where first segment stays >1 mm and second segment drops <1 mm.
+// Two-bump CSV (with 10-tap warmup matching chart/index.html) where first post-bump segment
+// stays >1 mm and second post-bump segment drops <1 mm.
 const twoBumpLines = [
   "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
 ];
-const errsTwo = [0.4, 0.4, 0.4, 0.4, 4.5, 2.0, 2.0, 2.0, 6.0, 0.3, 0.3, 0.3, 0.3];
+const errsTwo = [
+  0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4,
+  4.5,
+  2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0,
+  6.0,
+  0.3, 0.3, 0.3, 0.3,
+];
 errsTwo.forEach((e, i) => {
   twoBumpLines.push(`${i},220,0,216,0,${(220 + e).toFixed(1)},0,${e},${1000 + i}`);
 });
@@ -495,6 +502,37 @@ rTwo.result = twoBumpLines.join("\n");
 rTwo.onload();
 checks.stops_recovery_at_next_bump =
   byId.realCsvResult.innerHTML.includes("not recovered before next bump");
+checks.displays_dropped_filename =
+  byId.realCsvResult.innerHTML.includes("two_bump.csv");
+checks.honest_dropped_label =
+  byId.realCsvResult.innerHTML.includes("Loaded CSV Taps") &&
+  !byId.realCsvResult.innerHTML.includes("Real Taps Logged");
+checks.csv_svg_has_axis_labels =
+  byId.realCsvResult.innerHTML.includes("Touch Error (mm)") &&
+  byId.realCsvResult.innerHTML.includes("Tap Number");
+
+// Warmup=10 check + rolling-5 reset at bump + 1: early spike at tap 4 must NOT trigger a bump;
+// bump at tap 12 (6.0 mm) followed immediately by 0.4 mm at tap 13 must recover in 1 tap (not
+// poisoned by the 6.0 mm bump spike!).
+const warmupLines = [
+  "trial_id,target_x_mm,target_y_mm,command_x_mm,command_y_mm,touch_x_mm,touch_y_mm,error_mm,time",
+];
+const errsWarmup = [
+  0.4, 0.4, 0.4, 0.4, 5.5, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4,
+  6.0,
+  0.4, 0.4, 0.4,
+];
+errsWarmup.forEach((e, i) => {
+  warmupLines.push(`${i},220,0,216,0,${(220 + e).toFixed(1)},0,${e},${1000 + i}`);
+});
+byId.csvFileInput.files = [{ name: "warmup_reset.csv" }];
+for (const fn of byId.csvFileInput.listeners.change || []) fn();
+const rWarmup = readers.pop();
+rWarmup.result = warmupLines.join("\n");
+rWarmup.onload();
+checks.warmup_ignores_early_spike_and_recovers_in_1_tap =
+  byId.realCsvResult.innerHTML.includes("Recovery to &lt;1 mm: 1 tap") &&
+  byId.realCsvResult.innerHTML.includes('<div class="kpi-val amber">1</div>');
 
 console.log(JSON.stringify(checks));
 """,
@@ -512,3 +550,124 @@ console.log(JSON.stringify(checks));
     checks = json.loads(proc.stdout.strip())
     failed = {k: v for k, v in checks.items() if not v}
     assert not failed, f"JS runtime checks failed: {failed} (all={checks})"
+
+
+def test_showcase_honesty_rubric_fig34_and_regenerated_html(tmp_path: Path):
+    """Verify Fig 3.4 fixes, 4-criterion rubric, pill hygiene, and regenerated showcase HTML."""
+    demo_html = MOD.build_html(MOD.demo_benchmark_data())
+    committed_path = (
+        Path(__file__).resolve().parent.parent / "docs" / "pitch" / "judging-showcase.html"
+    )
+    committed_html = committed_path.read_text(encoding="utf-8")
+
+    for label, text in (("demo", demo_html), ("committed", committed_html)):
+        assert "http://" not in text.lower(), f"{label} HTML must stay strictly offline"
+        assert "https://" not in text.lower(), f"{label} HTML must stay strictly offline"
+
+        # Fig 3.4 fixes: 10-tap warmup, bump + 1 rolling reset, slider max 10.0, honest labels
+        assert "i - segStart >= 10" in text, f"{label}: expected 10-tap bump warmup"
+        assert "if (bumpSet.has(i)) segStart = i + 1;" in text, (
+            f"{label}: expected rolling-5 segment reset at bump + 1"
+        )
+        assert 'id="csvBumpSlider" min="1.0" max="10.0"' in text, (
+            f"{label}: expected slider max 10.0 mm"
+        )
+        assert "Real Taps Logged" not in text, f"{label}: misleading 'Real Taps Logged' remains"
+        assert "Loaded CSV Taps" in text, f"{label}: missing honest 'Loaded CSV Taps' label"
+
+        # All 4 rubric criteria including Criterion 4 Build in Public with exact organiser tags
+        for marker in (
+            "Rubric Criterion 1",
+            "Rubric Criterion 2",
+            "Rubric Criterion 3",
+            "Rubric Criterion 4",
+            "Build in Public",
+            "northstar",
+            "imec NL and partners",
+            "#beneluxroboticshackhton",
+            "NeuralCorrector",
+            "Sim / L4 Overnight",
+        ):
+            assert marker in text, f"{label}: missing required marker {marker!r}"
+
+        # Pill hygiene: separate Measured Hardware (pill-hw) vs Repo Verified (pill-repo)
+        assert ".pill-hw" in text and ".pill-repo" in text
+        assert "Repo Verified" in text
+        assert '<span class="pill pill-hw">L4 Qwen2.5-VL</span>' not in text
+        assert '<span class="pill pill-hw">PR #42</span>' not in text
+        assert '<span class="pill pill-hw">PR #49</span>' not in text
+
+        # No stale PR #52 status or conflicting legacy test counts
+        assert "PR #52 in review" not in text
+        for stale in ("403+", "419+", "435+", "440+"):
+            assert stale not in text, f"{label}: stale test count {stale} found"
+
+    # Python summarize_trials_csv must also apply the 10-tap warmup and record filename.
+    csv_path = tmp_path / "warmup_test.csv"
+    lines = ["trial_id,error_mm"]
+    errs = [0.4, 0.4, 0.4, 0.4, 5.5, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 5.2, 0.4, 0.4]
+    for idx, e in enumerate(errs):
+        lines.append(f"{idx + 1},{e}")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    summary = MOD.summarize_trials_csv(csv_path, bump_threshold_mm=2.0)
+    assert summary["filename"] == "warmup_test.csv"
+    assert summary["bumps"] == [12]  # spike at index 4 ignored during 10-tap warmup
+
+
+def test_pitch_sister_html_honesty_and_preserved_residual_map():
+    """Verify ipad-four-instruments.html and tap-bench-architecture.html honesty & bump fixes."""
+    pitch_dir = Path(__file__).resolve().parent.parent / "docs" / "pitch"
+    ipad_html = (pitch_dir / "ipad-four-instruments.html").read_text(encoding="utf-8")
+    arch_html = (pitch_dir / "tap-bench-architecture.html").read_text(encoding="utf-8")
+
+    # iPad mockup clearly tags simulated/illustrative telemetry
+    assert "SIM / ILLUSTRATIVE" in ipad_html
+    assert ipad_html.count("SIM / ILLUSTRATIVE") >= 2
+    assert 'data-part="app-err-hud"' in ipad_html
+
+    # Architecture mockup preserves arm-frame residuals on bump and avoids absolute 2-3 taps claim
+    assert "if (lastReset) { cov = diag(); residuals = []; }" not in arch_html
+    assert arch_html.count("residuals = []") == 1  # initial declaration only, never wiped on bump
+    assert "if (lastReset) { cov = diag(); }" in arch_html
+    assert "2–3 taps" not in arch_html
+    assert "2-3 taps" not in arch_html
+
+    # Execute createCorrector from tap-bench-architecture.html in Node if available to prove
+    # residuals survive a bump reset.
+    node = shutil.which("node")
+    if node:
+        match = re.search(
+            r"const CENTRE_MM = .*?function createCorrector\(\) \{.*?\n\}\n",
+            arch_html,
+            re.DOTALL,
+        )
+        assert match is not None, "Expected createCorrector block in tap-bench-architecture.html"
+        snippet = (
+            match.group(0)
+            + """
+const sim = createSim(7);
+const corr = createCorrector();
+for (let i = 0; i < 12; i++) {
+  const tgt = [210 + (i % 3) * 15, -30 + (i % 4) * 20];
+  const cmd = corr.command(tgt);
+  corr.update(cmd, sim.tap(cmd));
+}
+sim.bump(4.0, 1.0);
+let sawReset = false;
+for (let i = 0; i < 8; i++) {
+  const tgt = [210 + (i % 3) * 15, -30 + (i % 4) * 20];
+  const cmd = corr.command(tgt);
+  corr.update(cmd, sim.tap(cmd));
+  if (corr.didReset()) sawReset = true;
+}
+const finalTgt = [220, 0];
+const finalCmd = corr.command(finalTgt);
+const finalTouch = sim.tap(finalCmd);
+const finalErr = Math.hypot(finalTouch[0] - finalTgt[0], finalTouch[1] - finalTgt[1]);
+console.log(JSON.stringify({ sawReset, finalErr }));
+"""
+        )
+        proc = subprocess.run([node, "-e", snippet], check=True, capture_output=True, text=True)
+        res = json.loads(proc.stdout.strip())
+        assert res["sawReset"] is True
+        assert res["finalErr"] < 2.0
