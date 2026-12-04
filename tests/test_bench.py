@@ -464,3 +464,80 @@ def test_real_tablet_reads_tablet_ppi(monkeypatch, tmp_path):
         monkeypatch.setenv("TABLET_PPI", bad)
         with pytest.raises(ValueError, match=pattern):
             real_tablet()
+
+
+@pytest.mark.parametrize(
+    "affine",
+    [
+        Affine(1.0, 2.0, 0.0, 2.0, 4.0, 0.0),  # det == 0
+        Affine(0.0, 0.0, 1.0, 0.0, 0.0, 2.0),  # zero matrix
+        Affine(float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0),
+        Affine(float("inf"), 0.0, 0.0, 0.0, 1.0, 0.0),
+    ],
+)
+def test_affine_inverse_rejects_singular_or_non_finite_transform(affine):
+    with pytest.raises(ValueError, match="singular|finite"):
+        affine.inverse()
+
+
+def test_tablet_frame_from_dict_and_save_validate_and_write_atomically(tmp_path):
+    from benelux_hack.bench import TabletFrame
+
+    valid = IPAD_11.frame()
+    saved = valid.save(tmp_path / "tablet_frame.json")
+    loaded = TabletFrame.load(saved)
+    assert loaded == valid
+
+    # Non-finite coefficients refuse to serialize (allow_nan=False).
+    bad_frame = TabletFrame(Affine(float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0), (100, 100))
+    with pytest.raises(ValueError):
+        bad_frame.save(tmp_path / "bad_frame.json")
+    assert not (tmp_path / "bad_frame.json").exists()
+
+    # Corrupt dicts are rejected cleanly with ValueError.
+    good_d = valid.to_dict()
+    bad_dicts = [
+        {"px_to_mm": {**good_d["px_to_mm"], "a": float("nan")}, "size_px": [2360, 1640]},
+        {"px_to_mm": {**good_d["px_to_mm"], "b": True}, "size_px": [2360, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [0, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [2360, -10]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [True, 1640]},
+        {"px_to_mm": good_d["px_to_mm"], "size_px": [2360]},
+    ]
+    for bad in bad_dicts:
+        with pytest.raises(ValueError):
+            TabletFrame.from_dict(bad)
+
+
+@pytest.mark.parametrize("bad_alpha", [0.0, -0.1, 1.5, float("nan"), float("inf"), True, False])
+def test_mean_offset_corrector_rejects_invalid_alpha(bad_alpha):
+    with pytest.raises(ValueError, match="alpha"):
+        MeanOffsetCorrector(alpha=bad_alpha)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        ({"centre": (float("nan"), 0.0)}, "centre"),
+        ({"centre": (True, 0.0)}, "centre"),
+        ({"scale_mm": 0.0}, "scale_mm"),
+        ({"scale_mm": -10.0}, "scale_mm"),
+        ({"scale_mm": float("nan")}, "scale_mm"),
+        ({"scale_mm": True}, "scale_mm"),
+        ({"forgetting": 0.0}, "forgetting"),
+        ({"forgetting": 1.05}, "forgetting"),
+        ({"forgetting": float("nan")}, "forgetting"),
+        ({"forgetting": True}, "forgetting"),
+        ({"prior": 0.0}, "prior"),
+        ({"prior": -5.0}, "prior"),
+        ({"prior": float("inf")}, "prior"),
+        ({"prior": True}, "prior"),
+        ({"jump_mm": True}, "jump_mm"),
+        ({"max_correction_mm": True}, "max_correction_mm"),
+        ({"max_outlier_mm": False}, "max_outlier_mm"),
+    ],
+)
+def test_affine_corrector_rejects_invalid_hyperparameters(kwargs, pattern):
+    params = {"centre": CENTRE_MM, **kwargs}
+    with pytest.raises(ValueError, match=pattern):
+        AffineCorrector(**params)

@@ -13,6 +13,8 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -57,13 +59,21 @@ HARD_RAW_OUTLIER_MM = 60.0
 STEP_CONSISTENCY_MM = 4.0
 
 
+def _finite_real(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
 def _validate_guard_limits(max_correction_mm: float | None, max_outlier_mm: float | None) -> None:
     for name, value in (
         ("max_correction_mm", max_correction_mm),
         ("max_outlier_mm", max_outlier_mm),
     ):
-        if value is not None and (not math.isfinite(value) or value <= 0):
-            raise ValueError(f"{name} must be finite and > 0 (or None), got {value!r}")
+        if value is not None:
+            val = _finite_real(value, name)
+            if val <= 0:
+                raise ValueError(f"{name} must be finite and > 0 (or None), got {value!r}")
 
 
 def _clamp_correction(target: Point, command: Point, max_mm: float | None) -> Point:
@@ -171,8 +181,13 @@ class Affine:
 
     def inverse(self) -> Affine:
         det = self.a * self.e - self.b * self.d
+        if not math.isfinite(det) or abs(det) <= 1e-12:
+            raise ValueError(f"affine transform is singular or non-finite (det={det!r})")
         a, b, d, e = self.e / det, -self.b / det, -self.d / det, self.a / det
-        return Affine(a, b, -(a * self.c + b * self.f), d, e, -(d * self.c + e * self.f))
+        c, f = -(a * self.c + b * self.f), -(d * self.c + e * self.f)
+        if not all(math.isfinite(v) for v in (a, b, c, d, e, f)):
+            raise ValueError("affine inverse is non-finite")
+        return Affine(a, b, c, d, e, f)
 
     @classmethod
     def fit(cls, src: Sequence[Point], dst: Sequence[Point]) -> Affine:
@@ -231,15 +246,50 @@ class TabletFrame:
 
     @classmethod
     def from_dict(cls, d: dict) -> TabletFrame:
+        if not isinstance(d, dict):
+            raise ValueError("tablet frame record must be a JSON object")
         m = d["px_to_mm"]
-        affine = Affine(*(float(m[k]) for k in "abcdef"))
-        return cls(affine, (int(d["size_px"][0]), int(d["size_px"][1])))
+        if not isinstance(m, dict):
+            raise ValueError("px_to_mm must be an object")
+        affine = Affine(*(_finite_real(m[k], f"px_to_mm.{k}") for k in "abcdef"))
+        raw_size = d["size_px"]
+        if not isinstance(raw_size, (list, tuple)) or len(raw_size) != 2:
+            raise ValueError(f"size_px must be a 2-element list, got {raw_size!r}")
+        w, h = raw_size
+        if (
+            isinstance(w, bool)
+            or isinstance(h, bool)
+            or not isinstance(w, int)
+            or not isinstance(h, int)
+        ):
+            raise ValueError(f"size_px entries must be integers, got {raw_size!r}")
+        if w <= 0 or h <= 0:
+            raise ValueError(f"size_px must be positive, got {raw_size!r}")
+        return cls(affine, (w, h))
 
     def save(self, path: str | Path = DEFAULT_FRAME) -> Path:
-        """Save the frame (e.g. after the 4-corner calibration) so the cameras can use it."""
+        """Save the frame atomically (e.g. after 4-corner calibration) so cameras can use it."""
         path = Path(path)
+        payload = json.dumps(self.to_dict(), indent=2, allow_nan=False)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2))
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(payload)
+                handle.flush()
+            os.replace(tmp_path, path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
         return path
 
     @classmethod
@@ -358,8 +408,11 @@ class MeanOffsetCorrector:
         max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
         max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
     ) -> None:
+        alpha_val = _finite_real(alpha, "alpha")
+        if not (0.0 < alpha_val <= 1.0):
+            raise ValueError(f"alpha must be in (0, 1], got {alpha!r}")
         _validate_guard_limits(max_correction_mm, max_outlier_mm)
-        self.alpha = alpha
+        self.alpha = alpha_val
         self.max_correction_mm = max_correction_mm
         self.max_outlier_mm = max_outlier_mm
         self.offset: Point = (0.0, 0.0)
@@ -407,14 +460,28 @@ class AffineCorrector:
         max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
         max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
     ) -> None:
-        if not (math.isfinite(jump_mm) and jump_mm > 0):
+        if not isinstance(centre, (tuple, list)) or len(centre) != 2:
+            raise ValueError(f"centre must be a (x, y) pair, got {centre!r}")
+        cx = _finite_real(centre[0], "centre[0]")
+        cy = _finite_real(centre[1], "centre[1]")
+        scale_val = _finite_real(scale_mm, "scale_mm")
+        if scale_val <= 0.0:
+            raise ValueError(f"scale_mm must be > 0, got {scale_mm!r}")
+        forgetting_val = _finite_real(forgetting, "forgetting")
+        if not (0.0 < forgetting_val <= 1.0):
+            raise ValueError(f"forgetting must be in (0, 1], got {forgetting!r}")
+        jump_val = _finite_real(jump_mm, "jump_mm")
+        if jump_val <= 0.0:
             raise ValueError(f"jump_mm must be finite and > 0, got {jump_mm!r}")
+        prior_val = _finite_real(prior, "prior")
+        if prior_val <= 0.0:
+            raise ValueError(f"prior must be > 0, got {prior!r}")
         _validate_guard_limits(max_correction_mm, max_outlier_mm)
-        self.centre = centre
-        self.scale = scale_mm
-        self.forgetting = forgetting
-        self.jump_mm = jump_mm
-        self.prior = prior
+        self.centre: Point = (cx, cy)
+        self.scale = scale_val
+        self.forgetting = forgetting_val
+        self.jump_mm = jump_val
+        self.prior = prior_val
         self.max_correction_mm = max_correction_mm
         self.max_outlier_mm = max_outlier_mm
         self.theta_x = [0.0, 0.0, 0.0]  # error_x = theta_x . (u, v, 1)

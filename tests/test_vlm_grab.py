@@ -1167,3 +1167,32 @@ def test_hf_and_qwen_backends_scale_native_pixel_outputs(monkeypatch):
     qwen_oob = server_mod.Qwen2VLBackend(model_name="Qwen/Qwen2.5-VL-3B-Instruct", device="cpu")
     with pytest.raises(ValueError, match="out of range"):
         qwen_oob.predict(b"fake-png", object_name="mug")
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://user:secret@127.0.0.1:8090",
+        "http://user@127.0.0.1:8090",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+    ],
+)
+def test_client_rejects_embedded_credentials_and_invalid_ports(bad_url):
+    with pytest.raises(ValueError):
+        VLMGrabClient(url=bad_url)
+
+
+def test_client_bypasses_ambient_proxy_for_loopback_tunnel(mock_vlm_server, monkeypatch):
+    base_url, _ = mock_vlm_server
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
+
+    client = VLMGrabClient(url=base_url, timeout_s=3.0)
+    health = client.health()
+    assert health["ok"] is True

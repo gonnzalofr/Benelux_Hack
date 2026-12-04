@@ -7,6 +7,7 @@ Joint values are radians; the gripper is radians of the moving jaw (about 0 clos
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -40,6 +41,12 @@ REST_POSE: dict[str, float] = {
 }
 
 
+def _finite_real(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class MotionLimits:
     """Conservative defaults (REVIEW.md rule 3). Faster settings are opt-in."""
@@ -49,26 +56,40 @@ class MotionLimits:
     workspace_min: tuple[float, float, float] = (0.08, -0.30, 0.0)
     workspace_max: tuple[float, float, float] = (0.40, 0.30, 0.35)
 
+    def __post_init__(self) -> None:
+        speed = _finite_real(self.max_joint_speed, "max_joint_speed")
+        if speed <= 0.0:
+            raise ValueError(f"max_joint_speed must be > 0, got {self.max_joint_speed!r}")
+        if len(self.workspace_min) != 3 or len(self.workspace_max) != 3:
+            raise ValueError("workspace_min and workspace_max must each have 3 coordinates")
+        for axis, low, high in zip("xyz", self.workspace_min, self.workspace_max, strict=True):
+            lo = _finite_real(low, f"workspace_min.{axis}")
+            hi = _finite_real(high, f"workspace_max.{axis}")
+            if lo > hi:
+                raise ValueError(f"workspace {axis} min ({lo}) exceeds max ({hi})")
+
 
 def clamp_to_limits(targets: dict[str, float]) -> dict[str, float]:
-    """Reject unknown joints and clamp every target into its joint range."""
+    """Reject unknown or non-finite joints and clamp every target into its joint range."""
     unknown = set(targets) - set(JOINT_NAMES)
     if unknown:
         raise ValueError(f"unknown joint(s): {sorted(unknown)}")
     clamped = {}
     for name, value in targets.items():
+        val = _finite_real(value, f"joint {name!r}")
         low, high = JOINT_LIMITS[name]
-        clamped[name] = min(max(value, low), high)
+        clamped[name] = min(max(val, low), high)
     return clamped
 
 
 def check_workspace(xyz: tuple[float, float, float], limits: MotionLimits) -> None:
-    """Raise if a Cartesian target is outside the allowed workspace box."""
+    """Raise if a Cartesian target is non-finite or outside the allowed workspace box."""
     for axis, value, low, high in zip(
         "xyz", xyz, limits.workspace_min, limits.workspace_max, strict=True
     ):
-        if not low <= value <= high:
-            raise ValueError(f"target {axis}={value:.3f} m is outside [{low}, {high}]")
+        val = _finite_real(value, f"target {axis}")
+        if not low <= val <= high:
+            raise ValueError(f"target {axis}={val:.3f} m is outside [{low}, {high}]")
 
 
 class Arm(Protocol):
