@@ -100,7 +100,7 @@ python scripts/build_judging_showcase.py --in results/judging_benchmark.json --o
 Requires **Python 3.12+** (see [`docs/LAPTOP_SETUP.md`](docs/LAPTOP_SETUP.md) for the full team checklist, or paste [`docs/LOCAL_AGENT_PROMPT.md`](docs/LOCAL_AGENT_PROMPT.md) into your AI coding assistant):
 
 ```bash
-pip install flask numpy pillow pytest ruff==0.17.6
+pip install flask numpy pillow "opencv-contrib-python>=4.7" pytest ruff==0.17.6
 git config core.hooksPath .githooks          # enable local secret/binary/ruff commit guard
 ```
 
@@ -115,9 +115,9 @@ python scripts/demo_preflight.py --rehearse
 # 2. Interactive 2D visual tap-bench simulator in your browser (http://127.0.0.1:8070/)
 python scripts/sim_bench_view.py --open
 
-# 3. Live accuracy chart (terminal 1) + simulated tap bench (terminal 2)
-python scripts/live_chart.py --open
-python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100
+# 3. Live accuracy chart (terminal 1) + simulated tap bench (terminal 2, separate --out so real trials.csv is never overwritten)
+python scripts/live_chart.py --csv results/sim_trials.csv --open
+python scripts/sim_tap_bench.py --delay 0.3 --trials 200 --bump-at 100 --out results/sim_trials.csv
 
 # 4. Virtual dual-camera 3D field view (no cameras needed, http://127.0.0.1:8080/)
 python scripts/camera_view.py --sim --open
@@ -140,12 +140,12 @@ python scripts/dobot_check.py --home --yes
 python scripts/ipad_screen.py centre                  # red dot on iPad; guide stylus ~0.5-1 mm above dot
 python scripts/tablet_probe.py --save-anchor          # read-only -> results/tablet_anchor.json
 python scripts/ipad_screen.py app                     # return to app mode before probing (centre mode returns HTTP 423)
-python scripts/tablet_probe.py --anchor-file --max-travel 8          # plan only
-python scripts/tablet_probe.py --anchor-file --max-travel 8 --yes    # probes glass -> results/tablet_level.json
+python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; verify floor / DOBOT_Z_MIN first (docs/DEMO_SCRIPT.md)
+python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes    # probes glass -> results/tablet_level.json
 python scripts/demo_preflight.py --anchor-file results/tablet_anchor.json --level-file results/tablet_level.json
 
-# 3. Live calibration & tap-bench run (click "Pause for Bump" on :8050 before a judge moves the iPad)
-python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --level-file results/tablet_level.json --tap-retries 1 --yes
+# 3. Live calibration & tap-bench run (use a fresh timestamped --out from --plan-data-run, and point live_chart.py --csv at it; click "Pause for Bump" on :8050 before a judge moves the iPad)
+python scripts/run_tap_bench.py --tapper dobot --trials 40 --calibrate --corrector affine --level-file results/tablet_level.json --tap-retries 1 --out results/trials_affine_run1.csv --yes
 ```
 
 *Optional extensions:* pass `--corrector neural --weights results/neural_best.npz` to compare the GPU-trained in-context neural corrector ([`docs/NEURAL_CORRECTOR.md`](docs/NEURAL_CORRECTOR.md)), or add `--vlm --vlm-timeout 5` with `vlm_server.py` tunnelled on port `8090` ([`docs/GPU_VLM.md`](docs/GPU_VLM.md)).
