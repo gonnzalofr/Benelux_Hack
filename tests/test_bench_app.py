@@ -862,3 +862,142 @@ def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
     finally:
         server.shutdown()
         server.server_close()
+
+
+# -- HTTP client hardening -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:5000",
+        "http://user:pass@127.0.0.1:5000",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:5000?x=1",
+        "http://127.0.0.1:5000#frag",
+    ],
+)
+def test_app_client_and_default_url_reject_unsafe_or_invalid_urls(monkeypatch, tmp_path, bad_url):
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("APP_PORT", raising=False)
+    with pytest.raises(ValueError):
+        AppClient(bad_url)
+    monkeypatch.setenv("APP_URL", bad_url)
+    with pytest.raises(ValueError):
+        default_url()
+
+
+@pytest.mark.parametrize("bad_port", ["abc", "0", "-5", "65536"])
+def test_default_url_rejects_invalid_app_port(monkeypatch, tmp_path, bad_port):
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("APP_URL", raising=False)
+    monkeypatch.setenv("APP_PORT", bad_port)
+    with pytest.raises(ValueError, match="APP_PORT"):
+        default_url()
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"http_timeout_s": 0},
+        {"http_timeout_s": -1.0},
+        {"http_timeout_s": float("nan")},
+        {"http_timeout_s": True},
+        {"poll_s": -0.1},
+        {"poll_s": float("inf")},
+        {"poll_s": False},
+    ],
+)
+def test_app_client_rejects_invalid_timeouts(kw):
+    with pytest.raises(ValueError):
+        AppClient("http://127.0.0.1:5000", **kw)
+
+
+def test_app_client_bounds_reads_wraps_bad_json_bypasses_proxy_and_closes_http_error(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from benelux_hack import bench_app
+
+    mode = {"reply": (200, b'{"trial_id": 1, "target": null}')}
+
+    class HardeningHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            status, body = mode["reply"]
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HardeningHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # Loopback requests must bypass ambient proxies.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
+
+        client = AppClient(base_url, http_timeout_s=3.0)
+        assert client.current()["trial_id"] == 1
+
+        # Bounded response read rejects oversized payloads cleanly as AppError.
+        monkeypatch.setattr(bench_app, "MAX_RESPONSE_BYTES", 64)
+        mode["reply"] = (200, b'{"pad": "' + b"x" * 128 + b'"}')
+        with pytest.raises(AppError, match="exceeds"):
+            client.current()
+
+        # Malformed JSON and invalid UTF-8 raise AppError (not raw JSONDecodeError/UnicodeError).
+        monkeypatch.setattr(bench_app, "MAX_RESPONSE_BYTES", 4096)
+        for bad_body in (b"{not json", b"\xff\xfe"):
+            mode["reply"] = (200, bad_body)
+            with pytest.raises(AppError, match="invalid JSON"):
+                client.current()
+
+        # Unexpected JSON root types raise AppError.
+        mode["reply"] = (200, b"[1, 2]")
+        with pytest.raises(AppError, match="expected JSON object"):
+            client.current()
+        mode["reply"] = (200, b"{}")
+        with pytest.raises(AppError, match="expected JSON list"):
+            client.taps()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # HTTPError must bound its body read and always close() in finally.
+    read_sizes: list[int | None] = []
+    closed = {"count": 0}
+
+    class SpyHTTPError(urllib.error.HTTPError):
+        def read(self, amt=None):
+            read_sizes.append(amt)
+            return b"bad request details"
+
+        def close(self):
+            closed["count"] += 1
+            super().close()
+
+    def raise_http_error(req, *, timeout, has_auth=False):
+        raise SpyHTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"err"))
+
+    monkeypatch.setattr(bench_app, "open_http", raise_http_error)
+    client = AppClient("http://127.0.0.1:5000")
+    with pytest.raises(AppError, match="HTTP 400"):
+        client.current()
+    assert closed["count"] == 1
+    assert len(read_sizes) == 1 and read_sizes[0] is not None and read_sizes[0] > 0
