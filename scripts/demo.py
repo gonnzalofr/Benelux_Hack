@@ -60,6 +60,21 @@ def build_command(camera: bool, extra: list[str]) -> list[str]:
     return [*cmd, "--out", str(LIVE_CSV.relative_to(ROOT)), *extra]
 
 
+def run_child(cmd: list[str], cwd: Path, popen=subprocess.Popen) -> int:
+    """Run the bench and wait for it to exit, through Ctrl+C too.
+
+    Ctrl+C reaches the bench as well (same console), whose stop path halts the arm and lifts the
+    stylus. subprocess.call would kill it 0.25 s after Ctrl+C, before that lift. If the bench
+    hangs, Ctrl+Break still ends both; the e-stop stays the last resort.
+    """
+    child = popen(cmd, cwd=cwd)
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            print("Ctrl+C: waiting for the bench to stop the arm and lift the stylus ...")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--camera", action="store_true", help="aim at the targets the cameras find")
@@ -69,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Previous run saved as {moved.relative_to(ROOT)}")
     mode = "CAMERA targets (app target on a camera miss)" if args.camera else "APP targets"
     print(f"Demo: {mode}, 3 +- 0.5 s detect wait; log {LIVE_CSV.relative_to(ROOT)}")
-    return subprocess.call(build_command(args.camera, extra), cwd=ROOT)
+    return run_child(build_command(args.camera, extra), cwd=ROOT)
 
 
 if __name__ == "__main__":

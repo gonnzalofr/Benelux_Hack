@@ -38,6 +38,7 @@ from benelux_hack.dobot import (
     HARD_Z_MIN_RANGE,
     SAFE_MAX_SPEED,
     TABLET_Z_RANGE,
+    ArmPositionError,
     DobotError,
     Pose,
     Workspace,
@@ -83,6 +84,18 @@ _EPS = 1e-6
 
 class ProbeAbort(RuntimeError):
     """The probe stopped on purpose (no touch, a wrong touch, a refused target)."""
+
+
+class NoTouch(ProbeAbort):
+    """A pass reached its bottom with no touch. `phase` is "coarse" or "fine".
+
+    Only a coarse miss means "nothing here, look lower". A fine miss comes after a coarse
+    contact, so the glass is known to be above: never search further down after one.
+    """
+
+    def __init__(self, message: str, phase: str) -> None:
+        super().__init__(message)
+        self.phase = phase
 
 
 class ProbeArm(Protocol):
@@ -528,11 +541,12 @@ class TabletProber:
                 next_z = z - (self.s.fine_step_mm if answer == "f" else self.s.step_mm)
             if next_z < bottom - _EPS:
                 if z <= bottom + _EPS:
-                    raise ProbeAbort(
+                    raise NoTouch(
                         f"P{index}: no touch down to z={bottom:.2f} ({self.s.start_z - bottom:.2f} "
                         f"mm below start) in the {phase} pass. Not going lower. Check the page is "
                         "open, full screen, finger mode off, the stylus is grounded, and that "
-                        "--start-z is at most a few mm above the glass."
+                        "--start-z is at most a few mm above the glass.",
+                        phase,
                     )
                 next_z = bottom  # one last, shorter step onto the floor
             z = bottom if next_z <= bottom + _EPS else max(round(next_z, 4), bottom)
@@ -757,7 +771,9 @@ class AutoProber:
             try:
                 return prober.probe_point(1, x, y, resume=resume)
             except ProbeAbort as error:
-                no_touch = "no touch down" in str(error)
+                # Only an empty coarse window may go on lower. After a fine-pass miss the coarse
+                # pass already touched, so the glass is above: lift and abort, never resume below.
+                no_touch = isinstance(error, NoTouch) and error.phase == "coarse"
                 if no_touch and self.search and self._next_window(x, y):
                     resume = True
                     continue
@@ -809,10 +825,12 @@ class AutoProber:
             contacts.append(rest.probe_point(index, x, y))
             return None
         except ProbeAbort as error:
-            if "no touch down" not in str(error):
+            if not isinstance(error, NoTouch):
                 raise
             rest.lift()
             return "no touch within the travel"
+        except ArmPositionError:
+            raise  # the position model may be wrong: abort (lift only) until it is re-homed
         except DobotError as error:
             if self.recover is None:
                 raise

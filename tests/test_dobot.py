@@ -1364,6 +1364,10 @@ def test_after_a_position_error_only_straight_lifts_are_allowed():
             arm.tap(230.0, 10.0)
         arm.move_to(220.0, 10.0, TABLET.hover_z + 5.0)  # straight up is fine
         assert device.moves == [(220.0, 10.0, TABLET.hover_z), (220.0, 10.0, TABLET.hover_z + 5)]
+        with pytest.raises(dobot.ArmPositionError, match="refusing a descent"):
+            arm.move_to(220.0, 10.0, TABLET.tap_z)  # straight down onto the glass: never
+        assert device.moves[-1] == (220.0, 10.0, TABLET.hover_z + 5)  # nothing was sent
+        arm.move_to(220.0, 10.0, TABLET.hover_z + 5.0)  # staying put is fine
         arm.home()
         assert not arm.position_suspect  # homed: taps are allowed again
 

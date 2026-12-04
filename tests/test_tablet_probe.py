@@ -1243,6 +1243,49 @@ def test_search_stops_at_the_floor_lifts_and_says_so():
     assert auto.lifted_after_abort is True and arm.at[2] == auto.settings.travel_z
 
 
+class _TouchOnceGlass(FakeGlass):
+    """A stylus that registers the coarse contact, then never again (a flaky Pencil)."""
+
+    def poll(self):
+        if self.trial > 1:
+            self.polls += 1
+            return []
+        return super().poll()
+
+
+def test_search_never_resumes_below_a_contact_when_the_fine_pass_misses():
+    from benelux_hack.tablet_probe import REFINE_SLACK_MM
+
+    arm = FakeArm()
+    glass = _TouchOnceGlass(arm, glass_z=lambda x, y: -42.3)
+    auto = _auto(arm, glass, hint=-41.0, search=True)
+    with pytest.raises(ProbeAbort, match="fine pass"):
+        auto.probe_all(POINTS[:1])
+    coarse = -42.5  # the coarse pass touched here (0.5 mm steps)
+    # The glass is known to be at or above the coarse contact: never go further than the fine
+    # pass's own slack below it, and never start another search window under it.
+    assert min(m[2] for m in arm.moves) >= coarse - REFINE_SLACK_MM - 1e-6
+    assert auto.lifted_after_abort is True and arm.at[2] == auto.settings.travel_z
+
+
+def test_auto_aborts_on_a_suspect_arm_position_instead_of_skipping_the_corner():
+    from benelux_hack.dobot import ArmPositionError
+
+    class SuspectArm(FakeArm):
+        def move_to(self, x, y, z):
+            if x < 200.0 and z < -40.0:
+                raise ArmPositionError("pose off its path")
+            return super().move_to(x, y, z)
+
+    arm = SuspectArm()
+    recovered = []
+    auto = _auto(arm, FakeGlass(arm), hint=-42.0, recover=lambda: recovered.append(arm.at))
+    with pytest.raises(ArmPositionError):
+        auto.probe_all(POINTS)
+    assert recovered == []  # never "recovered" and carried on: the arm must be re-homed
+    assert auto.skipped == []
+
+
 def test_search_on_the_local_arm_moves_its_floor_down_with_each_window():
     script = load_script()
     device = FakeDevice(start=(220.0, 0.0, -20.0, 0.0))
