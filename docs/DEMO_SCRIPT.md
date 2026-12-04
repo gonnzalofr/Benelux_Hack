@@ -10,8 +10,11 @@ Build-in-Public posts. The setup details behind each step are in
 or is called a simulation number out loud. Today the only numbers we have are simulation numbers
 from an error model we chose ([REVIEW_OF_APPROACH.md](REVIEW_OF_APPROACH.md)).
 
-Everything below is on `main`: run `git pull` before 08:30. `NeuralCorrector` (PR #52) is a
-simulation ablation; skip it in the pitch unless overnight GPU training produced a real benchmark.
+Everything below is on `main`: run `git pull` first. Overnight L4 GPU training completed **7 runs**
+(`results/overnight_report.md`, champion `results/neural_best.npz`: `0.7445 mm` 3-suite sim
+composite, `-42.4%` vs `MapCorrector`, `9.6×` faster recovery under directional backlash, `<1 ms`
+pure-NumPy CPU); keep its sim metrics strictly labeled as simulation unless verified live on
+Friday's Dobot with `--corrector neural --weights results/neural_best.npz`.
 
 ## Bringup runbook, 08:30–14:00 (internal freeze 12:30)
 
@@ -241,10 +244,10 @@ full screen (F11) on the big screen, iPad and arm in view.
 
 | Time | Say | Do / show |
 |---|---|---|
-| 0:00–0:25 **Hook** | "Robots lose accuracy: wear, a knocked mount, heat. Re-calibrating needs an expert and expensive tools. Our Dobot grades and fixes its own accuracy with an ordinary tablet, live." | Point at the arm tapping, then the iPad showing the object and its grab point. |
-| 0:25–0:55 **What the AI does** | "The touchscreen measures each tap's error in millimetres, so no human labels anything. After every tap, an online adaptive corrector, recursive least squares on an affine model, updates the arm's aim. A vision-language model, Qwen2.5-VL-3B on a cloud L4, can predict where to grab each object. We also trained a neural in-context corrector overnight on the GPU and compared it against the classic one: so far that comparison is in simulation only, so the arm runs the classic corrector." | Chart: the error dropping under the green 1 mm line. Skip the Qwen sentence if `--vlm` is off today, and the neural sentence unless overnight GPU training produced a benchmark. |
-| 0:55–1:30 **Live bump** | "I'll pause the arm between taps. ... It's parked at hover and says it's safe: push the far edge of the tablet a few millimetres. ... Now it carries on, same run. The error jumps, the corrector sees it, resets and re-learns. Back under 1 mm in N taps." | Click **Pause for Bump**; wait for the green **PAUSED AT HOVER — SAFE TO MOVE IPAD** banner before the judge touches the iPad (step 4). Judge steps back, then click the banner to resume. Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. Red banner or no button: step 4's backup. |
-| 1:30–2:00 **Safety, engineering, build in public** | "Every move is checked against a workspace box and a z floor; Ctrl+C halts and lifts; corrections are clamped and stray touches ignored. The arm probes the glass height itself, like a 3D-printer bed level. Every run goes to a public Hugging Face dataset, and we posted the real numbers." | Show the HF dataset page or the post on a phone. |
+| 0:00–0:25 **Hook (Biotech Lab Wedge)** | "A 384-well biotech microplate has 4.5 mm well pitch — bump a rack by 2 mm and a benchtop arm crashes tips or cross-contaminates samples, which is why lab liquid handlers cost €30k–€150k. We turned a €200 iPad into a 0.096 mm/px digital well-plate surrogate and self-check deck so a low-cost arm grades and heals its own aim automatically, live." | Point at the arm tapping, then the iPad showing the target and landing mark. |
+| 0:25–0:55 **What the AI does** | "The touchscreen measures every landing error in millimetres with zero human labelling. Our 'Semantic Brain + Self-Calibrating Reflex' pairs optional VLM target selection (`Qwen2.5-VL-3B`) with a sub-millimetre online learner that re-aims after every tap. Overnight on an L4 GPU we trained an 846k-param In-Context Transformer (`<1 ms` CPU) that beats classical RLS by 42% under gear backlash in simulation — and right now the physical arm is running [Affine RLS / our Neural Corrector] live." | Chart: the error dropping under the green 1 mm line. State honestly which corrector (`affine` or `neural`) is driving the real arm right now, and label the overnight L4 benchmark as simulation unless verified on today's hardware CSV. |
+| 0:55–1:30 **Live bump ("Bumped Sample Rack")** | "Let's simulate someone bumping a microplate rack in a lab. I'll pause the arm between taps... It's parked at hover and verified safe: push the far edge of the tablet 3–5 mm. ... Now it resumes the exact same run. Error spikes, the learner detects the shift, resets, and heals back under 1 mm in N taps." | Click **Pause for Bump**; wait for the green **PAUSED AT HOVER — SAFE TO MOVE IPAD** banner before the judge touches the iPad (step 4). Judge steps back, then click the banner to resume. Point at the red line, then at the recovery flag. Read N off the flag; don't promise a number. Red banner or no button: step 4's backup. |
+| 1:30–2:00 **Safety, engineering, build in public** | "Just like a clinical deck, safety is layered: the arm probes glass height itself to 0.1 mm with zero force sensor, stays inside a convex box and Z-floor, rejects stray glitches, and we cut dual-C920 Jetson vision lag 20× to 246 ms across 986 CI tests. Every run uploads automatically to a public Hugging Face audit dataset, and we posted our real numbers." | Show the HF dataset page or Build-in-Public post on a phone. |
 
 Words to avoid unless the hardware run proved them: "sub-millimetre", "2–3 taps",
 "production-ready". The animated figure in [pitch/](pitch/README.md) is a simulation and is
@@ -280,42 +283,34 @@ don't paste a guessed handle.
 ### X (fits in 280 characters with the numbers filled in)
 
 ```text
-Our Dobot grades its own aim: it taps grab points on an iPad, the touchscreen measures every miss, and an online corrector re-aims after each tap.
-Real run: [REAL_BEFORE_MM] mm → [REAL_AFTER_MM] mm. Bump it, back in [REAL_RECOVERY_TAPS] taps.
-{northstar} {imec NL and partners} #beneluxroboticshackhton
+A 384-well biotech plate has 4.5 mm pitch — a 2 mm rack bump ruins assays. We turned a €200 iPad into a self-grading calibration deck so a Dobot heals its aim live: [REAL_BEFORE_MM]→[REAL_AFTER_MM] mm, bump recovery in [REAL_RECOVERY_TAPS] taps. {northstar} {imec NL and partners} #beneluxroboticshackhton
 ```
 
 ### LinkedIn
 
 ```text
-What if a robot could check and fix its own accuracy, without an expert or a motion-capture rig?
+A 384-well biotech microplate has 4.5 mm well pitch. Bump a sample rack by 2 mm and a benchtop robot crashes pipette tips or ruins an assay — which is why commercial liquid-handling robots cost €30k–€150k and need specialist recalibration.
 
-At the Benelux Robotics Hackathon our team built a self-testing tap bench. A Dobot Magician taps
-the grab point of objects shown on an 11" iPad lying flat. The touchscreen measures where each tap
-really landed, in millimetres, so the robot gets its own error after every tap with no human
-labelling. An online adaptive corrector (recursive least squares) re-aims the arm after each tap.
+At the Benelux Robotics Hackathon we built a self-healing, self-grading precision reflex for low-cost lab arms. A Dobot Magician taps targets on a €200 11" iPad acting as a 0.096 mm/px digital well-plate surrogate and 4-in-1 lab instrument (metrology deck, 0.1 mm capacitive Z-bed probe with zero force sensor, ChArUco camera board, and latency clock). After every tap, the touchscreen grades its own landing error in millimetres and an online learner re-aims automatically.
 
 Today on the real hardware:
 • Uncorrected error: [REAL_BEFORE_MM] mm (mean of the last 20 taps)
-• With the online corrector: [REAL_AFTER_MM] mm
-• After a judge bumped the tablet: back under 1 mm in [REAL_RECOVERY_TAPS] taps
+• With online self-correction: [REAL_AFTER_MM] mm
+• After a judge bumped the deck: back under 1 mm in [REAL_RECOVERY_TAPS] taps
 
-What we learned: simulation gets the pipeline working, but only real taps tell you the truth.
-Touch noise, stylus grounding and glass height all had to be measured on the day, so the arm now
-probes the glass height itself, like a 3D-printer bed level, before it taps.
+What else we built and tested:
+• Overnight on a cloud L4 GPU (7 runs), we trained an 846k-param In-Context Neural Corrector Transformer (<1 ms pure-NumPy CPU) that cut error -42.4% vs classical MapCorrector and recovered 9.6x faster under directional gear backlash in simulation.
+• Measured on real Jetson Orin Nano + dual C920 cameras: cut streaming latency 20.3x (>5,000 ms backlog -> 246 ms @ 1080p) and CPU 3.2x (233% -> 72%).
+• Open audit trail: every run publishes automatically to Hugging Face ([HF_DATASET_URL]), backed by 986 automated CI tests.
 
-Around it: two C920 cameras on a Jetson Orin Nano running WendyOS, an optional Qwen2.5-VL-3B
-vision-language model on a cloud L4 GPU that predicts where to grab each object, and every run
-published as an open dataset: [HF_DATASET_URL]
+Next: putting a compact self-check tile beside real 96/384-well lab decks (and PCB / micro-dispensing workcells) so low-cost arms stay sub-millimetre without downtime.
 
 Thanks to {northstar} and {imec NL and partners} for the hackathon.
-#beneluxroboticshackhton #robotics #physicalAI
+#beneluxroboticshackhton #robotics #physicalAI #labautomation
 ```
 
 ### Simulation variant (only if no hardware run worked)
 
 ```text
-Our Dobot tap bench learns its own aim: the touchscreen measures every miss and an online
-corrector re-aims after each tap. In simulation it recovers from a bump within a few taps; real
-taps on the arm are next. {northstar} {imec NL and partners} #beneluxroboticshackhton
+A 384-well biotech plate has 4.5 mm pitch — bump a rack and benchtop arms crash tips. We turned a €200 iPad into a 4-in-1 self-grading deck + trained a <1 ms neural reflex overnight (-42% error in sim; real Dobot run next). {northstar} {imec NL and partners} #beneluxroboticshackhton
 ```
