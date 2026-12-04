@@ -24,7 +24,6 @@ without intrinsics a nominal C920 lens is assumed and the page flags it.
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import json
 import math
 import shutil
@@ -58,6 +57,7 @@ from benelux_hack.camera_scene import (  # noqa: E402
     nominal_intrinsics,
 )
 from benelux_hack.cameras import camera_indices, camera_slug  # noqa: E402
+from benelux_hack.preflight import is_loopback_host as _is_loopback_host  # noqa: E402
 from benelux_hack.vision import (  # noqa: E402
     CameraPose,
     Intrinsics,
@@ -342,15 +342,6 @@ def _safe_release(cap) -> None:
         pass
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def camera_worker(hub: Hub, name: str, opener) -> None:
     """Read, process and publish one camera until stopped; reopen it if it goes silent."""
     track = hub.scene.tracks[name]
@@ -451,8 +442,32 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                 return
             host_hdr = (self.headers.get("Host") or "").strip().lower()
             if loopback_bound:
-                host_name = urlsplit(f"//{host_hdr}").hostname or ""
-                if not _is_loopback_host(host_name):
+                try:
+                    host_parts = urlsplit(f"//{host_hdr}")
+                    host_port = host_parts.port
+                except ValueError:
+                    self._send_json(
+                        {"ok": False, "message": "invalid Host header"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if (
+                    not host_hdr
+                    or host_hdr.endswith(":")
+                    or host_parts.netloc != host_hdr
+                    or host_parts.username is not None
+                    or host_parts.password is not None
+                    or host_parts.path
+                    or host_parts.query
+                    or host_parts.fragment
+                    or (host_port is not None and not (1 <= host_port <= 65535))
+                ):
+                    self._send_json(
+                        {"ok": False, "message": "invalid Host header"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
+                if not _is_loopback_host(host_parts.hostname or ""):
                     self._send_json(
                         {"ok": False, "message": "Host must be localhost"},
                         HTTPStatus.FORBIDDEN,
@@ -460,7 +475,15 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     return
             origin = self.headers.get("Origin")
             if origin is not None:
-                if urlsplit(origin).netloc.lower() != host_hdr:
+                try:
+                    origin_netloc = urlsplit(origin).netloc.lower()
+                except ValueError:
+                    self._send_json(
+                        {"ok": False, "message": "invalid Origin header"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if origin_netloc != host_hdr:
                     self._send_json(
                         {"ok": False, "message": "cross-origin POST refused"},
                         HTTPStatus.FORBIDDEN,
@@ -545,7 +568,7 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     head = f"Content-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
                     self.wfile.write(head.encode() + jpeg + b"\r\n--frame\r\n")
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 pass
             finally:
                 with hub.cond:

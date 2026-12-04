@@ -60,9 +60,15 @@ STEP_CONSISTENCY_MM = 4.0
 
 
 def _finite_real(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
-    return float(value)
+    try:
+        val = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from error
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return val
 
 
 def _validate_guard_limits(max_correction_mm: float | None, max_outlier_mm: float | None) -> None:
@@ -285,7 +291,14 @@ class TabletFrame:
                 tmp_path = Path(handle.name)
                 handle.write(payload)
                 handle.flush()
-            os.replace(tmp_path, path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:  # Windows: a reader briefly holds the file open
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.01)
         except BaseException:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -294,7 +307,7 @@ class TabletFrame:
 
     @classmethod
     def load(cls, path: str | Path = DEFAULT_FRAME) -> TabletFrame:
-        return cls.from_dict(json.loads(Path(path).read_text()))
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
     def bounds_mm(self) -> tuple[Point, Point]:
         """The screen's bounding box in the arm frame: (min x, min y), (max x, max y)."""

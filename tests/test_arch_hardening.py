@@ -106,11 +106,13 @@ def test_sim_bench_view_server_hardening_and_bool_rejection():
             )
             assert status == 400
 
-        # Booleans rejected for bump numeric parameters and step targets.
+        # Booleans and huge overflow ints rejected for bump numeric parameters and step targets.
         for path, payload in (
             ("/api/bump", {"shift_mm": True}),
             ("/api/bump", {"rotation_deg": False}),
+            ("/api/bump", {"shift_mm": 10**400}),
             ("/api/step", {"target_mm": [True, 0.0]}),
+            ("/api/step", {"target_mm": [10**400, 0.0]}),
             ("/api/step", {"target_x_mm": 220.0, "target_y_mm": False}),
         ):
             raw = json.dumps(payload).encode("utf-8")
@@ -138,6 +140,7 @@ def test_camera_view_default_port_avoids_vlm_collision_and_post_hardening(tmp_pa
 
     view = _load_script("camera_view")
     assert view.DEFAULT_PORT == 8080
+    assert view._is_loopback_host("localhost.") is True
 
     spec = BoardSpec((2360, 1640), 25.4 / 264)
     intr = nominal_intrinsics((1280, 720))
@@ -168,6 +171,62 @@ def test_camera_view_default_port_avoids_vlm_collision_and_post_hardening(tmp_pa
         )
         assert status == 403
 
+        # Malformed IPv6 Host/Origin and Host smuggling return 400/403 JSON (never drop connection).
+        for bad_host in (
+            "[::1",
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "127.0.0.1:abc",
+            "user@127.0.0.1:8080",
+            "user:pass@127.0.0.1:8080",
+            "127.0.0.1:8080/evil",
+            "127.0.0.1:8080?x=1",
+            "127.0.0.1:8080#frag",
+            "127.0.0.1:",
+        ):
+            status, body = _raw_post(
+                port,
+                "/api/snapshot",
+                b"{}",
+                {
+                    "Host": bad_host,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                },
+            )
+            assert status in (400, 403), f"bad Host {bad_host!r} returned {status}"
+            assert json.loads(body)["ok"] is False
+
+        # Malformed IPv6 Origin header returns 400 JSON instead of dropping connection.
+        status, body = _raw_post(
+            port,
+            "/api/snapshot",
+            b"{}",
+            {
+                "Host": f"127.0.0.1:{port}",
+                "Origin": "http://[::1",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+            },
+        )
+        assert status in (400, 403)
+        assert json.loads(body)["ok"] is False
+
+        # Valid trailing-dot FQDN localhost.:<port> is accepted.
+        status, body = _raw_post(
+            port,
+            "/api/snapshot",
+            b"{}",
+            {
+                "Host": f"localhost.:{port}",
+                "Origin": f"http://localhost.:{port}",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+            },
+        )
+        assert status == 200
+        assert json.loads(body)["ok"] is True
+
         # Non-ASCII or signed Content-Length refused.
         for bad_len in ("+2", " 2 ", "²"):
             status, _ = _raw_post(
@@ -186,3 +245,43 @@ def test_camera_view_default_port_avoids_vlm_collision_and_post_hardening(tmp_pa
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_camera_view_mjpeg_stream_handles_timeout_and_decrements_viewers(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from benelux_hack.board import BoardSpec
+    from benelux_hack.camera_scene import Scene, nominal_intrinsics
+
+    view = _load_script("camera_view")
+    spec = BoardSpec((2360, 1640), 25.4 / 264)
+    intr = nominal_intrinsics((1280, 720))
+    scene = Scene(spec)
+    scene.add_camera("sim", intr, "calibrated")
+    hub = view.Hub(scene, tmp_path, {"sim": ""})
+    hub.names = ["sim"]
+    page = tmp_path / "page.html"
+    page.write_text("<title>view</title>", encoding="utf-8")
+    server = view.make_server("127.0.0.1", 0, hub, page)
+    try:
+        handler_cls = server.RequestHandlerClass
+        handler = handler_cls.__new__(handler_cls)
+
+        class TimeoutWfile:
+            def write(self, _data):
+                raise TimeoutError("stalled MJPEG viewer")
+
+            def flush(self):
+                pass
+
+        handler.send_response = lambda *_a, **_kw: None
+        handler.send_header = lambda *_a, **_kw: None
+        handler.end_headers = lambda *_a, **_kw: None
+        handler.wfile = TimeoutWfile()
+
+        # Must catch TimeoutError cleanly (no uncaught exception) and restore viewer count to 0.
+        handler._stream("sim")
+        assert hub.viewers["sim"] == 0
+    finally:
+        hub.stop.set()
+        server.server_close()

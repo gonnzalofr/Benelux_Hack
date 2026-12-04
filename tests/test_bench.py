@@ -541,3 +541,57 @@ def test_affine_corrector_rejects_invalid_hyperparameters(kwargs, pattern):
     params = {"centre": CENTRE_MM, **kwargs}
     with pytest.raises(ValueError, match=pattern):
         AffineCorrector(**params)
+
+
+def test_bench_huge_int_overflow_raises_value_error():
+    huge = 10**400
+    with pytest.raises(ValueError, match="scale_mm"):
+        AffineCorrector(centre=CENTRE_MM, scale_mm=huge)
+    with pytest.raises(ValueError, match="alpha"):
+        MeanOffsetCorrector(alpha=huge)
+    with pytest.raises(ValueError, match="max_correction_mm"):
+        AffineCorrector(centre=CENTRE_MM, max_correction_mm=huge)
+
+
+def test_tablet_frame_save_overwrites_retries_permission_error_and_cleans_up_tmp(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from benelux_hack.bench import TabletFrame
+
+    target = tmp_path / "tablet_frame.json"
+    first = IPAD_11.frame(centre_mm=(210.0, -5.0))
+    second = IPAD_11.frame(centre_mm=(225.0, 10.0))
+
+    # Overwrite existing file cleanly with no leftover temp files.
+    first.save(target)
+    second.save(target)
+    assert TabletFrame.load(target) == second
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]
+
+    # Transient Windows PermissionError on os.replace retries and succeeds.
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError("file briefly held by reader")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    first.save(target)
+    assert calls["n"] == 3
+    assert TabletFrame.load(target) == first
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]
+
+    # Persistent failure preserves the existing file and unlinks temp file.
+    def always_fail(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", always_fail)
+    with pytest.raises(OSError, match="replace failed"):
+        second.save(target)
+    assert TabletFrame.load(target) == first
+    assert [p.name for p in tmp_path.iterdir()] == ["tablet_frame.json"]

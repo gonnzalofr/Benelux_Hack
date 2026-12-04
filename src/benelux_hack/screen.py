@@ -146,10 +146,10 @@ def set_screen(
 
 def try_set_screen(mode: str, wait: float = 2.0, server: str | None = None) -> bool:
     """set_screen for scripts that also work without the app: warn instead of failing."""
-    base = _base_url(server)
     try:
+        base = _base_url(server)
         state = set_screen(mode, server=base, wait=0.0)
-    except ScreenError as error:
+    except (ScreenError, ValueError) as error:
         print(f"warning: could not switch the tablet to {mode!r}: {error}", file=sys.stderr)
         return False
     if wait > 0:

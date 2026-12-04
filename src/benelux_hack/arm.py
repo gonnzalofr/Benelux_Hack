@@ -42,9 +42,15 @@ REST_POSE: dict[str, float] = {
 
 
 def _finite_real(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
-    return float(value)
+    try:
+        val = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from error
+    if not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -60,7 +66,12 @@ class MotionLimits:
         speed = _finite_real(self.max_joint_speed, "max_joint_speed")
         if speed <= 0.0:
             raise ValueError(f"max_joint_speed must be > 0, got {self.max_joint_speed!r}")
-        if len(self.workspace_min) != 3 or len(self.workspace_max) != 3:
+        if (
+            not isinstance(self.workspace_min, (tuple, list))
+            or not isinstance(self.workspace_max, (tuple, list))
+            or len(self.workspace_min) != 3
+            or len(self.workspace_max) != 3
+        ):
             raise ValueError("workspace_min and workspace_max must each have 3 coordinates")
         for axis, low, high in zip("xyz", self.workspace_min, self.workspace_max, strict=True):
             lo = _finite_real(low, f"workspace_min.{axis}")

@@ -298,7 +298,10 @@ class SimBenchSession:
 def _parse_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number, got {value!r}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{name} must be finite, got {value!r}") from error
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {value!r}")
     return val
