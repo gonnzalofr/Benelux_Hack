@@ -14,14 +14,16 @@ changing anything here.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
+import os
 import random
 import sys
 import threading
 import time
-from collections import OrderedDict
-from datetime import datetime
+from collections import OrderedDict, deque
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_from_directory
@@ -31,6 +33,7 @@ REPO_ROOT = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
 OBJECTS_FILE = APP_DIR / "objects.json"
 TAPS_FILE = REPO_ROOT / "results" / "taps.csv"
+CALIBRATION_FILE = REPO_ROOT / "results" / "calibration.csv"
 BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=1
 
 # What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
@@ -60,6 +63,28 @@ CSV_COLUMNS = [
     "light",
 ]
 
+# Column order of results/calibration.csv. Keep in sync with app/API.md.
+CALIBRATION_CSV_COLUMNS = [
+    "calibration_id",
+    "trial_id",
+    "corner",
+    "target_x",
+    "target_y",
+    "touch_x",
+    "touch_y",
+    "touch_px_x",
+    "touch_px_y",
+    "screen_w",
+    "screen_h",
+    "server_time",
+]
+
+# Calibration targets: 4 corners (0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left),
+# inset by ~100 CSS px of the viewport (demo iPad 11": 1180 x 820 CSS px -> 0.085, 0.122).
+CALIBRATION_CORNERS = 4
+DEFAULT_CALIBRATION_INSET_PX = 100.0
+DEFAULT_CALIBRATION_INSET = (0.085, 0.122)
+
 # Backgrounds the page knows how to draw (CSS in index.html). Keep in sync with app/API.md.
 BACKGROUNDS = ["plain", "white", "black", "green", "wood", "metal", "cloth", "concrete"]
 
@@ -68,6 +93,11 @@ DEFAULT_SCENE = {"bg": "plain", "light_deg": 315.0, "light": 0.6}
 
 # How many past trials the server remembers, so a late tap is scored against its own trial.
 TRIAL_HISTORY_SIZE = 1000
+# Bounds for in-memory calibration cache, evicted calibration-trial memory, and disk tail scans.
+CALIBRATION_HISTORY_SIZE = 256
+CALIBRATION_TRIAL_MEMORY = 10_000
+MAX_CALIBRATION_SCAN_BYTES = 1_048_576
+MAX_CALIBRATION_SCAN_ROWS = 4000
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from benelux_hack import config  # noqa: E402  (needs the src/ path above)
@@ -100,11 +130,24 @@ current = {
     "aspect": None,
     "run_id": RUN_ID,
     "scene": dict(DEFAULT_SCENE),
+    "calibration": False,
 }
 
-# Width / height of the tablet screen. The page tells us when it polls /api/current.
-# We need it to rotate the grab point exactly like the page rotates the picture.
+# Width / height of the tablet screen, plus its viewport size in CSS px. The page tells us when
+# it polls /api/current. We need the aspect to rotate the grab point and the CSS size to inset
+# default calibration targets by ~100 CSS px.
 screen_aspect: float | None = None
+screen_size: tuple[float, float] | None = None
+
+# Active 4-corner calibration session: set when corner 0 is requested, reused by corners 1-3,
+# and cleared once a normal trial starts. `calibration_sessions` caches recent sessions in memory
+# so GET /api/calibration avoids disk scans under `lock`, while `calibration_trial_ids` remembers
+# calibration trial IDs of this run even after `trial_history` evicts them.
+active_calibration_id: str | None = None
+calibration_ids: list[str] = []
+known_calibration_ids: OrderedDict[str, None] = OrderedDict()
+calibration_sessions: OrderedDict[str, list[dict]] = OrderedDict()
+calibration_trial_ids: OrderedDict[int, None] = OrderedDict()
 
 # Trials that already got their tap, keyed by (run_id, trial_id). One tap per trial per run:
 # a quick double tap is ignored, while a late tap from an earlier server run never blocks this run.
@@ -126,9 +169,14 @@ latency_markers: dict | None = None
 SETTING_NAMES = ["object", "bg", "light_deg", "light", "angle"]
 settings: dict = dict.fromkeys(SETTING_NAMES)
 
-# Flask handles requests in parallel threads. This lock lets only one /api/next or /api/tap
-# change the trial or the tap list at a time, so two fast requests can't mix each other up.
+# Flask handles requests in parallel threads. `lock` serializes shared trial/tap state updates;
+# `calibration_file_lock` serializes calibration.csv file I/O/archiving independently so disk scans
+# in GET /api/calibration never block ordinary trial/tap requests. Never acquire `lock` while
+# holding `calibration_file_lock`.
 lock = threading.Lock()
+calibration_file_lock = threading.Lock()
+_disk_cal_stat: tuple[Path, int, int] | None = None
+_disk_cal_ids: set[str] = set()
 
 
 def load_objects() -> list[dict]:
@@ -216,26 +264,36 @@ def rotate_point(x: float, y: float, angle: float, aspect: float) -> dict:
     return {"x": round(0.5 + rx / aspect, 5), "y": round(0.5 + ry, 5)}
 
 
+def archive_old_csv(path: Path, columns: list[str], old_prefix: str) -> None:
+    """Rename a CSV if an older server wrote it with different columns (caller holds `lock`)."""
+    if not path.exists():
+        return
+    with path.open(newline="", encoding="utf-8") as f:
+        header = next(csv.reader(f), None)
+    if header != columns:
+        # Written by an older server with other columns: appending would misalign every row.
+        # Keep it under a new name and start a fresh file.
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive = path.with_name(f"{old_prefix}-{stamp}.csv")
+        suffix = 1
+        while archive.exists():
+            archive = path.with_name(f"{old_prefix}-{stamp}-{suffix}.csv")
+            suffix += 1
+        path.rename(archive)
+
+
 def archive_old_taps() -> None:
     """Rename results/taps.csv if an older server wrote it with different columns.
 
     Call this while holding `lock`, before starting a new trial or saving a tap, so readers like
     bench_app.py never count rows from an old file that is about to be archived.
     """
-    if not TAPS_FILE.exists():
-        return
-    with TAPS_FILE.open(newline="", encoding="utf-8") as f:
-        header = next(csv.reader(f), None)
-    if header != CSV_COLUMNS:
-        # Written by an older server with other columns: appending would misalign every row.
-        # Keep it under a new name and start a fresh file.
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        archive = TAPS_FILE.with_name(f"taps-old-{stamp}.csv")
-        suffix = 1
-        while archive.exists():
-            archive = TAPS_FILE.with_name(f"taps-old-{stamp}-{suffix}.csv")
-            suffix += 1
-        TAPS_FILE.rename(archive)
+    archive_old_csv(TAPS_FILE, CSV_COLUMNS, "taps-old")
+
+
+def archive_old_calibration() -> None:
+    """Rename results/calibration.csv if an older server wrote it with different columns."""
+    archive_old_csv(CALIBRATION_FILE, CALIBRATION_CSV_COLUMNS, "calibration-old")
 
 
 def save_tap(row: dict) -> None:
@@ -250,6 +308,176 @@ def save_tap(row: dict) -> None:
         writer.writerow(row)
 
 
+def save_calibration_tap(row: dict) -> None:
+    """Append one corner tap to results/calibration.csv, writing the header the first time."""
+    global _disk_cal_stat
+    with calibration_file_lock:
+        CALIBRATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        archive_old_calibration()
+        new_file = not CALIBRATION_FILE.exists()
+        with CALIBRATION_FILE.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=CALIBRATION_CSV_COLUMNS)
+            if new_file:
+                writer.writeheader()
+            writer.writerow(row)
+        cid = row.get("calibration_id")
+        if new_file:
+            _disk_cal_ids.clear()
+            if cid:
+                _disk_cal_ids.add(str(cid))
+            st = CALIBRATION_FILE.stat()
+            _disk_cal_stat = (CALIBRATION_FILE, st.st_size, st.st_mtime_ns)
+        elif _disk_cal_stat is not None and _disk_cal_stat[0] == CALIBRATION_FILE:
+            if cid:
+                _disk_cal_ids.add(str(cid))
+            st = CALIBRATION_FILE.stat()
+            _disk_cal_stat = (CALIBRATION_FILE, st.st_size, st.st_mtime_ns)
+        else:
+            _disk_cal_stat = None
+
+
+def read_calibration_rows() -> list[dict]:
+    """Read a bounded tail of rows from results/calibration.csv without holding `lock`."""
+    with calibration_file_lock:
+        archive_old_calibration()
+        if not CALIBRATION_FILE.exists():
+            return []
+        with CALIBRATION_FILE.open("rb") as f:
+            header_line = f.readline()
+            if not header_line:
+                return []
+            header_end = f.tell()
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            max_bytes = max(1, int(MAX_CALIBRATION_SCAN_BYTES))
+            max_rows = max(1, int(MAX_CALIBRATION_SCAN_ROWS))
+            if file_size - header_end > max_bytes:
+                f.seek(file_size - max_bytes)
+                f.readline()  # discard partial row after seeking into the middle of the file
+            else:
+                f.seek(header_end)
+            tail = f.read().decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(tail), fieldnames=CALIBRATION_CSV_COLUMNS)
+    return list(deque(reader, maxlen=max_rows))
+
+
+def _sync_disk_calibration_ids() -> set[str]:
+    """Return calibration_ids from the bounded tail of calibration.csv without holding `lock`."""
+    global _disk_cal_stat, _disk_cal_ids
+    with calibration_file_lock:
+        archive_old_calibration()
+        if not CALIBRATION_FILE.exists():
+            _disk_cal_stat = None
+            _disk_cal_ids = set()
+            return set()
+        st = CALIBRATION_FILE.stat()
+        stat_key = (CALIBRATION_FILE, st.st_size, st.st_mtime_ns)
+        if _disk_cal_stat == stat_key:
+            return set(_disk_cal_ids)
+    rows = read_calibration_rows()
+    ids = {cid for row in rows if (cid := row.get("calibration_id"))}
+    with calibration_file_lock:
+        if CALIBRATION_FILE.exists():
+            st = CALIBRATION_FILE.stat()
+            _disk_cal_stat = (CALIBRATION_FILE, st.st_size, st.st_mtime_ns)
+            _disk_cal_ids = set(ids)
+    return ids
+
+
+def _format_utc_iso_ms(stamp: datetime) -> str:
+    """Format a datetime as UTC ISO 8601 with milliseconds and trailing 'Z' (no '+')."""
+    utc = stamp.astimezone(UTC) if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
+    return utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def new_calibration_id(extra_existing: set[str] | None = None) -> str:
+    """Unique UTC ISO 8601 ('...Z') id for a new 4-corner calibration (caller holds `lock`)."""
+    existing = set(known_calibration_ids)
+    existing.update(calibration_ids)
+    if extra_existing:
+        existing.update(extra_existing)
+    stamp = datetime.now(UTC)
+    cid = _format_utc_iso_ms(stamp)
+    while cid in existing:
+        stamp += timedelta(milliseconds=1)
+        cid = _format_utc_iso_ms(stamp)
+    known_calibration_ids[cid] = None
+    while len(known_calibration_ids) > MAX_CALIBRATION_SCAN_ROWS:
+        known_calibration_ids.popitem(last=False)
+    return cid
+
+
+def parse_calibration_corner(body: dict) -> tuple[int, dict]:
+    """Validate calibration corner (0..3) and optional inset; return `(corner, target)`."""
+    corner = body.get("corner")
+    if (
+        isinstance(corner, bool)
+        or not isinstance(corner, int)
+        or not 0 <= corner < CALIBRATION_CORNERS
+    ):
+        raise ValueError("corner must be an integer 0, 1, 2 or 3")
+    if "inset" in body and body["inset"] is not None:
+        raw_inset = body["inset"]
+        if not isinstance(raw_inset, dict) or "x" not in raw_inset or "y" not in raw_inset:
+            raise ValueError("inset must be an object with normalised x and y")
+        ix = parse_number("inset.x", raw_inset["x"])
+        iy = parse_number("inset.y", raw_inset["y"])
+        if not (0.0 <= ix < 0.5 and 0.0 <= iy < 0.5):
+            raise ValueError("inset x and y must be in [0, 0.5)")
+    elif screen_size is not None:
+        w, h = screen_size
+        ix = min(DEFAULT_CALIBRATION_INSET_PX / w, 0.25)
+        iy = min(DEFAULT_CALIBRATION_INSET_PX / h, 0.25)
+    else:
+        ix, iy = DEFAULT_CALIBRATION_INSET
+    corners = [
+        (ix, iy),  # 0: top-left
+        (1.0 - ix, iy),  # 1: top-right
+        (1.0 - ix, 1.0 - iy),  # 2: bottom-right
+        (ix, 1.0 - iy),  # 3: bottom-left
+    ]
+    tx, ty = corners[corner]
+    return corner, {"x": round(tx, 5), "y": round(ty, 5)}
+
+
+def _csv_number(raw: str | None) -> int | float | None:
+    """Turn a CSV numeric cell into an int or float (None when empty)."""
+    if raw is None or raw == "":
+        return None
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite CSV number: {raw!r}")
+    return int(val) if val.is_integer() else val
+
+
+def format_calibration_tap(row: dict) -> dict:
+    """Format one calibration.csv row for GET /api/calibration (numbers as numbers)."""
+    target_x = float(row["target_x"])
+    target_y = float(row["target_y"])
+    touch_x = float(row["touch_x"])
+    touch_y = float(row["touch_y"])
+    if not all(math.isfinite(v) for v in (target_x, target_y, touch_x, touch_y)):
+        raise ValueError("non-finite calibration coordinate")
+    return {
+        "trial_id": int(row["trial_id"]),
+        "corner": int(row["corner"]),
+        "target": {"x": target_x, "y": target_y},
+        "touch": {"x": touch_x, "y": touch_y},
+        "screen_px": {
+            "w": _csv_number(row.get("screen_w")),
+            "h": _csv_number(row.get("screen_h")),
+        },
+    }
+
+
+def _safe_format_calibration_tap(row: dict) -> dict | None:
+    """Format a calibration row, returning None for truncated/malformed CSV rows."""
+    try:
+        return format_calibration_tap(row)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 @app.get("/")
 def index():
     """The tablet page."""
@@ -261,11 +489,12 @@ def index():
 @app.get("/api/current")
 def get_current():
     """The trial being shown now (the page polls this, sending its screen size as ?w=..&h=..)."""
-    global screen_aspect
+    global screen_aspect, screen_size
     w, h = request.args.get("w", type=float), request.args.get("h", type=float)
     with lock:  # never half-way through /api/next: a new trial_id with the old target would stick
         if w and h and math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0:
             screen_aspect = w / h
+            screen_size = (w, h)
         return jsonify(current)
 
 
@@ -315,21 +544,116 @@ def set_settings():
 
 @app.post("/api/next")
 def next_trial():
-    """Start a new trial with a random (or chosen) object, turned by a random angle."""
-    objects = load_objects()
+    """Start a new trial: a random (or chosen) object, or one corner of a 4-corner calibration."""
+    global active_calibration_id
     try:
         raw = parse_json_object("request")
     except ValueError as error:
         return jsonify({"ok": False, "message": str(error)}), 400
+    if "calibration" in raw and not isinstance(raw["calibration"], bool):
+        return jsonify({"ok": False, "message": "calibration must be true or false"}), 400
+    is_calibration = bool(raw.get("calibration", False))
+    if not is_calibration and ("corner" in raw or "inset" in raw or "calibration_id" in raw):
+        msg = "corner, inset and calibration_id are only valid when calibration is true"
+        return jsonify({"ok": False, "message": msg}), 400
+    req_cal_id = raw.get("calibration_id")
+    if is_calibration and req_cal_id is not None:
+        if not isinstance(req_cal_id, str) or not req_cal_id.strip():
+            return (
+                jsonify({"ok": False, "message": "calibration_id must be a non-empty string"}),
+                400,
+            )
+    disk_cal_ids: set[str] | None = None
+    if is_calibration and type(raw.get("corner")) is int and raw.get("corner") == 0:
+        if req_cal_id is not None:
+            return (
+                jsonify(
+                    {"ok": False, "message": "calibration_id cannot be specified for corner 0"}
+                ),
+                400,
+            )
+        disk_cal_ids = _sync_disk_calibration_ids()
+    objects = [] if is_calibration else load_objects()
     # Hold `lock` across reading the previous object, picking the next one, and committing the
     # trial so overlapping requests can never pick the same random object twice in a row.
     # Nothing called inside this block (max_angle, pick_scene, rotate_point, archive_old_taps)
-    # acquires `lock`.
+    # acquires `lock` or scans calibration.csv.
     with lock:
+        aspect = screen_aspect
+        if is_calibration:
+            try:
+                corner, target = parse_calibration_corner(raw)
+            except ValueError as error:
+                return jsonify({"ok": False, "message": str(error)}), 400
+            if corner == 0:
+                cal_id = new_calibration_id(disk_cal_ids)
+                active_calibration_id = cal_id
+                calibration_ids.append(cal_id)
+                if len(calibration_ids) > CALIBRATION_HISTORY_SIZE:
+                    del calibration_ids[:-CALIBRATION_HISTORY_SIZE]
+                calibration_sessions[cal_id] = []
+                while len(calibration_sessions) > CALIBRATION_HISTORY_SIZE:
+                    calibration_sessions.popitem(last=False)
+            else:
+                if req_cal_id is not None:
+                    if active_calibration_id != req_cal_id:
+                        return (
+                            jsonify(
+                                {
+                                    "ok": False,
+                                    "message": (
+                                        f"calibration session {req_cal_id!r} is no longer active "
+                                        f"(active: {active_calibration_id!r})"
+                                    ),
+                                }
+                            ),
+                            409,
+                        )
+                    cal_id = req_cal_id
+                else:
+                    if active_calibration_id is None:
+                        return (
+                            jsonify(
+                                {
+                                    "ok": False,
+                                    "message": "no active calibration: request corner 0 first",
+                                }
+                            ),
+                            400,
+                        )
+                    cal_id = active_calibration_id
+            next_tid = current["trial_id"] + 1
+            current.update(
+                trial_id=next_tid,
+                object=None,
+                image=None,
+                target=target,
+                angle=0.0,
+                aspect=aspect,
+                scene=dict(DEFAULT_SCENE),
+                calibration=True,
+                corner=corner,
+                calibration_id=cal_id,
+            )
+            trial_history[next_tid] = {
+                "target": target,
+                "object": None,
+                "angle": 0.0,
+                "scene": {},
+                "calibration": True,
+                "corner": corner,
+                "calibration_id": cal_id,
+            }
+            calibration_trial_ids[next_tid] = None
+            while len(calibration_trial_ids) > CALIBRATION_TRIAL_MEMORY:
+                calibration_trial_ids.popitem(last=False)
+            while len(trial_history) > TRIAL_HISTORY_SIZE:
+                trial_history.popitem(last=False)  # forget the oldest trial
+            return jsonify(dict(current))
+
         chosen = {k: v for k, v in settings.items() if v is not None}
         body = {**chosen, **raw}
         previous_object = current["object"]
-        aspect = screen_aspect
         wanted = body.get("object")
         if wanted not in (None, ""):
             choices = [o for o in objects if o["object"] == wanted]
@@ -364,6 +688,9 @@ def next_trial():
         except ValueError as error:
             return jsonify({"ok": False, "message": str(error)}), 400
         archive_old_taps()
+        active_calibration_id = None
+        current.pop("corner", None)
+        current.pop("calibration_id", None)
         current.update(
             trial_id=current["trial_id"] + 1,
             object=obj["object"],
@@ -372,12 +699,14 @@ def next_trial():
             angle=angle,
             aspect=aspect,
             scene=scene,
+            calibration=False,
         )
         trial_history[current["trial_id"]] = {
             "target": target,
             "object": obj["object"],
             "angle": angle,
             "scene": scene,
+            "calibration": False,
         }
         while len(trial_history) > TRIAL_HISTORY_SIZE:
             trial_history.popitem(last=False)  # forget the oldest trial
@@ -397,6 +726,12 @@ def tap():
     touch = data["touch"]
     trial_id = data.get("trial_id")
     raw_run_id = data.get("run_id")
+    if "calibration" in data and not isinstance(data["calibration"], bool):
+        return jsonify({"ok": False, "message": "calibration must be true or false"}), 400
+    claimed_cal_id = data.get("calibration_id")
+    if claimed_cal_id is not None and not isinstance(claimed_cal_id, str):
+        return jsonify({"ok": False, "message": "calibration_id must be a string"}), 400
+    claimed_calibration = (data.get("calibration") is True) or bool(claimed_cal_id)
     # Omitted run_id (e.g. SimTapper) means this server run; any other value keeps its own run_id.
     sender_run = RUN_ID if raw_run_id is None else str(raw_run_id)
     note = None  # extra explanation for the reply, e.g. when the trial is unknown
@@ -408,58 +743,113 @@ def tap():
         # Score the tap against ITS OWN trial (looked up by trial_id), not the one shown now:
         # a late tap for trial 3 that arrives after trial 4 started still uses trial 3's target.
         trial = trial_history.get(trial_id) if trial_id and sender_run == RUN_ID else None
-        no_target = {"x": None, "y": None}
-        if not trial_id:
-            # trial_id 0 = the sender saw no target: save the touch, but there is no error.
-            target, object_name, angle, scene = no_target, None, 0.0, {}
-            dx = dy = dist = None
-        elif trial is None:
-            # A trial this server run doesn't know (server restarted, or too old): save the touch
-            # with empty target and error columns, and say why in the reply.
-            target, object_name, angle, scene = no_target, None, None, {}
-            dx = dy = dist = None
-            note = (
-                f"trial {trial_id} is unknown to this server run (restarted, or more than "
-                f"{TRIAL_HISTORY_SIZE} trials ago): tap saved without target or error"
+        touch_px = data.get("touch_px") or {}
+        screen_px = data.get("screen_px") or {}
+        is_calibration = bool(trial and trial.get("calibration"))
+        if trial is not None and not is_calibration and claimed_calibration:
+            return (
+                jsonify({"ok": False, "message": f"trial {trial_id} is not a calibration trial"}),
+                400,
             )
-        else:
+        is_orphaned_calibration = trial is None and (
+            claimed_calibration
+            or (bool(trial_id) and sender_run == RUN_ID and trial_id in calibration_trial_ids)
+        )
+        if is_orphaned_calibration:
+            note = (
+                f"calibration trial {trial_id} is unknown to this server run (restarted, or more "
+                f"than {TRIAL_HISTORY_SIZE} trials ago): tap ignored and not saved to taps.csv"
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "calibration": True,
+                    "ignored": True,
+                    "error": None,
+                    "note": note,
+                }
+            )
+        if is_calibration:
             target = trial["target"]
-            object_name = trial["object"]
-            angle = trial["angle"]
-            scene = trial.get("scene", {})
             dx = touch["x"] - target["x"]
             dy = touch["y"] - target["y"]
             dist = math.hypot(dx, dy)
-        touch_px = data.get("touch_px", {})
-        screen_px = data.get("screen_px", {})
-        save_tap(
-            {
+            row = {
+                "calibration_id": trial["calibration_id"],
                 "trial_id": trial_id,
-                "object": object_name,
+                "corner": trial["corner"],
                 "target_x": target["x"],
                 "target_y": target["y"],
                 "touch_x": touch["x"],
                 "touch_y": touch["y"],
-                "dx": None if dx is None else round(dx, 5),
-                "dy": None if dy is None else round(dy, 5),
-                "dist": None if dist is None else round(dist, 5),
                 "touch_px_x": touch_px.get("x"),
                 "touch_px_y": touch_px.get("y"),
                 "screen_w": screen_px.get("w"),
                 "screen_h": screen_px.get("h"),
                 "server_time": datetime.now().astimezone().isoformat(),
-                "angle_deg": angle,
-                "run_id": sender_run,
-                "bg": scene.get("bg"),
-                "light_deg": scene.get("light_deg"),
-                "light": scene.get("light"),
             }
-        )
-        # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
-        if trial_id:
+            save_calibration_tap(row)
+            cal_id = trial["calibration_id"]
+            if cal_id in calibration_sessions:
+                formatted = _safe_format_calibration_tap(
+                    {k: ("" if v is None else str(v)) for k, v in row.items()}
+                )
+                if formatted is not None:
+                    calibration_sessions[cal_id].append(formatted)
             tapped_trials.add((sender_run, trial_id))
+        else:
+            no_target = {"x": None, "y": None}
+            if not trial_id:
+                # trial_id 0 = the sender saw no target: save the touch, but there is no error.
+                target, object_name, angle, scene = no_target, None, 0.0, {}
+                dx = dy = dist = None
+            elif trial is None:
+                # A trial this server run doesn't know (server restarted, or too old): save the
+                # touch with empty target and error columns, and say why in the reply.
+                target, object_name, angle, scene = no_target, None, None, {}
+                dx = dy = dist = None
+                note = (
+                    f"trial {trial_id} is unknown to this server run (restarted, or more than "
+                    f"{TRIAL_HISTORY_SIZE} trials ago): tap saved without target or error"
+                )
+            else:
+                target = trial["target"]
+                object_name = trial["object"]
+                angle = trial["angle"]
+                scene = trial.get("scene", {})
+                dx = touch["x"] - target["x"]
+                dy = touch["y"] - target["y"]
+                dist = math.hypot(dx, dy)
+            save_tap(
+                {
+                    "trial_id": trial_id,
+                    "object": object_name,
+                    "target_x": target["x"],
+                    "target_y": target["y"],
+                    "touch_x": touch["x"],
+                    "touch_y": touch["y"],
+                    "dx": None if dx is None else round(dx, 5),
+                    "dy": None if dy is None else round(dy, 5),
+                    "dist": None if dist is None else round(dist, 5),
+                    "touch_px_x": touch_px.get("x"),
+                    "touch_px_y": touch_px.get("y"),
+                    "screen_w": screen_px.get("w"),
+                    "screen_h": screen_px.get("h"),
+                    "server_time": datetime.now().astimezone().isoformat(),
+                    "angle_deg": angle,
+                    "run_id": sender_run,
+                    "bg": scene.get("bg"),
+                    "light_deg": scene.get("light_deg"),
+                    "light": scene.get("light"),
+                }
+            )
+            # Only now, after the row is on disk: if saving failed, the same tap can be sent again.
+            if trial_id:
+                tapped_trials.add((sender_run, trial_id))
     error = None if dist is None else {"dx": dx, "dy": dy, "dist": dist}
     reply = {"ok": True, "error": error}
+    if is_calibration:
+        reply["calibration"] = True
     if note:
         reply["note"] = note
     return jsonify(reply)
@@ -475,6 +865,46 @@ def taps():
         with TAPS_FILE.open(newline="", encoding="utf-8") as f:
             rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
     return jsonify(rows)
+
+
+@app.get("/api/calibration")
+def get_calibration():
+    """Corner taps of one 4-corner calibration: ?id=latest (default) or an exact calibration_id."""
+    wanted = request.args.get("id") or "latest"
+    with lock:
+        if wanted == "latest" and calibration_ids:
+            cal_id = calibration_ids[-1]
+            cached = calibration_sessions.get(cal_id)
+            if cached is not None:
+                cal_taps = list(cached)
+                complete = {t["corner"] for t in cal_taps}.issuperset(range(CALIBRATION_CORNERS))
+                return jsonify({"calibration_id": cal_id, "complete": complete, "taps": cal_taps})
+        elif wanted != "latest" and wanted in calibration_sessions:
+            cal_taps = list(calibration_sessions[wanted])
+            complete = {t["corner"] for t in cal_taps}.issuperset(range(CALIBRATION_CORNERS))
+            return jsonify({"calibration_id": wanted, "complete": complete, "taps": cal_taps})
+        known_in_mem = wanted != "latest" and wanted in calibration_ids
+
+    # Disk fallback (after restart, evicted from memory, or unknown ID): never hold `lock`.
+    rows = read_calibration_rows()
+    if wanted == "latest":
+        file_ids = [r["calibration_id"] for r in rows if r.get("calibration_id")]
+        if not file_ids:
+            return jsonify({"calibration_id": None, "complete": False, "taps": []})
+        cal_id = file_ids[-1]
+    else:
+        cal_id = wanted
+        known_on_disk = any(r.get("calibration_id") == cal_id for r in rows)
+        if not (known_in_mem or known_on_disk):
+            return jsonify({"ok": False, "message": f"unknown calibration {cal_id!r}"}), 404
+    cal_taps = [
+        formatted
+        for r in rows
+        if r.get("calibration_id") == cal_id
+        and (formatted := _safe_format_calibration_tap(r)) is not None
+    ]
+    complete = {t["corner"] for t in cal_taps}.issuperset(range(CALIBRATION_CORNERS))
+    return jsonify({"calibration_id": cal_id, "complete": complete, "taps": cal_taps})
 
 
 def screen_state() -> dict:

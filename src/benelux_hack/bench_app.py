@@ -21,10 +21,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from benelux_hack import config
-from benelux_hack.bench import Corrector, Point, TabletFrame, TrialLog, calibrate, run_trial
+from benelux_hack.bench import Corrector, Point, TabletFrame, TrialLog, run_trial
 from benelux_hack.bench_sim import SimTablet
 from benelux_hack.dobot import DobotError, WorkspaceError
 from benelux_hack.preflight import open_http
@@ -129,6 +129,40 @@ class AppError(RuntimeError):
     """The app could not be reached or answered something unexpected."""
 
 
+def _parse_positive_num(value: Any) -> float | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num > 0.0 else None
+
+
+def _screen_px_from_dict(raw: Any) -> tuple[float, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    w = _parse_positive_num(raw.get("w"))
+    h = _parse_positive_num(raw.get("h"))
+    return None if (w is None or h is None) else (w, h)
+
+
+def _screen_px_from_row(row: dict) -> tuple[float, float] | None:
+    w = _parse_positive_num(row.get("screen_w"))
+    h = _parse_positive_num(row.get("screen_h"))
+    return None if (w is None or h is None) else (w, h)
+
+
+def _screen_px_matches(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    return math.isclose(a[0], b[0], rel_tol=0.0, abs_tol=1e-6) and math.isclose(
+        a[1], b[1], rel_tol=0.0, abs_tol=1e-6
+    )
+
+
+def _format_screen_px(size: tuple[float, float] | None) -> str:
+    return "unknown" if size is None else f"{size[0]:g}x{size[1]:g}"
+
+
 @dataclass(frozen=True)
 class Trial:
     trial_id: int
@@ -138,6 +172,18 @@ class Trial:
     image: str | None = None
     angle: float = 0.0
     aspect: float | None = None
+    calibration: bool = False
+    corner: int | None = None
+    calibration_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CalibrationResult:
+    """Fitted tablet frame and session metadata from one 4-corner calibration."""
+
+    frame: TabletFrame
+    calibration_id: str
+    screen_px: tuple[float, float] | None = None
 
 
 class AppClient:
@@ -218,17 +264,100 @@ class AppClient:
             aspect=aspect,
         )
 
-    def wait_for_tap(self, trial_id: int, timeout: float = 30.0, skip: int = 0) -> Point:
+    def calibration(self, calibration_id: str = "latest") -> dict:
+        """GET /api/calibration?id=<id>: corner taps of one 4-corner calibration."""
+        return self._call("GET", f"/api/calibration?{urlencode({'id': calibration_id})}")
+
+    def next_calibration_corner(
+        self,
+        corner: int,
+        inset: Point | None = None,
+        calibration_id: str | None = None,
+    ) -> Trial:
+        """POST /api/next in calibration mode for corner 0..3 (optional normalised inset)."""
+        body: dict[str, Any] = {"calibration": True, "corner": corner}
+        if inset is not None:
+            body["inset"] = {"x": inset[0], "y": inset[1]}
+        if calibration_id is not None:
+            body["calibration_id"] = calibration_id
+        reply = self._call("POST", "/api/next", body)
+        target = reply.get("target")
+        cal_id = reply.get("calibration_id")
+        if (
+            not target
+            or reply.get("calibration") is not True
+            or reply.get("corner") != corner
+            or not isinstance(cal_id, str)
+            or not cal_id
+        ):
+            raise AppError(
+                f"/api/next calibration corner {corner} returned unexpected reply: {reply}"
+            )
+        return Trial(
+            int(reply["trial_id"]),
+            (float(target["x"]), float(target["y"])),
+            None,
+            0,
+            calibration=True,
+            corner=corner,
+            calibration_id=cal_id,
+        )
+
+    def wait_for_calibration_tap(
+        self,
+        calibration_id: str,
+        trial_id: int,
+        corner: int,
+        timeout: float = 30.0,
+    ) -> tuple[Point, tuple[float, float] | None]:
+        """Poll GET /api/calibration?id=<calibration_id> until `trial_id`'s corner tap arrives."""
+        deadline = self.clock() + timeout
+        while True:
+            data = self.calibration(calibration_id)
+            for tap in data.get("taps", []):
+                if int(tap["trial_id"]) == trial_id and int(tap["corner"]) == corner:
+                    touch = tap["touch"]
+                    return (
+                        (float(touch["x"]), float(touch["y"])),
+                        _screen_px_from_dict(tap.get("screen_px")),
+                    )
+            if self.clock() > deadline:
+                raise TouchTimeout(
+                    f"no calibration tap for corner {corner + 1} (trial {trial_id}) after "
+                    f"{timeout:.0f} s. Is the page open on the tablet, with 'finger mode' off, "
+                    "and did the stylus touch the screen?"
+                )
+            self.sleep(self.poll_s)
+
+    def wait_for_tap(
+        self,
+        trial_id: int,
+        timeout: float = 30.0,
+        skip: int = 0,
+        *,
+        expected_screen_px: tuple[float, float] | None = None,
+    ) -> Point:
         """Poll GET /api/taps until a tap for `trial_id` arrives; returns its normalised touch.
 
         `skip` ignores that many earlier taps of the same trial_id (see `Trial.stale`). If the
-        stylus registers twice, the first touch counts.
+        stylus registers twice, the first touch counts. When `expected_screen_px` is given (from
+        calibration), raises `AppError` if the tap's reported viewport size differs.
         """
         deadline = self.clock() + timeout
         while True:
             rows = self._taps_of(trial_id)
             if len(rows) > skip:
-                return (float(rows[skip]["touch_x"]), float(rows[skip]["touch_y"]))
+                row = rows[skip]
+                if expected_screen_px is not None:
+                    actual = _screen_px_from_row(row)
+                    if actual is None or not _screen_px_matches(actual, expected_screen_px):
+                        raise AppError(
+                            f"viewport changed since calibration (trial {trial_id}: expected "
+                            f"{_format_screen_px(expected_screen_px)}, got "
+                            f"{_format_screen_px(actual)}): keep the tablet full screen and "
+                            "recalibrate."
+                        )
+                return (float(row["touch_x"]), float(row["touch_y"]))
             if self.clock() > deadline:
                 raise TouchTimeout(
                     f"no tap for trial {trial_id} after {timeout:.0f} s. Is the page open on the "
@@ -274,11 +403,19 @@ class SimTapper:
 
 
 def tap_and_read(
-    client: AppClient, tapper: Tapper, trial: Trial, command_mm: Point, timeout: float
+    client: AppClient,
+    tapper: Tapper,
+    trial: Trial,
+    command_mm: Point,
+    timeout: float,
+    *,
+    expected_screen_px: tuple[float, float] | None = None,
 ) -> Point:
     """Tap at `command_mm` and return the touch the app saved, still normalised."""
     tapper.tap(trial.trial_id, command_mm)
-    return client.wait_for_tap(trial.trial_id, timeout, skip=trial.stale)
+    return client.wait_for_tap(
+        trial.trial_id, timeout, skip=trial.stale, expected_screen_px=expected_screen_px
+    )
 
 
 # -- VLM grab-point target resolution --------------------------------------------------------
@@ -449,6 +586,8 @@ def run_app_trial(
     log: TrialLog | None = None,
     timeout: float = 30.0,
     target_resolver: Callable[[Trial], Point] | None = None,
+    *,
+    expected_screen_px: tuple[float, float] | None = None,
 ) -> tuple[Trial, float]:
     """One trial through the app: next target, command, tap, read the touch, learn, log."""
     trial = client.next_trial()
@@ -458,7 +597,17 @@ def run_app_trial(
             trial = replace(trial, target=resolved)
 
     def tap(command_mm: Point) -> Point:
-        return norm_to_mm(frame, tap_and_read(client, tapper, trial, command_mm, timeout))
+        return norm_to_mm(
+            frame,
+            tap_and_read(
+                client,
+                tapper,
+                trial,
+                command_mm,
+                timeout,
+                expected_screen_px=expected_screen_px,
+            ),
+        )
 
     error = run_trial(trial.trial_id, norm_to_mm(frame, trial.target), corrector, tap, log)
     return trial, error
@@ -478,6 +627,7 @@ def run_app_trial_with_retries(
     recover: Callable[[], object] | None = None,
     on_retry: Callable[[int, int, Exception], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    expected_screen_px: tuple[float, float] | None = None,
 ) -> tuple[Trial, float, int]:
     """Run one app trial, retrying transient failures on a fresh `/api/next` trial.
 
@@ -485,7 +635,8 @@ def run_app_trial_with_retries(
     `TimeoutError` (e.g. writing the log) ends the run, so a finished tap is never repeated. A
     `DobotError` (e.g. a move that timed out) is retried only when `recover` is given: it must
     leave the arm at rest at hover height, and if it raises, that error ends the run. Safety
-    violations (`WorkspaceError`) and `KeyboardInterrupt` are never retried.
+    violations (`WorkspaceError`), viewport changes (`AppError`), and `KeyboardInterrupt` are
+    never retried.
     Returns `(trial, error_mm, retries_used)`.
     """
     if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
@@ -504,6 +655,7 @@ def run_app_trial_with_retries(
                 log,
                 timeout,
                 target_resolver=target_resolver,
+                expected_screen_px=expected_screen_px,
             )
             return trial, error, attempt
         except WorkspaceError:
@@ -520,6 +672,70 @@ def run_app_trial_with_retries(
                 sleep(retry_delay_s)
 
 
+def run_calibration_via_app(
+    client: AppClient,
+    tapper: Tapper,
+    guess: TabletFrame,
+    timeout: float = 30.0,
+    inset_px: float = 100.0,
+) -> CalibrationResult:
+    """Run the app's 4-corner calibration mode and return the fitted frame and metadata.
+
+    For corner k = 0..3: requests POST /api/next {"calibration": true, "corner": k}, commands
+    `norm_to_mm(guess, target)` so the arm aims at the displayed crosshair, polls
+    GET /api/calibration?id=<calibration_id>, checks that `screen_px` stays constant across the
+    4 corners, and fits `TabletFrame.from_taps`. Always makes a fresh calibration.
+    """
+    guess.corners_px(inset_px)  # validate inset_px against guess.size_px before moving
+    w, h = guess.size_px
+    inset = (inset_px / w, inset_px / h)
+
+    cal_id: str | None = None
+    cal_screen_px: tuple[float, float] | None = None
+    saw_screen_px = False
+    touches_px: list[Point] = []
+    commands_mm: list[Point] = []
+
+    for corner in range(4):
+        trial = client.next_calibration_corner(
+            corner, inset=inset, calibration_id=None if corner == 0 else cal_id
+        )
+        if corner == 0:
+            cal_id = trial.calibration_id
+        elif trial.calibration_id != cal_id:
+            raise AppError(
+                f"calibration interrupted on corner {corner + 1} "
+                f"(expected id {cal_id!r}, got {trial.calibration_id!r})"
+            )
+        assert cal_id is not None
+        command_mm = norm_to_mm(guess, trial.target)
+        tapper.tap(trial.trial_id, command_mm)
+        touch_norm, screen_px = client.wait_for_calibration_tap(
+            cal_id, trial.trial_id, corner, timeout=timeout
+        )
+        if corner == 0:
+            cal_screen_px = screen_px
+            saw_screen_px = screen_px is not None
+        elif saw_screen_px or screen_px is not None:
+            if (
+                cal_screen_px is None
+                or screen_px is None
+                or not _screen_px_matches(screen_px, cal_screen_px)
+            ):
+                raise AppError(
+                    f"viewport changed during calibration on corner {corner + 1} "
+                    f"(expected {_format_screen_px(cal_screen_px)}, got "
+                    f"{_format_screen_px(screen_px)}): keep the tablet full screen and "
+                    "recalibrate."
+                )
+        touches_px.append(norm_to_px(touch_norm, guess.size_px))
+        commands_mm.append(command_mm)
+
+    assert cal_id is not None
+    frame = TabletFrame.from_taps(touches_px, commands_mm, guess.size_px)
+    return CalibrationResult(frame=frame, calibration_id=cal_id, screen_px=cal_screen_px)
+
+
 def calibrate_via_app(
     client: AppClient,
     tapper: Tapper,
@@ -527,10 +743,5 @@ def calibrate_via_app(
     timeout: float = 30.0,
     inset_px: float = 100.0,
 ) -> TabletFrame:
-    """`calibrate()` with real touches: tap near the 4 guessed corners, one app trial each."""
-
-    def tap_px(command_mm: Point) -> Point:
-        trial = client.next_trial()
-        return norm_to_px(tap_and_read(client, tapper, trial, command_mm, timeout), guess.size_px)
-
-    return calibrate(tap_px, guess, inset_px)
+    """4-corner calibration through the app's calibration mode; returns the fitted frame."""
+    return run_calibration_via_app(client, tapper, guess, timeout, inset_px).frame

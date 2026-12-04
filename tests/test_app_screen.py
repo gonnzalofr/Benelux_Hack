@@ -21,6 +21,7 @@ def server(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "TAPS_FILE", tmp_path / "taps.csv")
+    monkeypatch.setattr(module, "CALIBRATION_FILE", tmp_path / "calibration.csv")
     monkeypatch.setattr(module, "BOARD_FILE", tmp_path / "board.json")
     monkeypatch.setenv("TABLET_PPI", "264")
     return module

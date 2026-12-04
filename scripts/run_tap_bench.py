@@ -49,9 +49,9 @@ from benelux_hack.bench_app import (  # noqa: E402
     Tapper,
     TouchTimeout,
     VLMTargetResolver,
-    calibrate_via_app,
     default_url,
     run_app_trial_with_retries,
+    run_calibration_via_app,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
 from benelux_hack.bump_pause import (  # noqa: E402
@@ -239,6 +239,7 @@ def _run_trial_with_retries(
     recover,
     on_retry,
     before_retry,
+    expected_screen_px: tuple[float, float] | None = None,
 ) -> tuple:
     """Run one trial with retries, calling `before_retry()` after any recovery motion completes."""
     if before_retry is None or max_retries == 0:
@@ -254,6 +255,7 @@ def _run_trial_with_retries(
             target_resolver=target_resolver,
             recover=recover,
             on_retry=on_retry,
+            expected_screen_px=expected_screen_px,
         )
     if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
         raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
@@ -273,6 +275,7 @@ def _run_trial_with_retries(
                 max_retries=0,
                 retry_delay_s=0.0,
                 target_resolver=target_resolver,
+                expected_screen_px=expected_screen_px,
             )
             return trial, error, attempt
         except WorkspaceError:
@@ -302,6 +305,7 @@ def run(
     stats: dict[str, int] | None = None,
     corrector: Corrector | None = None,
     pause: PauseControl | None = None,
+    frame_path: Path | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial.
 
@@ -319,11 +323,23 @@ def run(
     with pause_cm:
         if frame is None or inset_px is None:
             frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
+        expected_screen_px: tuple[float, float] | None = None
         if args.calibrate:
-            frame = calibrate_via_app(client, tapper, frame, args.timeout, inset_px)
-            print("Calibrated the tablet frame from 4 corner taps.")
+            cal = run_calibration_via_app(client, tapper, frame, args.timeout, inset_px)
+            frame = cal.frame
+            expected_screen_px = cal.screen_px
+            viewport_note = (
+                f", viewport {cal.screen_px[0]:g}x{cal.screen_px[1]:g} px"
+                if cal.screen_px is not None
+                else ""
+            )
+            print(
+                f"Calibrated the tablet frame from 4 corner taps "
+                f"(id {cal.calibration_id}{viewport_note})."
+            )
             if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
-                print(f"Saved it to {frame.save()}")
+                saved = frame.save() if frame_path is None else frame.save(frame_path)
+                print(f"Saved it to {saved}")
         if pause is not None and not pause.published:
             pause.publish_running()
         if corrector is None:
@@ -378,6 +394,7 @@ def run(
                     recover=getattr(tapper, "recover", None),
                     on_retry=_warn_retry,
                     before_retry=check_pause,
+                    expected_screen_px=expected_screen_px,
                 )
                 total_retries += retries_used
                 expected_id = None if last_id is None else last_id + 1 + retries_used
