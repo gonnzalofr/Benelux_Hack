@@ -271,12 +271,15 @@ The setup is reassembled every time, so a 4-corner calibration runs before every
 {"trial_id": 12, "object": null, "image": null, "target": {"x": 0.085, "y": 0.122},
  "angle": 0.0, "aspect": 1.439, "run_id": "2026-12-03T15:02:11+01:00",
  "scene": {"bg": "plain", "light_deg": 315.0, "light": 0.6},
- "calibration": true, "corner": 0, "calibration_id": "2026-12-03T15:02:11.123+01:00"}
+ "calibration": true, "corner": 0, "calibration_id": "2026-12-03T14:02:11.123Z"}
 ```
 
-`calibration_id` is a unique ISO 8601 server timestamp created when corner 0 is requested; corners
-1–3 reuse it (requesting corners 1–3 before corner 0, or after a normal trial has cleared the
-active calibration, answers HTTP 400).
+`calibration_id` is a unique UTC ISO 8601 server timestamp (`...Z`, query-string safe without `+`)
+created atomically under the server lock when corner 0 is requested; corners 1–3 reuse it
+(requesting corners 1–3 before corner 0, or after a normal trial has cleared the active
+calibration, answers HTTP 400). Callers may pass `"calibration_id"` on corners 1–3 to pin the
+session: if another client replaced or cleared the active session, the server refuses with
+HTTP 409 without mutating the active trial.
 Normal trials return `"calibration": false` and no `corner` or `calibration_id`.
 
 ### What the page shows
@@ -293,19 +296,25 @@ Normal trials return `"calibration": false` and no `corner` or `calibration_id`.
 
 ### What the server stores
 
-- `POST /api/tap` is unchanged. If its `trial_id` is a calibration trial, the tap is written to
-  `results/calibration.csv` and **not** to `results/taps.csv`; the reply adds `"calibration": true`.
+- `POST /api/tap` accepts the usual body (the page adds `"calibration": true`, `"calibration_id"`
+  and `"corner"` when tapping a calibration target). If `trial_id` is a known calibration trial,
+  the tap is written to `results/calibration.csv` and **not** to `results/taps.csv`; the reply
+  adds `"calibration": true`. If a late calibration tap arrives after a server restart or after
+  `trial_history` eviction, it is ignored (`{"ok": true, "calibration": true, "ignored": true, "error": null, "note": "..."}`)
+  so calibration touches are never mixed into `results/taps.csv`.
 - `results/calibration.csv` (gitignored), one row per corner tap, columns in this order:
   `calibration_id, trial_id, corner, target_x, target_y, touch_x, touch_y, touch_px_x, touch_px_y, screen_w, screen_h, server_time`.
-  If an older file has different columns, it is renamed to `calibration-old-<date>-<time>.csv`.
+  If an older file has different columns, it is renamed to `calibration-old-<date>-<time>.csv`
+  (including on `GET /api/calibration`).
 - `GET /api/taps` never returns calibration taps.
-- `GET /api/calibration?id=latest` (default `latest`, or an exact URL-encoded `calibration_id`):
+- `GET /api/calibration?id=latest` (default `latest`, or an exact `calibration_id`):
   that calibration's taps, numbers as numbers (not strings), `complete` once all 4 corners (`0..3`)
   are in (HTTP 404 for an unknown explicit `id`; `{"calibration_id": null, "complete": false, "taps": []}`
-  for `id=latest` before any calibration exists):
+  for `id=latest` before any calibration exists). Disk fallback uses a bounded tail scan without
+  holding the global trial lock:
 
 ```json
-{"calibration_id": "2026-12-03T15:02:11.123+01:00", "complete": false,
+{"calibration_id": "2026-12-03T14:02:11.123Z", "complete": false,
  "taps": [{"trial_id": 12, "corner": 0, "target": {"x": 0.085, "y": 0.122},
            "touch": {"x": 0.087, "y": 0.119}, "screen_px": {"w": 1180, "h": 820}}]}
 ```

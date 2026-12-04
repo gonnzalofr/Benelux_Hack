@@ -305,6 +305,7 @@ def run(
     stats: dict[str, int] | None = None,
     corrector: Corrector | None = None,
     pause: PauseControl | None = None,
+    frame_path: Path | None = None,
 ) -> list[float]:
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial.
 
@@ -337,7 +338,8 @@ def run(
                 f"(id {cal.calibration_id}{viewport_note})."
             )
             if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
-                print(f"Saved it to {frame.save()}")
+                saved = frame.save() if frame_path is None else frame.save(frame_path)
+                print(f"Saved it to {saved}")
         if pause is not None and not pause.published:
             pause.publish_running()
         if corrector is None:

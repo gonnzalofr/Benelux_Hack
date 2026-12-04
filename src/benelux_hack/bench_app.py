@@ -268,11 +268,18 @@ class AppClient:
         """GET /api/calibration?id=<id>: corner taps of one 4-corner calibration."""
         return self._call("GET", f"/api/calibration?{urlencode({'id': calibration_id})}")
 
-    def next_calibration_corner(self, corner: int, inset: Point | None = None) -> Trial:
+    def next_calibration_corner(
+        self,
+        corner: int,
+        inset: Point | None = None,
+        calibration_id: str | None = None,
+    ) -> Trial:
         """POST /api/next in calibration mode for corner 0..3 (optional normalised inset)."""
         body: dict[str, Any] = {"calibration": True, "corner": corner}
         if inset is not None:
             body["inset"] = {"x": inset[0], "y": inset[1]}
+        if calibration_id is not None:
+            body["calibration_id"] = calibration_id
         reply = self._call("POST", "/api/next", body)
         target = reply.get("target")
         cal_id = reply.get("calibration_id")
@@ -690,7 +697,9 @@ def run_calibration_via_app(
     commands_mm: list[Point] = []
 
     for corner in range(4):
-        trial = client.next_calibration_corner(corner, inset=inset)
+        trial = client.next_calibration_corner(
+            corner, inset=inset, calibration_id=None if corner == 0 else cal_id
+        )
         if corner == 0:
             cal_id = trial.calibration_id
         elif trial.calibration_id != cal_id:

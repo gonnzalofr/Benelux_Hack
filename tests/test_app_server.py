@@ -1154,10 +1154,299 @@ return {
     ]
     assert res["nextRequests"] == [
         {"calibration": True, "corner": 0},
-        {"calibration": True, "corner": 1},
-        {"calibration": True, "corner": 2},
-        {"calibration": True, "corner": 3},
+        {"calibration": True, "corner": 1, "calibration_id": "cal-1"},
+        {"calibration": True, "corner": 2, "calibration_id": "cal-1"},
+        {"calibration": True, "corner": 3, "calibration_id": "cal-1"},
         None,
     ]
     assert res["finalCalibration"] is False
     assert res["finalObject"] == "mug"
+
+
+def test_calibration_id_uses_utc_z_without_plus_and_works_unencoded_in_query(server):
+    client = server.app.test_client()
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    cal_id = c0["calibration_id"]
+    assert "+" not in cal_id
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", cal_id), cal_id
+
+    # Works directly in a raw query string without percent-encoding.
+    res = client.get(f"/api/calibration?id={cal_id}")
+    assert res.status_code == 200
+    assert res.get_json()["calibration_id"] == cal_id
+
+
+def test_get_calibration_archives_legacy_csv_instead_of_500(server):
+    # Legacy CSV has calibration_id but lacks required columns (would raise KeyError without guard).
+    server.CALIBRATION_FILE.write_text(
+        "calibration_id,legacy_x,legacy_y\nold-cal-1,0.1,0.2\n", encoding="utf-8"
+    )
+    client = server.app.test_client()
+
+    latest = client.get("/api/calibration?id=latest")
+    assert latest.status_code == 200
+    assert latest.get_json() == {"calibration_id": None, "complete": False, "taps": []}
+    assert len(list(server.CALIBRATION_FILE.parent.glob("calibration-old-*.csv"))) == 1
+
+    # Explicit id lookup on a legacy CSV also archives cleanly and returns 404 (never 500).
+    server.CALIBRATION_FILE.write_text(
+        "calibration_id,legacy_x,legacy_y\nold-cal-2,0.3,0.4\n", encoding="utf-8"
+    )
+    missing = client.get("/api/calibration?id=old-cal-2")
+    assert missing.status_code == 404
+    assert len(list(server.CALIBRATION_FILE.parent.glob("calibration-old-*.csv"))) == 2
+
+
+def test_get_calibration_skips_corrupted_rows_without_500(server):
+    header = ",".join(server.CALIBRATION_CSV_COLUMNS)
+    good_row = "cal-1,1,0,0.085,0.122,0.086,0.121,101,99,1180,820,2026-12-03T15:00:00Z"
+    bad_row = "cal-1,notanint,0,0.085,0.122,0.086,0.121,101,99,1180,820,2026-12-03T15:00:01Z"
+    server.CALIBRATION_FILE.write_text(f"{header}\n{bad_row}\n{good_row}\n", encoding="utf-8")
+    client = server.app.test_client()
+    res = client.get("/api/calibration?id=cal-1")
+    assert res.status_code == 200
+    body = res.get_json()
+    assert len(body["taps"]) == 1
+    assert body["taps"][0]["trial_id"] == 1
+
+
+def test_get_calibration_does_not_hold_global_lock_during_disk_scan_and_bounds_scan(
+    server, monkeypatch
+):
+    header = ",".join(server.CALIBRATION_CSV_COLUMNS)
+    rows = []
+    for session in range(12):
+        cid = f"2026-12-03T15:00:{session:02d}.000Z"
+        for corner in range(4):
+            tid = session * 4 + corner + 1
+            rows.append(
+                f"{cid},{tid},{corner},0.1,0.1,0.1,0.1,100,100,1180,820,2026-12-03T15:00:{session:02d}Z"
+            )
+    server.CALIBRATION_FILE.write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+    # Bounded scan keeps at most MAX_CALIBRATION_SCAN_ROWS tail rows while still serving latest.
+    monkeypatch.setattr(server, "MAX_CALIBRATION_SCAN_ROWS", 8)
+    bounded = server.read_calibration_rows()
+    assert len(bounded) <= 8
+
+    # Byte-bounded tail scan skips early file bytes while preserving the latest complete session.
+    monkeypatch.setattr(server, "MAX_CALIBRATION_SCAN_ROWS", 4000)
+    monkeypatch.setattr(server, "MAX_CALIBRATION_SCAN_BYTES", 512)
+    byte_bounded = server.read_calibration_rows()
+    assert 4 <= len(byte_bounded) < len(rows)
+    assert byte_bounded[-1]["calibration_id"] == "2026-12-03T15:00:11.000Z"
+
+    # Disk scan must NOT hold the global trial lock (ordinary requests stay unblocked).
+    in_scan = threading.Event()
+    release_scan = threading.Event()
+    real_read = server.read_calibration_rows
+
+    def slow_read(*args, **kwargs):
+        in_scan.set()
+        assert release_scan.wait(timeout=2.0)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(server, "read_calibration_rows", slow_read)
+    result = {}
+
+    def fetch_latest():
+        with server.app.test_client() as c:
+            res = c.get("/api/calibration?id=latest")
+            result["status"] = res.status_code
+            result["body"] = res.get_json()
+
+    t = threading.Thread(target=fetch_latest)
+    t.start()
+    assert in_scan.wait(timeout=2.0)
+
+    # While GET /api/calibration is scanning disk, global lock is free and /api/next responds.
+    assert server.lock.acquire(blocking=False)
+    server.lock.release()
+    with server.app.test_client() as c:
+        assert c.post("/api/next", json={"object": "mug"}).status_code == 200
+
+    release_scan.set()
+    t.join(timeout=5.0)
+    assert result["status"] == 200
+    assert result["body"]["calibration_id"] == "2026-12-03T15:00:11.000Z"
+    assert result["body"]["complete"] is True
+    assert len(result["body"]["taps"]) == 4
+
+
+def test_concurrent_corner_zero_replacement_is_safe_and_rejects_stale_continuation(
+    server, monkeypatch
+):
+    class FrozenDatetime(server.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 15, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(server, "datetime", FrozenDatetime)
+
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    replies = []
+    replies_lock = threading.Lock()
+
+    def start_cal():
+        with server.app.test_client() as c:
+            barrier.wait(timeout=2.0)
+            res = c.post("/api/next", json={"calibration": True, "corner": 0})
+            with replies_lock:
+                replies.append((res.status_code, res.get_json()))
+
+    threads = [threading.Thread(target=start_cal) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert all(code == 200 for code, _ in replies)
+    cal_ids = [body["calibration_id"] for _, body in replies]
+    trial_ids = [body["trial_id"] for _, body in replies]
+    assert len(set(cal_ids)) == n_threads
+    assert len(set(trial_ids)) == n_threads
+
+    client = server.app.test_client()
+    current_now = client.get("/api/current").get_json()
+    winner_id = current_now["calibration_id"]
+    assert winner_id == server.active_calibration_id
+    loser_id = next(cid for cid in cal_ids if cid != winner_id)
+
+    # Stale continuation for a replaced session is rejected (409) without mutating current.
+    stale = client.post(
+        "/api/next",
+        json={"calibration": True, "corner": 1, "calibration_id": loser_id},
+    )
+    assert stale.status_code == 409
+    assert client.get("/api/current").get_json() == current_now
+
+    # Active session continues cleanly.
+    ok_next = client.post(
+        "/api/next",
+        json={"calibration": True, "corner": 1, "calibration_id": winner_id},
+    )
+    assert ok_next.status_code == 200
+    assert ok_next.get_json()["calibration_id"] == winner_id
+    assert ok_next.get_json()["corner"] == 1
+
+    # Invalid calibration_id usages are refused (400), and cleared sessions reject pinned id (409).
+    for bad in (
+        {"calibration": False, "calibration_id": winner_id},
+        {"calibration": True, "corner": 0, "calibration_id": winner_id},
+        {"calibration": True, "corner": 1, "calibration_id": ""},
+        {"calibration": True, "corner": 1, "calibration_id": 123},
+    ):
+        assert client.post("/api/next", json=bad).status_code == 400, bad
+    client.post("/api/next", json={"object": "mug"})
+    assert (
+        client.post(
+            "/api/next",
+            json={"calibration": True, "corner": 1, "calibration_id": winner_id},
+        ).status_code
+        == 409
+    )
+
+
+def test_post_restart_and_evicted_calibration_taps_never_mix_into_taps_csv(server, monkeypatch):
+    client = server.app.test_client()
+
+    # Case 1: post-restart late calibration tap (foreign run_id + calibration=True from page).
+    res = client.post(
+        "/api/tap",
+        json={
+            "trial_id": 1,
+            "run_id": "previous-server-run",
+            "calibration": True,
+            "calibration_id": "2026-12-03T14:00:00.000Z",
+            "corner": 0,
+            "touch": {"x": 0.085, "y": 0.122},
+            "screen_px": {"w": 1180, "h": 820},
+        },
+    )
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["ok"] is True
+    assert body["calibration"] is True
+    assert body["ignored"] is True
+    assert body["error"] is None
+    assert not server.TAPS_FILE.exists()
+    assert not server.CALIBRATION_FILE.exists()
+    assert client.get("/api/taps?since=-1").get_json() == []
+
+    # Case 2: same-run calibration trial evicted from trial_history (even without calibration flag).
+    monkeypatch.setattr(server, "TRIAL_HISTORY_SIZE", 5)
+    c0 = client.post("/api/next", json={"calibration": True, "corner": 0}).get_json()
+    for _ in range(6):
+        client.post("/api/next", json={"object": "mug"})
+    assert c0["trial_id"] not in server.trial_history
+
+    evicted = client.post(
+        "/api/tap",
+        json={
+            "trial_id": c0["trial_id"],
+            "run_id": c0["run_id"],
+            "touch": {"x": 0.085, "y": 0.122},
+            "screen_px": {"w": 1180, "h": 820},
+        },
+    )
+    assert evicted.status_code == 200
+    evicted_body = evicted.get_json()
+    assert evicted_body["calibration"] is True
+    assert evicted_body["ignored"] is True
+    assert evicted_body["error"] is None
+    assert not server.TAPS_FILE.exists()
+    assert client.get("/api/taps?since=-1").get_json() == []
+
+    # Case 3: invalid calibration flags or claiming calibration on a known normal trial -> 400.
+    normal = client.post("/api/next", json={"object": "mug"}).get_json()
+    for bad_tap in (
+        {"trial_id": normal["trial_id"], "touch": {"x": 0.5, "y": 0.5}, "calibration": "yes"},
+        {"trial_id": normal["trial_id"], "touch": {"x": 0.5, "y": 0.5}, "calibration_id": 123},
+        {"trial_id": normal["trial_id"], "touch": {"x": 0.5, "y": 0.5}, "calibration": True},
+    ):
+        assert client.post("/api/tap", json=bad_tap).status_code == 400, bad_tap
+
+
+def test_tablet_page_tags_calibration_taps_and_stops_advancing_on_ignored_reply():
+    snippet = """
+const timers = [];
+setTimeout = (fn) => { timers.push(fn); return timers.length; };
+clearTimeout = () => {};
+
+let currentReply = {
+  trial_id: 12, object: null, image: null,
+  target: { x: 0.085, y: 0.122 }, angle: 0, aspect: 1.44, run_id: "r1",
+  calibration: true, corner: 0, calibration_id: "2026-12-03T15:00:00.000Z",
+};
+const postedTaps = [];
+fetch = async (url, init) => {
+  if (String(url).startsWith("/api/current")) {
+    return { ok: true, status: 200, json: async () => currentReply };
+  }
+  if (url === "/api/tap") {
+    postedTaps.push(JSON.parse(init.body));
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        ok: true, calibration: true, ignored: true, error: null, note: "server restarted",
+      }),
+    };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+
+__elements.fingerMode.checked = true;
+__elements.fingerMode.dispatch("change");
+fullscreenAsked = true;
+await poll();
+await onTouch({ clientX: 100, clientY: 100 });
+
+return { postedTaps, scheduledTimers: timers.length };
+"""
+    res = _run_tablet_page_js(snippet)
+    assert len(res["postedTaps"]) == 1
+    assert res["postedTaps"][0]["calibration"] is True
+    assert res["postedTaps"][0]["calibration_id"] == "2026-12-03T15:00:00.000Z"
+    assert res["postedTaps"][0]["corner"] == 0
+    assert res["scheduledTimers"] == 0

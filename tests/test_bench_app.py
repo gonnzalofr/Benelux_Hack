@@ -73,8 +73,14 @@ class FakeApp:
                 self.target = {"x": round(tx, 5), "y": round(ty, 5)}
                 if corner == 0:
                     self.cal_seq += 1
-                    self.active_cal_id = f"2026-12-03T15:02:{self.cal_seq:02d}.000+01:00"
+                    self.active_cal_id = f"2026-12-03T15:02:{self.cal_seq:02d}.000Z"
                     self.cal_taps[self.active_cal_id] = []
+                else:
+                    req_id = payload.get("calibration_id")
+                    if req_id is not None and req_id != self.active_cal_id:
+                        raise AppError(
+                            f"POST /api/next: HTTP 409 calibration session {req_id!r} replaced"
+                        )
                 assert self.active_cal_id is not None
                 self.cal_trials[self.trial_id] = (self.active_cal_id, corner, self.target)
                 return {
@@ -347,6 +353,51 @@ def test_calibration_through_real_flask_app_keeps_taps_csv_clean(tmp_path, monke
     assert len(cal_rows) == 8  # 4 from old_cal + 4 from cal
 
 
+def test_calibration_aborts_without_clobbering_concurrent_corner_zero_session(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("flask")
+    server_path = Path(__file__).resolve().parents[1] / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("task_b_server_concurrent_cal", server_path)
+    server_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_mod)
+    monkeypatch.setattr(server_mod, "TAPS_FILE", tmp_path / "taps.csv")
+    monkeypatch.setattr(server_mod, "CALIBRATION_FILE", tmp_path / "calibration.csv")
+
+    flask_client = server_mod.app.test_client()
+
+    def call(method: str, path: str, body: dict | None = None):
+        res = flask_client.open(path, method=method, json=body)
+        if res.status_code != 200:
+            raise AppError(f"{method} {path}: HTTP {res.status_code} {res.get_data()[:200]!r}")
+        return res.get_json()
+
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = call
+    tablet = quiet_tablet()
+    other_session: dict = {}
+
+    class InterruptingTapper:
+        def tap(self, trial_id, command):
+            client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), SIZE_PX)
+            if not other_session:
+                # A second client starts a fresh corner=0 session concurrently!
+                other_session.update(
+                    flask_client.post(
+                        "/api/next", json={"calibration": True, "corner": 0}
+                    ).get_json()
+                )
+
+    with pytest.raises(AppError, match="HTTP 409"):
+        run_calibration_via_app(client, InterruptingTapper(), nominal_frame(), timeout=1.0)
+
+    # The concurrent client's corner-0 session must remain intact on screen.
+    current = flask_client.get("/api/current").get_json()
+    assert current["calibration_id"] == other_session["calibration_id"]
+    assert current["trial_id"] == other_session["trial_id"]
+    assert current["corner"] == 0
+
+
 def test_calibration_aborts_if_viewport_changes_mid_calibration(client):
     tablet = quiet_tablet()
 
@@ -364,13 +415,16 @@ def test_calibration_aborts_if_viewport_changes_mid_calibration(client):
 
 
 def test_run_stops_immediately_when_viewport_changes_after_calibration(
-    app, client, tmp_path, capsys, monkeypatch
+    app, client, tmp_path, capsys
 ):
     import argparse
+
+    from benelux_hack.bench import DEFAULT_FRAME
 
     script = _load_run_tap_bench()
     tablet = quiet_tablet()
     tap_count = 0
+    default_before = DEFAULT_FRAME.stat().st_mtime_ns if DEFAULT_FRAME.exists() else None
 
     class ResizingAfterFirstTrialTapper:
         def tap(self, trial_id, command):
@@ -380,6 +434,7 @@ def test_run_stops_immediately_when_viewport_changes_after_calibration(
             size = (1180, 750) if tap_count == 6 else (1180, 820)
             client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), size)
 
+    frame_path = tmp_path / "tablet_frame.json"
     args = argparse.Namespace(
         tapper="sim",
         trials=3,
@@ -402,10 +457,72 @@ def test_run_stops_immediately_when_viewport_changes_after_calibration(
             None,
             frame=nominal_frame(),
             inset_px=100.0,
+            frame_path=frame_path,
         )
     # 4 calibration taps + 1 good trial + 1 resized trial -> stopped immediately (never retried).
     assert tap_count == 6
-    assert "viewport 1180x820 px" in capsys.readouterr().out
+    assert frame_path.is_file()
+    default_after = DEFAULT_FRAME.stat().st_mtime_ns if DEFAULT_FRAME.exists() else None
+    assert default_after == default_before
+    out = capsys.readouterr().out
+    assert "viewport 1180x820 px" in out
+    assert str(frame_path) in out
+
+
+def test_run_checks_viewport_on_retry_loop_when_pause_control_is_active(app, client, tmp_path):
+    import argparse
+
+    from benelux_hack.bump_pause import PauseControl
+
+    script = _load_run_tap_bench()
+    tablet = quiet_tablet()
+    now = [0.0]
+    client.clock = lambda: now[0]
+    client.sleep = lambda s: now.__setitem__(0, now[0] + s)
+    tap_count = 0
+
+    class DropThenResizeTapper:
+        def tap(self, trial_id, command):
+            nonlocal tap_count
+            tap_count += 1
+            if tap_count <= 4:
+                # 4 calibration corners at 1180x820.
+                client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), (1180, 820))
+            elif tap_count == 5:
+                # First normal trial attempt drops its touch -> forces the pause retry loop.
+                return
+            else:
+                # Retry attempt lands with a changed viewport -> must raise AppError, not retry.
+                client.post_tap(trial_id, px_to_norm(tablet.tap(command), SIZE_PX), (1180, 750))
+
+    args = argparse.Namespace(
+        tapper="sim",
+        trials=2,
+        corrector="map",
+        jump_mm=2.0,
+        max_correction_mm=15.0,
+        max_outlier_mm=25.0,
+        calibrate=True,
+        bump_at=None,
+        delay=0.0,
+        timeout=0.5,
+        tap_retries=2,
+        out=tmp_path / "trials.csv",
+    )
+    pause = PauseControl(tmp_path / ".bench_pause.json")
+    with pytest.raises(AppError, match="viewport changed since calibration"):
+        script.run(
+            args,
+            client,
+            DropThenResizeTapper(),
+            tablet,
+            frame=nominal_frame(),
+            inset_px=100.0,
+            retry_delay_s=0.0,
+            pause=pause,
+        )
+    # 4 calibration corners + 1 timed-out attempt + 1 resized retry (never uses retry 2).
+    assert tap_count == 6
 
 
 def _load_run_tap_bench():

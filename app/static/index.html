@@ -390,6 +390,7 @@
       const tappedRun = trial.run_id;  // the server run this touch belongs to
       const wasCalibration = !!trial.calibration;
       const tappedCorner = trial.corner;
+      const tappedCalId = trial.calibration_id || null;
 
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
@@ -404,19 +405,26 @@
         $("stage").appendChild(dot);
       }
 
+      const tapPayload = {
+        trial_id: tappedTrial,
+        run_id: tappedRun,  // so a tap from before a server restart is not scored wrongly
+        touch: touch,
+        touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
+        screen_px: { w: w, h: h },
+        client_time_ms: Date.now(),
+      };
+      if (wasCalibration) {
+        tapPayload.calibration = true;
+        if (tappedCalId) tapPayload.calibration_id = tappedCalId;
+        if (Number.isInteger(tappedCorner)) tapPayload.corner = tappedCorner;
+      }
+
       let reply;
       try {
         const res = await fetch("/api/tap", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            trial_id: tappedTrial,
-            run_id: tappedRun,  // so a tap from before a server restart is not scored wrongly
-            touch: touch,
-            touch_px: { x: Math.round(ev.clientX), y: Math.round(ev.clientY) },
-            screen_px: { w: w, h: h },
-            client_time_ms: Date.now(),
-          }),
+          body: JSON.stringify(tapPayload),
         });
         if (res.status === 409) {
           // The server already has a tap for this trial (e.g. the page was reloaded after
@@ -425,7 +433,7 @@
           $("status").textContent = wasCalibration
             ? calibrationCaption(tappedCorner)
             : "trial " + tappedTrial + " already has a tap";
-          nextTargetInFingerMode(wasCalibration, tappedCorner, tappedTrial, tappedRun);
+          nextTargetInFingerMode(wasCalibration, tappedCorner, tappedTrial, tappedRun, tappedCalId);
           return;
         }
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -441,18 +449,27 @@
       const calTap = wasCalibration || !!reply.calibration;
       if (calTap) {
         // No error display in calibration mode.
-        $("status").textContent = calibrationCaption(tappedCorner);
+        $("status").textContent = reply.ignored
+          ? (reply.note || calibrationCaption(tappedCorner))
+          : calibrationCaption(tappedCorner);
+        if (reply.ignored) return;
       } else {
         $("status").textContent = reply.error
           ? "error: " + (reply.error.dist * 100).toFixed(1) + "% of screen"
           : (reply.note || "tap saved (no target yet)");
       }
-      nextTargetInFingerMode(calTap, tappedCorner, tappedTrial, tappedRun);
+      nextTargetInFingerMode(calTap, tappedCorner, tappedTrial, tappedRun, tappedCalId);
     }
 
     // Finger mode: advance to the next calibration corner (0 -> 1 -> 2 -> 3 -> normal target)
     // or the next normal target shortly after a tap. Never calls /api/next when finger mode is off.
-    function nextTargetInFingerMode(wasCalibration, tappedCorner, tappedTrial, tappedRun) {
+    function nextTargetInFingerMode(
+      wasCalibration,
+      tappedCorner,
+      tappedTrial,
+      tappedRun,
+      tappedCalId = null
+    ) {
       if (!$("fingerMode").checked) return;
       if (nextTimer !== null) clearTimeout(nextTimer);
       const delay = wasCalibration ? 400 : 800;
@@ -460,8 +477,11 @@
         nextTimer = null;
         if (!$("fingerMode").checked) return;
         if (trial.trial_id !== tappedTrial || trial.run_id !== tappedRun) return;
+        if (wasCalibration && tappedCalId && trial.calibration_id !== tappedCalId) return;
         if (wasCalibration && Number.isInteger(tappedCorner) && tappedCorner >= 0 && tappedCorner < 3) {
-          await startTrial({ calibration: true, corner: tappedCorner + 1 });
+          const nextBody = { calibration: true, corner: tappedCorner + 1 };
+          if (tappedCalId) nextBody.calibration_id = tappedCalId;
+          await startTrial(nextBody);
         } else {
           await startTrial();
         }
