@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TextIO
 
 from benelux_hack import config
 
@@ -635,11 +635,31 @@ class MapCorrector:
 
 
 class TrialLog:
-    """Writes `results/trials.csv` (columns in LOG_COLUMNS), one flushed row per tap."""
+    """Writes `results/trials.csv` (columns in LOG_COLUMNS), one flushed row per tap.
 
-    def __init__(self, path: Path = DEFAULT_LOG) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = path.open("w", newline="", encoding="utf-8")
+    Reruns of the default log (`DEFAULT_LOG`) overwrite as before. Non-default paths are opened
+    with exclusive mode `'x'` so an existing trial CSV is never truncated and cannot diverge from
+    printed `live_chart.py --csv` / `bench_fit` commands; a collision raises `FileExistsError`
+    before anything is written.
+    """
+
+    def __init__(self, path: Path = DEFAULT_LOG, *, overwrite: bool | None = None) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        allow_overwrite = (
+            (target.resolve() == DEFAULT_LOG.resolve()) if overwrite is None else overwrite
+        )
+        self.path = target
+        if allow_overwrite:
+            self._file: TextIO = target.open("w", newline="", encoding="utf-8")
+        else:
+            try:
+                self._file = target.open("x", newline="", encoding="utf-8")
+            except FileExistsError:
+                raise FileExistsError(
+                    f"trial CSV already exists and will not be overwritten: {target} "
+                    "(re-run morning_setup.py --plan-data-run or pass a fresh --out path)"
+                ) from None
         self._writer = csv.writer(self._file)
         self._writer.writerow(LOG_COLUMNS)
 

@@ -1,9 +1,11 @@
-"""Check this laptop is ready for the Friday demo (Dobot / iPad / Jetson / VLM).
+"""Check this laptop is ready for the Friday demo (Dobot / iPad / cameras / Jetson / model / VLM).
 
 Read-only: nothing moves, no serial port is opened, nothing is installed.
 
-    python scripts/doctor.py           # Friday Dobot / iPad / Jetson / VLM stack
+    python scripts/doctor.py           # Friday Dobot / iPad / cameras / Jetson / model / VLM stack
     python scripts/doctor.py --so101   # also require SO-101 tools and ports
+
+Each problem prints its likely cause and the exact fix (the `.env` line, command or cable to check).
 
 FAIL means fix it before running on hardware; WARN is fine until that piece is started or plugged
 in; INFO is optional context (for example SO-101 tools on a Dobot laptop).
@@ -14,7 +16,6 @@ from __future__ import annotations
 import argparse
 import math
 import shutil
-import socket
 import sys
 from pathlib import Path
 
@@ -22,15 +23,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config, preflight  # noqa: E402
 from benelux_hack.preflight import (  # noqa: E402
     HTTP_TIMEOUT_S,
-    ProbeError,
     Reporter,
+    check_app_and_screen,
+    check_cameras_and_jetson,
     check_dobot_connection,
     check_dobot_tablet_z,
+    check_neural_weights,
     check_vlm_health,
-    resolve_app_url,
 )
-
-WENDY_AGENT_PORT = 50051
 
 
 def check_friday_packages(rep: Reporter) -> None:
@@ -42,6 +42,12 @@ def check_friday_packages(rep: Reporter) -> None:
         rep.report("OK", f"flask {flask_ver} (tablet app server)")
     else:
         rep.report("FAIL", "flask not installed: pip install flask")
+
+    numpy_ver = preflight.package_version("numpy")
+    if numpy_ver is not None:
+        rep.report("OK", f"numpy {numpy_ver} (neural corrector inference)")
+    else:
+        rep.report("WARN", "numpy not installed: pip install numpy (needed for --corrector neural)")
 
     uses_remote_dobot = bool(config.get("DOBOT_URL"))
     uses_local_dobot = bool(config.get("DOBOT_PORT")) and not uses_remote_dobot
@@ -70,45 +76,6 @@ def check_friday_packages(rep: Reporter) -> None:
         rep.report(missing_serial_level, f"pydobot not installed ({hint})")
 
 
-def check_app_server(rep: Reporter, *, timeout: float = HTTP_TIMEOUT_S) -> None:
-    """Check APP_URL / APP_PORT reachability (non-fatal if the server is not started yet)."""
-    try:
-        app_url = resolve_app_url()
-    except ValueError as error:
-        rep.report("FAIL", str(error))
-        return
-    try:
-        current = preflight.probe_http_json(f"{app_url}/api/current", timeout=timeout)
-    except ProbeError as error:
-        rep.report(
-            "WARN",
-            f"tablet app not reachable at {app_url} ({error}) — start with `python app/server.py`",
-        )
-        return
-    if "trial_id" not in current:
-        rep.report("WARN", f"tablet app at {app_url} answered /api/current without trial_id")
-        return
-    rep.report(
-        "OK",
-        f"tablet app reachable at {app_url} "
-        f"(trial_id={current.get('trial_id')}, run_id={current.get('run_id')})",
-    )
-
-
-def check_jetson(rep: Reporter) -> None:
-    host = config.get("WENDY_DEVICE")
-    if host is None:
-        rep.report("INFO", "WENDY_DEVICE not set (only needed for Jetson / WendyOS)")
-        return
-    if not shutil.which("wendy"):
-        rep.report("WARN", "wendy CLI not installed (only needed to deploy to the Jetson)")
-    try:
-        with socket.create_connection((host, WENDY_AGENT_PORT), timeout=3):
-            rep.report("OK", f"Jetson agent reachable at {host}")
-    except OSError as error:
-        rep.report("WARN", f"Jetson {host} not reachable ({error}): check its USB cable")
-
-
 def check_so101(
     rep: Reporter,
     present_ports: dict[str, str] | None,
@@ -134,15 +101,6 @@ def check_so101(
         rep.report("OK", "ffmpeg on PATH")
     else:
         rep.report(missing_tool_level, "ffmpeg not on PATH (SO-101 / camera recording only)")
-
-    av_ver = preflight.package_version("av")
-    if av_ver is not None:
-        rep.report("OK", f"PyAV {av_ver} (Jetson cameras, low latency)")
-    else:
-        rep.report(
-            "WARN" if config.get("WENDY_DEVICE") or strict else "INFO",
-            "PyAV missing: pip install av (Jetson cameras lag ~0.2 s more without)",
-        )
 
     try:
         from huggingface_hub import get_token
@@ -187,16 +145,15 @@ def run_checks(
 
     present_ports = preflight.list_serial_ports()
     if present_ports is not None:
-        listing = (
-            ", ".join(f"{dev} ({desc})" for dev, desc in sorted(present_ports.items())) or "none"
-        )
-        rep.report("INFO", f"serial ports: {listing}")
+        rep.report("INFO", f"serial ports: {preflight.format_serial_ports(present_ports)}")
 
     dobot_status = check_dobot_connection(rep, present_ports, timeout=timeout)
     check_dobot_tablet_z(rep, status=dobot_status)
-    check_app_server(rep, timeout=timeout)
+    # The app server may not be started yet, so problems here are WARN, not FAIL.
+    check_app_and_screen(rep, timeout=timeout, level="WARN")
+    check_cameras_and_jetson(rep, timeout=timeout)
+    check_neural_weights(rep)
     check_vlm_health(rep, timeout=timeout)
-    check_jetson(rep)
     check_so101(rep, present_ports, strict=strict_so101)
     return rep
 

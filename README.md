@@ -23,6 +23,8 @@ iPad, or hardware required).
 - [Proposed ideas](docs/PROPOSED_IDEAS.md): project starting points from the organisers.
 - [Crash-course resources](docs/RESOURCES.md): LeRobot, hardware and sponsor tooling.
 - [SO-101 simulation](docs/SIM.md): MuJoCo setup and the scripted pick-and-place demo.
+- [Friday morning checklist](docs/MORNING_CHECKLIST.md): timed connect-and-go playbook,
+  `scripts/morning_setup.py`, and a troubleshooting table.
 - [Setup and calibration](docs/SETUP_AND_CALIBRATION.md): the checklist to run every time the
   bench is put together, before any run.
 - [Tap bench](docs/TAP_BENCH.md): the correction loop, its simulator and the measured results.
@@ -49,7 +51,8 @@ iPad, or hardware required).
   `jetson/dobot_service/`; `vlm_grab.py` is the stdlib client for the GPU VLM service;
   `preflight.py` holds the shared read-only Friday stack checks.
 - `scripts/`: command-line tools: `doctor.py`, `demo_preflight.py` (read-only Friday demo
-  readiness check and `--rehearse` offline sim test), `dobot_check.py` (Dobot pose; moves only with
+  readiness check and `--rehearse` offline sim test), `morning_setup.py` (Friday connect-and-go
+  status, `--launch-services`, `--plan-data-run`), `dobot_check.py` (Dobot pose; moves only with
   `--yes`), `dobot_grid_test.py` (arm-only hover/draw grid test; moves only with `--yes`),
   `tablet_probe.py` (the arm finds the iPad's glass height, docs/DOBOT.md),
   `run_tap_bench.py` (tap-bench loop against the tablet app, `--tapper sim|dobot`),

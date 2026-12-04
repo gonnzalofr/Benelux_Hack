@@ -153,6 +153,36 @@ def test_trial_log_writes_plan_columns(tmp_path):
     assert rows[0]["time"] == "12.500"
 
 
+def test_trial_log_refuses_existing_non_default_csv_but_keeps_default_rerun_behavior(
+    tmp_path, monkeypatch
+):
+    from benelux_hack import bench as bench_mod
+
+    # Non-default timestamped CSV from a printed plan must fail cleanly instead of truncating or
+    # silently diverging from printed live_chart.py / bench_fit commands.
+    planned = tmp_path / "trials_affine_20261204_0910.csv"
+    with TrialLog(planned) as first:
+        first.write(1, (220.0, 0.0), (220.0, 0.0), (221.0, 0.0), at=1.0)
+    first_bytes = planned.read_bytes()
+
+    with pytest.raises(FileExistsError, match="already exists and will not be overwritten"):
+        TrialLog(planned)
+
+    assert planned.read_bytes() == first_bytes
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["trials_affine_20261204_0910.csv"]
+
+    # Reruns of the default log (DEFAULT_LOG) still overwrite as before.
+    default_log = tmp_path / "default_trials.csv"
+    monkeypatch.setattr(bench_mod, "DEFAULT_LOG", default_log)
+    with TrialLog(default_log) as run1:
+        run1.write(1, (220.0, 0.0), (220.0, 0.0), (221.0, 0.0), at=1.0)
+    with TrialLog(default_log) as run2:
+        assert run2.path == default_log
+        run2.write(2, (220.0, 0.0), (220.0, 0.0), (220.2, 0.0), at=2.0)
+    rows = list(csv.DictReader(default_log.open(encoding="utf-8")))
+    assert [r["trial_id"] for r in rows] == ["2"]
+
+
 def test_residual_map_rejects_a_memory_shorter_than_one_tap():
     with pytest.raises(ValueError, match="memory"):
         ResidualMap((0.0, 0.0), (10.0, 10.0), cells=(1, 1), memory=0.5)
