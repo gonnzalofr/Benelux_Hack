@@ -357,6 +357,38 @@ def test_second_controller_is_rejected_without_clobbering_paused_bench(tmp_path)
         assert read_status(path).state == RUNNING
 
 
+def _wait_child_ready(proc: subprocess.Popen[str], timeout_s: float = 10.0) -> None:
+    """Wait up to `timeout_s` for `proc` to print `READY`; kill and reap with diagnostics if not."""
+    assert proc.stdout is not None
+    lines: list[str] = []
+    ready = threading.Event()
+
+    def _read() -> None:
+        lines.append(proc.stdout.readline())  # type: ignore[union-attr]
+        ready.set()
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    if ready.wait(timeout_s) and lines and lines[0].strip() == "READY":
+        return
+    timed_out = not ready.is_set()
+    if proc.poll() is None:
+        proc.kill()
+    reader.join(timeout=2.0)
+    out_rest = ""
+    err_out = ""
+    try:
+        out_rest, err_out = proc.communicate(timeout=5.0)
+    except (subprocess.TimeoutExpired, ValueError):
+        proc.wait(timeout=5.0)
+    got = "".join(lines) + (out_rest or "")
+    reason = f"timed out after {timeout_s:g}s" if timed_out else f"got {got!r}"
+    raise AssertionError(
+        f"lock-holder child did not report READY ({reason}; rc={proc.returncode}, "
+        f"stderr={err_out!r})"
+    )
+
+
 def test_cross_process_lock_blocks_second_bench_and_recovers_after_crash(
     tmp_path, monkeypatch, capsys
 ):
@@ -381,8 +413,7 @@ def test_cross_process_lock_blocks_second_bench_and_recovers_after_crash(
         env=env,
     )
     try:
-        assert proc.stdout is not None
-        assert proc.stdout.readline().strip() == "READY"
+        _wait_child_ready(proc)
         assert read_status(path).state == PAUSED_SAFE
 
         # Another PauseControl in a different process is rejected without resetting PAUSED_SAFE.
@@ -405,8 +436,12 @@ def test_cross_process_lock_blocks_second_bench_and_recovers_after_crash(
         assert read_status(path).state == PAUSED_SAFE
     finally:
         # Simulate an abrupt crash: __exit__ never runs, leaving the stale PAUSED_SAFE file.
-        proc.kill()
-        proc.communicate(timeout=5)
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except ValueError:  # pipes already closed by _wait_child_ready diagnostics
+            proc.wait(timeout=5)
 
     assert read_status(path).state == PAUSED_SAFE
     with control(path) as recovered:
@@ -591,3 +626,88 @@ def test_pause_before_dobot_retry_runs_after_recovery_motion(tmp_path):
     assert stats["retries"] == 1
     assert pause.pauses == 1
     assert events == ["tap1_error", "recover", PAUSED_SAFE, "resume", "tap2_ok"]
+
+
+def test_calibration_hides_pause_until_trials_start_while_holding_lock(tmp_path, monkeypatch):
+    out = tmp_path / "trials.csv"
+    pause_file = tmp_path / ".bench_pause.json"
+    write_status(pause_file, PAUSED_SAFE, "stale file from crashed run")
+    app = FakeApp()
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = app.handle
+    script = _load_run_tap_bench()
+    seen_states: list[str] = []
+    lock_blocked_during_cal = False
+
+    class SpyTapper(script.SimTapper):
+        def tap(self, trial_id, command_mm):
+            nonlocal lock_blocked_during_cal
+            seen_states.append(read_status(pause_file).state)
+            if len(seen_states) == 1:
+                try:
+                    with PauseControl(pause_file):
+                        pass
+                except PauseLockError:
+                    lock_blocked_during_cal = True
+            super().tap(trial_id, command_mm)
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(script, "SimTapper", SpyTapper)
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--trials",
+            "2",
+            "--calibrate",
+            "--out",
+            str(out),
+            "--pause-file",
+            str(pause_file),
+        ]
+    )
+    assert rc == 0
+    assert lock_blocked_during_cal is True
+    # 4 calibration taps see IDLE (Pause unavailable, stale file cleared), then 2 trials see RUNNING
+    assert seen_states == [IDLE, IDLE, IDLE, IDLE, RUNNING, RUNNING]
+    assert read_status(pause_file).state == IDLE
+
+
+def test_rejects_pause_file_colliding_with_trial_log(tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench()
+    app = FakeApp()
+    client = AppClient("http://fake", sleep=lambda s: None)
+    client._call = app.handle
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+
+    # Explicit --pause-file equal to --out must fail without overwriting or deleting existing log.
+    same = tmp_path / "trials.csv"
+    same.write_text("keep-me\n", encoding="utf-8")
+    rc = script.main(
+        ["--tapper", "sim", "--trials", "1", "--out", str(same), "--pause-file", str(same)]
+    )
+    assert rc == 1
+    assert "cannot be the same file" in capsys.readouterr().out
+    assert same.read_text(encoding="utf-8") == "keep-me\n"
+
+    # Implicit collision: --out named .bench_pause.json in the same directory.
+    implicit = tmp_path / bump_pause.DEFAULT_NAME
+    implicit.write_text("keep-implicit\n", encoding="utf-8")
+    rc = script.main(["--tapper", "sim", "--trials", "1", "--out", str(implicit)])
+    assert rc == 1
+    assert "cannot be the same file" in capsys.readouterr().out
+    assert implicit.read_text(encoding="utf-8") == "keep-implicit\n"
+
+    # Sidecar lock collision: --out named .bench_pause.json.lock.
+    lock_collide = bump_pause.lock_path(implicit)
+    lock_collide.write_text("keep-lock\n", encoding="utf-8")
+    rc = script.main(["--tapper", "sim", "--trials", "1", "--out", str(lock_collide)])
+    assert rc == 1
+    assert "cannot be the same file" in capsys.readouterr().out
+    assert lock_collide.read_text(encoding="utf-8") == "keep-lock\n"
+
+    # With --no-pause-control, writing to .bench_pause.json is allowed.
+    rc = script.main(
+        ["--tapper", "sim", "--trials", "1", "--out", str(implicit), "--no-pause-control"]
+    )
+    assert rc == 0

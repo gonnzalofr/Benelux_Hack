@@ -770,9 +770,41 @@ const PAUSE_VIEW = {
 let pauseState = null;
 let pausePending = false;
 let pauseSeq = 0;
+let resumeUncertain = false;
+
+function showResuming(uncertain, control = true) {
+  const btn = $("pauseBtn");
+  pauseState = "resuming";
+  btn.hidden = false;
+  btn.className = uncertain ? "pause-btn unverified" : "pause-btn";
+  btn.textContent = uncertain
+    ? "RESUME UNCONFIRMED — DO NOT TOUCH — Click to Resume"
+    : "Resuming…";
+  btn.title = uncertain
+    ? "Resume did not receive a reply; the bench may still tap. Click to retry Resume."
+    : "Resuming the tap bench…";
+  btn.disabled = pausePending || !control;
+  if (!control) btn.title = "Pause and resume work only on the laptop running the chart";
+}
 
 function showPause(info) {
   const btn = $("pauseBtn");
+  if (
+    resumeUncertain &&
+    info &&
+    (info.state === "paused_safe" || info.state === "paused_unverified")
+  ) {
+    // After a Resume attempt with no reply, the server may still be writing "running".
+    // Never show SAFE TO MOVE IPAD until the server confirms running/idle/new pause request.
+    showResuming(true, Boolean(info.control));
+    return;
+  }
+  if (
+    info &&
+    (info.state === "running" || info.state === "pause_requested" || info.state === "idle")
+  ) {
+    resumeUncertain = false;
+  }
   const view = info && PAUSE_VIEW[info.state];
   pauseState = view ? info.state : null;
   btn.hidden = !view;
@@ -814,10 +846,7 @@ $("pauseBtn").addEventListener("click", async () => {
   if (action === "resume") {
     // Clear the safe banner before sending Resume so the operator never sees "SAFE TO MOVE IPAD"
     // while the bench may already be tapping again.
-    pauseState = "resuming";
-    btn.className = "pause-btn";
-    btn.textContent = "Resuming…";
-    btn.title = "Resuming the tap bench…";
+    showResuming(false);
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PAUSE_TIMEOUT_MS);
@@ -831,13 +860,17 @@ $("pauseBtn").addEventListener("click", async () => {
     });
     if (res.ok) reply = await res.json();
   } catch {
-    // The next poll shows the real state.
+    // Handled in finally: a missing Resume reply keeps a non-safe banner until confirmed.
   } finally {
     clearTimeout(timer);
     pausePending = false;
     pauseSeq += 1;
     if (reply !== null) {
+      resumeUncertain = false;
       showPause(reply);
+    } else if (action === "resume") {
+      resumeUncertain = true;
+      showResuming(true);
     } else if (pauseState) {
       btn.disabled = false;
     }

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -53,7 +54,12 @@ from benelux_hack.bench_app import (  # noqa: E402
     run_app_trial_with_retries,
 )
 from benelux_hack.bench_sim import SimTablet, nominal_frame  # noqa: E402
-from benelux_hack.bump_pause import PauseControl, PauseLockError, default_path  # noqa: E402
+from benelux_hack.bump_pause import (  # noqa: E402
+    PauseControl,
+    PauseLockError,
+    default_path,
+    lock_path,
+)
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
 from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
@@ -208,6 +214,17 @@ def check_calibration_plan(frame: TabletFrame, inset_px: float, arm) -> None:
             arm.check(*point)
 
 
+def _check_pause_log_collision(out_path: Path, pause_path: Path) -> None:
+    """Reject a pause file (or its sidecar lock) that resolves to the same file as `--out`."""
+    resolved_out = os.path.normcase(os.path.realpath(out_path))
+    resolved_pause = os.path.normcase(os.path.realpath(pause_path))
+    resolved_lock = os.path.normcase(os.path.realpath(lock_path(pause_path)))
+    if resolved_out in (resolved_pause, resolved_lock):
+        raise ValueError(
+            f"pause file {pause_path} (or its lock) cannot be the same file as --out {out_path}"
+        )
+
+
 def _run_trial_with_retries(
     client: AppClient,
     frame: TabletFrame,
@@ -289,10 +306,16 @@ def run(
     """Calibrate if asked, then run the trials; returns the error (mm) of every trial.
 
     With `pause`, a pause request from the live chart is honoured between trials and before retry
-    attempts (no motion); its file is reset when the trials start and removed when they end, also
-    on Ctrl+C or errors.
+    attempts (no motion); pause control is published once calibration finishes (if requested),
+    reset when the trials start, and removed when they end, also on Ctrl+C or errors.
     """
-    pause_cm = contextlib.nullcontext() if (pause is None or pause.active) else pause
+    if pause is not None:
+        _check_pause_log_collision(args.out, pause.path)
+    pause_cm = (
+        contextlib.nullcontext()
+        if (pause is None or pause.active)
+        else (pause.hold_lock() if args.calibrate else pause)
+    )
     with pause_cm:
         if frame is None or inset_px is None:
             frame, inset_px = frame_guess(args.tapper)  # the guess: where the tablet is meant to be
@@ -301,6 +324,8 @@ def run(
             print("Calibrated the tablet frame from 4 corner taps.")
             if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
                 print(f"Saved it to {frame.save()}")
+        if pause is not None and not pause.published:
+            pause.publish_running()
         if corrector is None:
             corrector = make_corrector(
                 args.corrector,
@@ -538,6 +563,15 @@ def main(argv: list[str] | None = None) -> int:
         print("Not moving: re-run with --yes.")
         return 2
 
+    pause_path: Path | None = None
+    if not args.no_pause_control:
+        pause_path = args.pause_file or default_path(args.out)
+        try:
+            _check_pause_log_collision(args.out, pause_path)
+        except ValueError as error:
+            print(f"Bad pause file settings: {error}")
+            return 1
+
     args.vlm = args.vlm or args.vlm_url is not None
     vlm_client: VLMGrabClient | None = None
     if args.vlm:
@@ -623,8 +657,8 @@ def main(argv: list[str] | None = None) -> int:
 
     run_stats: dict[str, int] = {}
     pause: PauseControl | None = None
-    if not args.no_pause_control:
-        pause = PauseControl(args.pause_file or default_path(args.out))
+    if pause_path is not None:
+        pause = PauseControl(pause_path)
         print(f"Pause for Bump: the live chart's button pauses between trials ({pause.path})")
     try:
         if args.tapper == "sim":
@@ -650,7 +684,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Refusing: {error}")
                 return 1
             # Acquire exclusive pause ownership before opening the arm (leaving arm stops it).
-            with pause or contextlib.nullcontext(), arm:
+            # When calibrating, defer publishing RUNNING until calibration finishes so the chart
+            # does not offer Pause while calibration taps cannot be paused.
+            pause_cm = (
+                contextlib.nullcontext()
+                if pause is None
+                else (pause.hold_lock() if args.calibrate else pause)
+            )
+            with pause_cm, arm:
                 errors = run(
                     args,
                     client,

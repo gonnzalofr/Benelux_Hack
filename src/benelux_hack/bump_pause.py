@@ -23,13 +23,14 @@ lock) and removes the pause file when it exits. Standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -232,11 +233,41 @@ class PauseControl:
         self.pauses = 0
         self._lock_fd: int | None = None
         self._lock_key: str | None = None
+        self._published = False
 
     @property
     def active(self) -> bool:
         """True while this controller holds exclusive ownership of the pause file."""
         return self._lock_fd is not None
+
+    @property
+    def published(self) -> bool:
+        """True once RUNNING has been written so the chart shows the Pause button."""
+        return self._published
+
+    def publish_running(self) -> None:
+        """Write RUNNING to the pause file so the live chart offers the Pause button."""
+        write_status(self.path, RUNNING, "tap bench started")  # replaces any stale file
+        self._published = True
+
+    @contextlib.contextmanager
+    def hold_lock(self) -> Iterator[PauseControl]:
+        """Acquire exclusive ownership without offering Pause yet (e.g. during calibration).
+
+        Any stale pause file from a crashed run is removed so the chart stays idle until
+        `publish_running()` is called when pausable trials start.
+        """
+        self._acquire_lock()
+        try:
+            self.path.unlink(missing_ok=True)
+            self._published = False
+        except BaseException:
+            self._release_lock()
+            raise
+        try:
+            yield self
+        finally:
+            self.__exit__(None, None, None)
 
     def _acquire_lock(self) -> None:
         if self._lock_fd is not None:
@@ -299,13 +330,14 @@ class PauseControl:
     def __enter__(self) -> PauseControl:
         self._acquire_lock()
         try:
-            write_status(self.path, RUNNING, "tap bench started")  # replaces any stale file
+            self.publish_running()
         except BaseException:
             self._release_lock()
             raise
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._published = False
         try:
             try:
                 self.path.unlink(missing_ok=True)

@@ -823,8 +823,11 @@ const scenario = vm.runInContext(`(async () => {
 
   const pollDuringPauseFast = pollPause();
   const getDuringPauseFast = calls.at(-1);
-  getDuringPauseFast.resolve(jsonRes({ state: "running", control: true }));
+  getDuringPauseFast.resolve(
+    jsonRes({ state: "running", control: true, message: "stale-fast-pause-poll" }),
+  );
   await pollDuringPauseFast;
+  const afterPollDuringPauseFast = { ...snap(), title: btn.title };
 
   const pollDuringPauseSlow = pollPause();
   const getDuringPauseSlow = calls.at(-1);
@@ -855,11 +858,59 @@ const scenario = vm.runInContext(`(async () => {
   const afterPrePendingResolved = snap();
   postResume2.resolve(jsonRes({ state: "running", control: true }));
   await resumeReq2;
+
+  // 9) Timed-out Resume (no reply) must NOT let a later paused_safe poll restore SAFE banner
+  //    until the server confirms running/idle/new pause request or a retry succeeds.
+  showPause({ state: "paused_safe", control: true, message: "at hover" });
+  const timedOutResume = click();
+  const postTimedOut = calls.at(-1);
+  postTimedOut.reject(new Error("AbortError"));
+  await timedOutResume;
+  const afterResumeTimeout = snap();
+
+  const pollStillPaused = pollPause();
+  calls.at(-1).resolve(
+    jsonRes({ state: "paused_safe", control: true, message: "not yet written" }),
+  );
+  await pollStillPaused;
+  const afterPausedPollPostTimeout = snap();
+
+  // A transient poll failure must not clear resumeUncertain either.
+  const pollFail = pollPause();
+  calls.at(-1).reject(new Error("network"));
+  await pollFail;
+  const pollPausedAgain = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "paused_safe", control: true, message: "still writing" }));
+  await pollPausedAgain;
+  const afterPausedPollAfterNetErr = snap();
+
+  // Once the server finally reports running, resumeUncertain clears and Pause is shown again.
+  const pollNowRunning = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "running", control: true }));
+  await pollNowRunning;
+  const afterRunningConfirmed = snap();
+
+  // Subsequent paused_safe (from a fresh pause) can show SAFE TO MOVE IPAD again.
+  const pollFreshSafe = pollPause();
+  calls.at(-1).resolve(jsonRes({ state: "paused_safe", control: true, message: "new pause" }));
+  await pollFreshSafe;
+  const afterFreshSafeAfterRecovery = snap();
+
+  // Clicking the unconfirmed button retries Resume and clears uncertainty on 200 OK.
+  const timedOutResume2 = click();
+  calls.at(-1).reject(new Error("AbortError"));
+  await timedOutResume2;
+  const retryResume = click();
+  const postRetryResume = calls.at(-1);
+  postRetryResume.resolve(jsonRes({ state: "running", control: true }));
+  await retryResume;
+  const afterRetryResume = snap();
   await flush();
 
   return {
     postResumeBody: JSON.parse(postResume.body),
     postPauseBody: JSON.parse(postPause.body),
+    postRetryResumeBody: JSON.parse(postRetryResume.body),
     duringResume,
     postCountWhilePending,
     afterPollDuringFast,
@@ -868,10 +919,17 @@ const scenario = vm.runInContext(`(async () => {
     afterFreshPoll,
     duringPause,
     postCountDuringPause,
+    afterPollDuringPauseFast,
     afterPauseSettled,
     afterStalePollsOnPause,
     afterFreshPollPause,
     afterPrePendingResolved,
+    afterResumeTimeout,
+    afterPausedPollPostTimeout,
+    afterPausedPollAfterNetErr,
+    afterRunningConfirmed,
+    afterFreshSafeAfterRecovery,
+    afterRetryResume,
   };
 })()`, ctx);
 
@@ -921,6 +979,8 @@ scenario.then((res) => {
     assert res["postPauseBody"] == {"action": "pause"}
     assert res["duringPause"]["disabled"] is True
     assert res["postCountDuringPause"] == 2
+    assert "stale-fast-pause-poll" not in res["afterPollDuringPauseFast"]["title"]
+    assert res["afterPollDuringPauseFast"]["disabled"] is True
     assert res["afterPauseSettled"]["state"] == "pause_requested"
     assert res["afterPauseSettled"]["disabled"] is False
     assert res["afterStalePollsOnPause"]["state"] == "pause_requested"
@@ -930,3 +990,26 @@ scenario.then((res) => {
     assert res["afterPrePendingResolved"]["state"] != "paused_safe"
     assert "safe" not in res["afterPrePendingResolved"]["cls"]
     assert res["afterPrePendingResolved"]["disabled"] is True
+
+    # Timed-out Resume keeps non-safe banner across paused_safe polls & transient network errors.
+    for snap in (
+        res["afterResumeTimeout"],
+        res["afterPausedPollPostTimeout"],
+        res["afterPausedPollAfterNetErr"],
+    ):
+        assert snap["state"] == "resuming"
+        assert "safe" not in snap["cls"]
+        assert "SAFE TO MOVE IPAD" not in snap["text"]
+        assert "DO NOT TOUCH" in snap["text"]
+        assert snap["disabled"] is False
+
+    # Once server reports running, Resume uncertainty clears and normal Pause/Safe cycle resumes.
+    assert res["afterRunningConfirmed"]["state"] == "running"
+    assert res["afterRunningConfirmed"]["text"] == "Pause for Bump"
+    assert res["afterFreshSafeAfterRecovery"]["state"] == "paused_safe"
+    assert "SAFE TO MOVE IPAD" in res["afterFreshSafeAfterRecovery"]["text"]
+
+    # Clicking the unconfirmed button retries Resume and restores running state on 200 OK.
+    assert res["postRetryResumeBody"] == {"action": "resume"}
+    assert res["afterRetryResume"]["state"] == "running"
+    assert res["afterRetryResume"]["text"] == "Pause for Bump"
