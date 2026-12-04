@@ -50,9 +50,11 @@ def _dot(u: Sequence[float], v: Sequence[float]) -> float:
     return sum(a * b for a, b in zip(u, v, strict=True))
 
 
-# Safety limits shared by the learning correctors (MeanOffset, Affine, Map).
+# Safety limits shared by the learning correctors (MeanOffset, Affine, Map, Neural).
 DEFAULT_MAX_CORRECTION_MM = 15.0
 DEFAULT_MAX_OUTLIER_MM = 25.0
+HARD_RAW_OUTLIER_MM = 60.0
+STEP_CONSISTENCY_MM = 4.0
 
 
 def _validate_guard_limits(max_correction_mm: float | None, max_outlier_mm: float | None) -> None:
@@ -76,6 +78,60 @@ def _clamp_correction(target: Point, command: Point, max_mm: float | None) -> Po
         return command
     scale = max_mm / length
     return (target[0] + dx * scale, target[1] + dy * scale)
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    """Result of evaluating one tap against `OutlierGate`."""
+
+    accepted: bool
+    debounced_step: bool = False
+
+
+@dataclass
+class OutlierGate:
+    """Innovation-based outlier gate with 2-tap vector debounce for large bumps.
+
+    Rejects non-finite measurements and touches farther than `hard_raw_outlier_mm` from the
+    command immediately (without updating pending state). Normal taps within `max_outlier_mm` of
+    `predicted` are accepted immediately and clear any pending candidate. When innovation exceeds
+    `max_outlier_mm` (with raw distance <= `hard_raw_outlier_mm`), the tap is treated as a
+    candidate large step: the first tap stores its 2D offset vector `touch - command` and is
+    rejected; a subsequent tap whose 2D offset vector agrees within `step_consistency_mm` confirms
+    the large step, clears pending state, and requests a covariance reset.
+    """
+
+    hard_raw_outlier_mm: float = HARD_RAW_OUTLIER_MM
+    step_consistency_mm: float = STEP_CONSISTENCY_MM
+    pending_offset: Point | None = None
+
+    def reset(self) -> None:
+        self.pending_offset = None
+
+    def evaluate(
+        self,
+        command: Point,
+        touch: Point,
+        predicted: Point,
+        *,
+        max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
+    ) -> GateDecision:
+        raw = distance(command, touch)
+        innov = distance(predicted, touch)
+        if not (math.isfinite(raw) and math.isfinite(innov)) or raw > self.hard_raw_outlier_mm:
+            return GateDecision(accepted=False, debounced_step=False)
+        if max_outlier_mm is None or innov <= max_outlier_mm:
+            self.pending_offset = None
+            return GateDecision(accepted=True, debounced_step=False)
+        off = _sub(touch, command)
+        if (
+            self.pending_offset is not None
+            and distance(off, self.pending_offset) <= self.step_consistency_mm
+        ):
+            self.pending_offset = None
+            return GateDecision(accepted=True, debounced_step=True)
+        self.pending_offset = off
+        return GateDecision(accepted=False, debounced_step=False)
 
 
 def _solve3(m: list[list[float]], r: list[float]) -> list[float]:
@@ -337,7 +393,8 @@ class AffineCorrector:
     so the next few taps re-learn quickly instead of being averaged against stale ones.
     The command is the inverse of the model: the point that lands on the target. Corrections are
     clamped to `max_correction_mm` (falling back to the target if the model is near-singular), and
-    touches farther than `max_outlier_mm` from the command are ignored as outliers.
+    stray touches are filtered by `OutlierGate` using prediction innovation with 2-tap debounce for
+    genuine large steps (capped at `HARD_RAW_OUTLIER_MM`).
     """
 
     def __init__(
@@ -365,6 +422,7 @@ class AffineCorrector:
         self.cov = self._prior_cov()
         self.taps_since_reset = 0  # 0 = just started or just bumped; the model is still settling
         self.skipped_outliers = 0
+        self._outlier_gate = OutlierGate()
 
     def _prior_cov(self) -> list[list[float]]:
         return [[self.prior if i == j else 0.0 for j in range(3)] for i in range(3)]
@@ -394,14 +452,8 @@ class AffineCorrector:
             return target
         return _clamp_correction(target, cmd, self.max_correction_mm)
 
-    def update(self, command: Point, touch: Point) -> None:
-        err = distance(command, touch)
-        if not math.isfinite(err) or (
-            self.max_outlier_mm is not None and err > self.max_outlier_mm
-        ):
-            self.skipped_outliers += 1
-            return
-        if distance(self.predict(command), touch) > self.jump_mm:
+    def _apply_update(self, command: Point, touch: Point, *, force_reset: bool = False) -> None:
+        if force_reset or distance(self.predict(command), touch) > self.jump_mm:
             self.cov = self._prior_cov()
             self.taps_since_reset = 0
         self.taps_since_reset += 1
@@ -417,6 +469,26 @@ class AffineCorrector:
             [(self.cov[i][j] - gain[i] * p_phi[j]) / self.forgetting for j in range(3)]
             for i in range(3)
         ]
+
+    def update(self, command: Point, touch: Point) -> None:
+        if not (
+            math.isfinite(command[0])
+            and math.isfinite(command[1])
+            and math.isfinite(touch[0])
+            and math.isfinite(touch[1])
+        ):
+            self.skipped_outliers += 1
+            return
+        decision = self._outlier_gate.evaluate(
+            command,
+            touch,
+            self.predict(command),
+            max_outlier_mm=self.max_outlier_mm,
+        )
+        if not decision.accepted:
+            self.skipped_outliers += 1
+            return
+        self._apply_update(command, touch, force_reset=decision.debounced_step)
 
 
 class ResidualMap:
@@ -515,6 +587,7 @@ class MapCorrector:
         self.settle_taps = settle_taps
         self.iterations = iterations
         self.skipped_outliers = 0
+        self._outlier_gate = OutlierGate()
 
     def predict(self, command: Point) -> Point:
         (bx, by), (mx, my) = self.base.predict(command), self.map.value(command)
@@ -534,22 +607,29 @@ class MapCorrector:
         return _clamp_correction(target, command, self.base.max_correction_mm)
 
     def update(self, command: Point, touch: Point) -> None:
-        limit = self.base.max_outlier_mm
-        raw_err = distance(command, touch)
-        if not math.isfinite(raw_err) or (limit is not None and raw_err > limit):
+        if not (
+            math.isfinite(command[0])
+            and math.isfinite(command[1])
+            and math.isfinite(touch[0])
+            and math.isfinite(touch[1])
+        ):
+            self.skipped_outliers += 1
+            return
+        decision = self._outlier_gate.evaluate(
+            command,
+            touch,
+            self.predict(command),
+            max_outlier_mm=self.base.max_outlier_mm,
+        )
+        if not decision.accepted:
             self.skipped_outliers += 1
             return
         adjusted = _sub(touch, self.map.value(command))
-        adj_err = distance(command, adjusted)
-        if not math.isfinite(adj_err) or (limit is not None and adj_err > limit):
-            self.skipped_outliers += 1
-            return
         leftover = _sub(touch, self.base.predict(command))  # before the affine part learns
-        before = self.base.skipped_outliers
-        self.base.update(command, adjusted)
-        if self.base.skipped_outliers > before:
+        if not all(math.isfinite(v) for v in (*adjusted, *leftover)):
             self.skipped_outliers += 1
             return
+        self.base._apply_update(command, adjusted, force_reset=decision.debounced_step)
         if self.base.taps_since_reset > self.settle_taps:
             self.map.update(command, leftover)
 

@@ -212,10 +212,10 @@ def test_map_corrector_ignores_outlier_touch():
     assert corrector.map.values == values
     assert corrector.map.weights == weights
 
-    # Boundary case: raw distance <= limit, but subtracting the residual map pushes it over limit.
-    corrector.map.values = [[-2.0, 0.0] for _ in corrector.map.values]
+    # Boundary case: raw distance <= limit, but the map's prediction puts innovation over limit.
+    corrector.map.values = [[-5.0, 0.0] for _ in corrector.map.values]
     values = [list(v) for v in corrector.map.values]
-    corrector.update((220.0, 0.0), (244.0, 0.0))  # raw 24 mm, adjusted 26 mm > 25 mm
+    corrector.update((220.0, 0.0), (244.0, 0.0))  # raw 24 mm, innovation ~26 mm > 25 mm
     assert corrector.base.taps_since_reset == taps
     assert corrector.map.values == values
     assert corrector.map.weights == weights

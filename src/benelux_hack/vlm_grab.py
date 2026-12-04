@@ -627,19 +627,62 @@ def _to_finite_float(value: Any, axis: str) -> float:
     return num
 
 
+def _validate_image_size(image_size: tuple[int, int] | None) -> tuple[float, float] | None:
+    if image_size is None:
+        return None
+    if isinstance(image_size, (str, bytes)) or not isinstance(image_size, (tuple, list)):
+        raise ValueError(
+            f"image_size must be a (width, height) pair of positive finite numbers, "
+            f"got {image_size!r}"
+        )
+    if len(image_size) != 2:
+        raise ValueError(
+            f"image_size must be a (width, height) pair of positive finite numbers, "
+            f"got {image_size!r}"
+        )
+    w_raw, h_raw = image_size
+    if (
+        isinstance(w_raw, bool)
+        or isinstance(h_raw, bool)
+        or not isinstance(w_raw, (int, float))
+        or not isinstance(h_raw, (int, float))
+    ):
+        raise ValueError(
+            f"image_size must be a (width, height) pair of positive finite numbers, "
+            f"got {image_size!r}"
+        )
+    w, h = float(w_raw), float(h_raw)
+    if not (math.isfinite(w) and math.isfinite(h) and w > 0.0 and h > 0.0):
+        raise ValueError(
+            f"image_size must be a (width, height) pair of positive finite numbers, "
+            f"got {image_size!r}"
+        )
+    return w, h
+
+
 def _normalize_coords(
-    raw_x: Any, raw_y: Any, *, allow_thousand_scale: bool = True
+    raw_x: Any,
+    raw_y: Any,
+    *,
+    allow_thousand_scale: bool = True,
+    image_size: tuple[int, int] | None = None,
 ) -> tuple[float, float]:
+    dims = _validate_image_size(image_size)
     x = _to_finite_float(raw_x, "x")
     y = _to_finite_float(raw_y, "y")
     if x < 0.0 or y < 0.0:
         raise ValueError(f"Coordinates out of range [0.0, 1.0]: ({x}, {y})")
-    if allow_thousand_scale and 1.0 < max(x, y) <= 1000.0 and x.is_integer() and y.is_integer():
-        x /= 1000.0
-        y /= 1000.0
-    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-        raise ValueError(f"Coordinates out of range [0.0, 1.0]: ({x}, {y})")
-    return x, y
+    if x <= 1.0 and y <= 1.0:
+        return x, y
+    if allow_thousand_scale:
+        if dims is not None:
+            w, h = dims
+            if x <= w and y <= h:
+                return x / w, y / h
+            raise ValueError(f"Pixel coordinates out of range [0, {w:g}] x [0, {h:g}]: ({x}, {y})")
+        if max(x, y) <= 1000.0 and x.is_integer() and y.is_integer():
+            return x / 1000.0, y / 1000.0
+    raise ValueError(f"Coordinates out of range [0.0, 1.0]: ({x}, {y})")
 
 
 def _extract_reasoning(obj: dict[str, Any]) -> str:
@@ -689,17 +732,23 @@ def _iter_json_candidates(snippet: str) -> Iterator[tuple[Any, Any, str]]:
             yield candidate
 
 
-def parse_grab_point(text: str) -> tuple[float, float, str]:
+def parse_grab_point(
+    text: str, *, image_size: tuple[int, int] | None = None
+) -> tuple[float, float, str]:
     """Parse a normalized (x, y, reasoning) grab point from raw VLM output.
 
     Supports:
     - JSON objects ``{"x": 0.42, "y": 0.61, "reasoning": "..."}`` (plain or in markdown fences)
-    - 0..1000 integer coordinates (Qwen2.5-VL convention, scaled by 1000 when integer and > 1.0)
+    - Pixel coordinates scaled by ``image_size=(width, height)`` when provided (Qwen2.5-VL outputs
+      native pixel coordinates for the image it sees rather than 0..1000)
+    - 0..1000 integer coordinates when ``image_size`` is omitted (legacy fallback)
     - 2D point arrays ``[x, y]`` or tuples ``(x, y)``
 
     Skips invalid or out-of-range candidates and raises ``ValueError`` only when no valid
-    finite coordinates in ``[0.0, 1.0]`` are found anywhere in the output.
+    finite coordinates in ``[0.0, 1.0]`` are found anywhere in the output. Raises ``ValueError``
+    immediately if ``image_size`` is invalid.
     """
+    _validate_image_size(image_size)
     if not isinstance(text, str) or not text.strip():
         raise ValueError("VLM response is empty")
 
@@ -711,7 +760,7 @@ def parse_grab_point(text: str) -> tuple[float, float, str]:
     for snippet in snippets:
         for raw_x, raw_y, reasoning in _iter_json_candidates(snippet):
             try:
-                x, y = _normalize_coords(raw_x, raw_y)
+                x, y = _normalize_coords(raw_x, raw_y, image_size=image_size)
                 return x, y, reasoning
             except ValueError as error:
                 last_error = error
@@ -719,7 +768,7 @@ def parse_grab_point(text: str) -> tuple[float, float, str]:
     for snippet in snippets:
         for match in _PAIR_RE.finditer(snippet):
             try:
-                x, y = _normalize_coords(match.group(1), match.group(2))
+                x, y = _normalize_coords(match.group(1), match.group(2), image_size=image_size)
                 return x, y, ""
             except ValueError as error:
                 last_error = error
