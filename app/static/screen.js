@@ -54,12 +54,12 @@
         + display + ", square " + r.headers.get("X-Square-Mm") + " mm"
         + (armed ? " - saved" : " - tap to go full screen and save")
         + (full ? "" : " - NOT FULL SCREEN");
-      hint.style.color = full && armed ? "#888" : "#c00";
+      hint.style.color = full && armed ? "#52525b" : "#b91c1c";
       if (pendingVersion !== null) { shownVersion = pendingVersion; shownMode = "board"; }
     } catch (e) {
       if (mode !== "board" || generation !== boardGeneration) return;
       hint.textContent = "board failed: " + e.message;
-      hint.style.color = "#c00";
+      hint.style.color = "#b91c1c";
       if (shownVersion !== pendingVersion) pendingVersion = null;
     }
     if (mode !== "board" || generation !== boardGeneration) return;
@@ -106,7 +106,8 @@
     const id = ((Math.floor((performance.now() + offset) / markers.slot_ms) % markers.n) + markers.n) % markers.n;
     if (id !== shownId) {
       drawMarker(id); shownId = id;
-      $("clockInfo").textContent = "id " + id + "  rtt " + rtt.toFixed(1) + " ms";
+      const padded = String(id).padStart(2, "0");
+      $("clockInfo").textContent = "ID " + padded + " · RTT " + rtt.toFixed(1) + " ms";
     }
     return true;
   }
@@ -171,9 +172,16 @@
     if (polling) return;
     polling = true;
     try {
-      const q = new URLSearchParams({ shown: shownVersion === null ? -1 : shownVersion,
-                                      mode: shownMode, display: displayMode(),
-                                      w: innerWidth, h: innerHeight });
+      const params = {
+        shown: shownVersion === null ? -1 : shownVersion,
+        mode: shownMode,
+        display: displayMode(),
+      };
+      if (innerWidth > 0 && innerHeight > 0) {
+        params.w = innerWidth;
+        params.h = innerHeight;
+      }
+      const q = new URLSearchParams(params);
       const r = await fetch("/api/screen?" + q, { cache: "no-store" });
       if (!r.ok) return;
       const data = await r.json();

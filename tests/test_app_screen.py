@@ -711,3 +711,98 @@ const flush = async () => {{
         "currentMode": "app",
     }
     assert res["confirmedApp"] == {"shown": 2, "mode": "app"}
+
+
+def test_post_screen_rejects_non_object_and_malformed_json_with_400(server):
+    client = server.app.test_client()
+    for raw_body, content_type in (
+        (b"[1]", "application/json"),
+        (b'"board"', "application/json"),
+        (b"123", "application/json"),
+        (b"{bad", "application/json"),
+        (b"\xff\xfe", "application/json"),
+        (b"not json", "text/plain"),
+    ):
+        reply = client.post("/api/screen", data=raw_body, content_type=content_type)
+        assert reply.status_code == 400, (raw_body, content_type)
+        assert reply.get_json()["ok"] is False
+    state = client.get("/api/screen").get_json()
+    assert state["mode"] == "app" and state["version"] == 0
+
+
+def test_get_screen_validates_shown_params_and_rejects_nonfinite_css_px(server):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "board"})
+    ok = client.get("/api/screen?shown=1&mode=board&display=fullscreen&w=1180&h=820")
+    assert ok.status_code == 200
+
+    bad_queries = (
+        "shown=2&mode=board&display=fullscreen&w=nan&h=820",
+        "shown=2&mode=board&display=fullscreen&w=1180&h=inf",
+        "shown=2&mode=board&display=fullscreen&w=-10&h=820",
+        "shown=2&mode=board&display=fullscreen&w=0&h=820",
+        "shown=2&mode=board&display=fullscreen&w=abc&h=820",
+        "shown=abc&mode=board&display=fullscreen&w=1180&h=820",
+        "shown=-2&mode=board&display=fullscreen&w=1180&h=820",
+        "shown=10000000000&mode=board&display=fullscreen&w=1180&h=820",
+        "shown=2&mode=disco&display=fullscreen&w=1180&h=820",
+        "shown=2&mode=board&display=popup&w=1180&h=820",
+    )
+    for query in bad_queries:
+        res = client.get(f"/api/screen?{query}")
+        assert res.status_code == 400, query
+        assert res.get_json()["ok"] is False
+
+    # Previous valid `shown` state must remain intact and strictly JSON-serializable.
+    shown = client.get("/api/screen").get_json()["shown"]
+    assert shown["version"] == 1
+    assert shown["mode"] == "board"
+    assert shown["css_px"] == [1180, 820]
+
+    # Omitting w/h with valid shown=-1 is still accepted.
+    init_res = client.get("/api/screen?shown=-1&mode=app&display=browser")
+    assert init_res.status_code == 200
+    assert init_res.get_json()["shown"]["css_px"] == [None, None]
+
+
+def test_get_latency_markers_initializes_once_under_concurrency(server, monkeypatch):
+    import benelux_hack.latency as latency_mod
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def slow_marker_bits(_dictionary):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        started.set()
+        release.wait(timeout=2.0)
+        return [[[0, 1], [1, 0]]]
+
+    monkeypatch.setattr(latency_mod, "marker_bits", slow_marker_bits)
+
+    replies: list[tuple[int, dict]] = []
+    replies_lock = threading.Lock()
+
+    def fetch():
+        with server.app.test_client() as c:
+            r = c.get("/api/latency_markers")
+            with replies_lock:
+                replies.append((r.status_code, r.get_json()))
+
+    t1 = threading.Thread(target=fetch)
+    t2 = threading.Thread(target=fetch)
+    t1.start()
+    assert started.wait(timeout=2.0)
+    t2.start()
+    time.sleep(0.05)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(replies) == 2
+    assert all(code == 200 for code, _ in replies)
+    assert replies[0][1] == replies[1][1]
+    assert calls == 1

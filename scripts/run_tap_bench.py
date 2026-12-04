@@ -61,6 +61,7 @@ from benelux_hack.bump_pause import (  # noqa: E402
     lock_path,
 )
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
+from benelux_hack.preflight import validate_http_url  # noqa: E402
 from benelux_hack.vlm_grab import (  # noqa: E402
     DEFAULT_TIMEOUT_S as DEFAULT_VLM_TIMEOUT_S,
 )
@@ -133,6 +134,7 @@ def frame_guess(
 def _load_neural_corrector(
     weights: Path | str,
     *,
+    centre: tuple[float, float] | None = None,
     max_correction_mm: float | None = DEFAULT_MAX_CORRECTION_MM,
     max_outlier_mm: float | None = DEFAULT_MAX_OUTLIER_MM,
 ) -> Corrector:
@@ -146,12 +148,14 @@ def _load_neural_corrector(
     if suffix == ".npz":
         return NeuralCorrector.from_npz(
             weights_path,
+            centre=centre,
             max_correction_mm=max_correction_mm,
             max_outlier_mm=max_outlier_mm,
         )
     if suffix == ".pt":
         return NeuralCorrector.from_pt(
             weights_path,
+            centre=centre,
             max_correction_mm=max_correction_mm,
             max_outlier_mm=max_outlier_mm,
         )
@@ -175,6 +179,7 @@ def make_corrector(
             raise ValueError("--weights is required when --corrector neural is used")
         return _load_neural_corrector(
             weights,
+            centre=centre,
             max_correction_mm=max_correction_mm,
             max_outlier_mm=max_outlier_mm,
         )
@@ -340,6 +345,12 @@ def run(
             if tablet is None:  # the real arm: keep the fit for the cameras (docs/CAMERAS.md)
                 saved = frame.save() if frame_path is None else frame.save(frame_path)
                 print(f"Saved it to {saved}")
+            if corrector is not None and hasattr(corrector, "centre"):
+                w, h = frame.size_px
+                calibrated_centre = frame.to_mm((w / 2, h / 2))
+                if not all(math.isfinite(v) for v in calibrated_centre):
+                    raise ValueError(f"calibrated centre must be finite, got {calibrated_centre!r}")
+                corrector.centre = (float(calibrated_centre[0]), float(calibrated_centre[1]))
         if pause is not None and not pause.published:
             pause.publish_running()
         if corrector is None:
@@ -467,7 +478,9 @@ def summarize(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tapper", choices=("sim", "dobot"), required=True)
-    parser.add_argument("--server", default=default_url(), help="app URL (env APP_URL)")
+    parser.add_argument(
+        "--server", default=None, help="app URL (env APP_URL or 127.0.0.1:APP_PORT)"
+    )
     parser.add_argument("--trials", type=int, default=40)
     parser.add_argument(
         "--corrector", choices=("map", "affine", "offset", "neural", "none"), default="map"
@@ -555,10 +568,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--yes", action="store_true", help="dobot: I checked, move the arm")
     args = parser.parse_args(argv)
+    if args.trials < 1:
+        parser.error("--trials must be >= 1")
+    if not math.isfinite(args.delay) or args.delay < 0:
+        parser.error("--delay must be a finite number >= 0")
     for flag, value in (
         ("--jump-mm", args.jump_mm),
         ("--max-correction-mm", args.max_correction_mm),
         ("--max-outlier-mm", args.max_outlier_mm),
+        ("--timeout", args.timeout),
         ("--vlm-timeout", args.vlm_timeout),
     ):
         if not math.isfinite(value) or value <= 0:
@@ -637,7 +655,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Bad neural weights: {error}")
             return 1
 
-    client = AppClient(args.server)
+    try:
+        server_url = (
+            validate_http_url("--server", args.server) if args.server is not None else default_url()
+        )
+        client = AppClient(server_url)
+    except ValueError as error:
+        print(f"Bad server URL: {error}")
+        return 1
     try:
         client.current()  # fail fast, before anything moves
     except AppError as error:
@@ -737,6 +762,7 @@ def main(argv: list[str] | None = None) -> int:
         FileExistsError,
         PauseLockError,
         TimeoutError,
+        ValueError,
         WorkspaceError,
     ) as error:
         print(f"Stopped: {error}")

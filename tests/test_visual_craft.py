@@ -1,7 +1,7 @@
 """Behavioral & visual-craft tests for offline demo web surfaces.
 
-Covers `chart/index.html`, `viz/camera_view.html`, `scripts/sim_bench_view.py`, and
-`scripts/latency_page.py` without touching PR #59 files (`app/*`).
+Covers `chart/index.html`, `viz/camera_view.html`, `scripts/sim_bench_view.py`,
+`scripts/latency_page.py`, `app/static/index.html`, and `app/static/screen.js`.
 """
 
 from __future__ import annotations
@@ -60,6 +60,10 @@ def _surface_pages() -> list[tuple[str, str]]:
         ),
         ("scripts/sim_bench_view.py", sim_view.PAGE_HTML),
         ("scripts/latency_page.py", latency_html),
+        (
+            "app/static/index.html",
+            (REPO_ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8"),
+        ),
     ]
 
 
@@ -671,3 +675,355 @@ vm.runInContext(process.env.LAT_SCRIPT, ctx);
     assert res["quietLeft"] and res["quietTop"] and res["quietRight"] and res["quietBottom"]
     assert "ID 07" in res["infoText"], f"expected zero-padded 2-digit ID 07, got {res['infoText']}"
     assert "RTT 4.2 ms" in res["infoText"], f"expected formatted RTT 4.2 ms, got {res['infoText']}"
+
+
+def test_tablet_app_visual_craft_a11y_touch_targets_and_interaction_states():
+    node = _node_or_skip()
+    html = (REPO_ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    script = _extract_script(html, "app/static/index.html")
+
+    # Typography, responsive viewport, frosted pills, white halo on touch dots, safe areas,
+    # >=44px iPad touch targets, focus-visible, reduced motion, and dark calibration HUD.
+    assert "viewport-fit=cover" in html
+    assert "system-ui" in html
+    assert "tabular-nums" in html
+    assert "backdrop-filter: blur(" in html
+    assert "safe-area-inset-" in html
+    assert "min-height: 44px" in html
+    assert ":focus-visible" in html
+    assert "prefers-reduced-motion: reduce" in html
+    assert "body.bg-calibration" in html
+    assert re.search(r"\.touch\s*\{[^}]*box-shadow:[^}]*#fff", html, re.S)
+    for selector in ("#status", "#viewport", "#calText", "#panel output", "#boardHint"):
+        assert re.search(rf"{re.escape(selector)}[^{{]*\{{[^}}]*tabular-nums", html, re.S), (
+            f"{selector} missing tabular-nums"
+        )
+
+    # Accessible landmarks, ARIA roles, dialog semantics, and explicit button types.
+    for el_id in ("status", "calText", "boardHint", "clockInfo"):
+        tag = re.search(rf'<div\b[^>]*\bid="{el_id}"[^>]*>', html)
+        assert tag, f"missing #{el_id}"
+        assert 'role="status"' in tag.group(0) and 'aria-live="polite"' in tag.group(0), (
+            f"#{el_id} missing polite live status region"
+        )
+    gear_tag = re.search(r'<button\b[^>]*\bid="gear"[^>]*>', html)
+    assert gear_tag
+    for attr in (
+        'type="button"',
+        'aria-label="Settings"',
+        'aria-expanded="false"',
+        'aria-controls="panel"',
+    ):
+        assert attr in gear_tag.group(0), f"#gear missing {attr}"
+    panel_tag = re.search(r'<div\b[^>]*\bid="panel"[^>]*>', html)
+    assert (
+        panel_tag and 'role="dialog"' in panel_tag.group(0) and "aria-label=" in panel_tag.group(0)
+    )
+    for btn_id in ("calibrateBtn", "allRandom", "apply"):
+        btn_tag = re.search(rf'<button\b[^>]*\bid="{btn_id}"[^>]*>', html)
+        assert btn_tag and 'type="button"' in btn_tag.group(0), f"#{btn_id} missing type=button"
+    # Calibration reticle has a crisp centre pip alongside crosshair and ring.
+    assert '<circle cx="0" cy="0" r="2" fill="#fff"' in html
+
+    runner = r"""
+const vm = require("vm");
+function makeEl(id, opts = {}) {
+  const attrs = {};
+  const listeners = {};
+  let _val = opts.value !== undefined ? String(opts.value) : "";
+  const el = {
+    id, hidden: !!opts.hidden, checked: !!opts.checked, disabled: false,
+    textContent: "", className: "", src: "", style: {}, children: [],
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type, ev = {}) { for (const fn of listeners[type] || []) fn({ target: el, ...ev }); },
+    replaceChildren(...kids) { this.children = kids; },
+    appendChild(kid) { this.children.push(kid); },
+    remove() {},
+  };
+  Object.defineProperty(el, "value", {
+    get() { return _val; },
+    set(v) { _val = String(v); },
+  });
+  return el;
+}
+const els = {
+  stage: makeEl("stage"),
+  photo: makeEl("photo", { hidden: true }),
+  light: makeEl("light"),
+  label: makeEl("label"),
+  target: makeEl("target", { hidden: true }),
+  calTarget: makeEl("calTarget", { hidden: true }),
+  calText: makeEl("calText", { hidden: true }),
+  status: makeEl("status"),
+  viewport: makeEl("viewport"),
+  fingerMode: makeEl("fingerMode"),
+  calibrateBtn: makeEl("calibrateBtn", { hidden: true }),
+  gear: makeEl("gear"),
+  panel: makeEl("panel", { hidden: true }),
+  setObject: makeEl("setObject"),
+  setBg: makeEl("setBg"),
+  rndLightDeg: makeEl("rndLightDeg", { checked: true }),
+  setLightDeg: makeEl("setLightDeg", { value: 315 }),
+  outLightDeg: makeEl("outLightDeg"),
+  rndLight: makeEl("rndLight", { checked: true }),
+  setLight: makeEl("setLight", { value: 60 }),
+  outLight: makeEl("outLight"),
+  rndAngle: makeEl("rndAngle", { checked: true }),
+  setAngle: makeEl("setAngle", { value: 0 }),
+  outAngle: makeEl("outAngle"),
+  allRandom: makeEl("allRandom"),
+  apply: makeEl("apply"),
+};
+const docListeners = {};
+const wakeLocks = [];
+const tapPosts = [];
+const ctx = vm.createContext({
+  window: { innerWidth: 1180, innerHeight: 820, devicePixelRatio: 2, addEventListener() {} },
+  document: {
+    body: makeEl("body"),
+    documentElement: {},
+    getElementById: (id) => els[id] || null,
+    createElement: (tag) => makeEl(tag),
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+  },
+  navigator: {
+    wakeLock: { request: async (kind) => { wakeLocks.push(kind); return {}; } },
+  },
+  location: { search: "" },
+  URLSearchParams,
+  matchMedia: () => ({ matches: false }),
+  fetch: async (url, init) => {
+    if (url === "/api/tap") {
+      tapPosts.push(JSON.parse(init.body));
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: true, error: { dx: 0, dy: 0, dist: 0 } }),
+      };
+    }
+    if (String(url).startsWith("/api/settings")) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          settings: { object: null, bg: null, light_deg: null, light: null, angle: null },
+          objects: ["mug"], backgrounds: ["plain"],
+        }),
+      };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        trial_id: 1, object: "mug", image: "/static/images/mug.svg",
+        target: { x: 0.5, y: 0.5 }, angle: 0, aspect: 1.44, run_id: "r1",
+        scene: { bg: "plain", light_deg: 315, light: 0.6 }, calibration: false,
+      }),
+    };
+  },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {}, setImmediate,
+  Number, Math, Set, Object, Array, JSON, Date, Error, Promise,
+  __els: els, __docListeners: docListeners, __wakeLocks: wakeLocks, __tapPosts: tapPosts,
+});
+vm.runInContext(process.env.APP_SCRIPT, ctx);
+new Promise((r) => setImmediate(r))
+  .then(() => vm.runInContext(`(async () => {
+    // 1) Gear opens panel and sets aria-expanded="true"; Escape closes it -> "false".
+    __els.gear.dispatch("click");
+    const openState = {
+      hidden: __els.panel.hidden,
+      expanded: __els.gear.getAttribute("aria-expanded"),
+    };
+    for (const fn of __docListeners.keydown || []) fn({ key: "Escape" });
+    const escState = {
+      hidden: __els.panel.hidden,
+      expanded: __els.gear.getAttribute("aria-expanded"),
+    };
+
+    // 2) Calibration mode closes an open panel and syncs aria-expanded="false".
+    __els.gear.dispatch("click");
+    trial = {
+      trial_id: 2, object: null, image: null, target: { x: 0.1, y: 0.1 },
+      angle: 0, aspect: 1.44, run_id: "r1", calibration: true, corner: 0, calibration_id: "c1",
+    };
+    draw();
+    const calState = {
+      hidden: __els.panel.hidden,
+      expanded: __els.gear.getAttribute("aria-expanded"),
+    };
+
+    // 3) enterFullscreen requests screen wakeLock in app mode.
+    enterFullscreen();
+    const wakeCount = __wakeLocks.length;
+
+    // 4) Non-primary multi-touch is ignored; primary touch posts /api/tap.
+    trial = {
+      trial_id: 3, object: "mug", image: "/static/images/mug.svg", target: { x: 0.5, y: 0.5 },
+      angle: 0, aspect: 1.44, run_id: "r1",
+      scene: { bg: "plain", light_deg: 315, light: 0.6 }, calibration: false,
+    };
+    draw();
+    await onTouch({ clientX: 200, clientY: 200, isPrimary: false });
+    const afterSecondary = __tapPosts.length;
+    await onTouch({ clientX: 200, clientY: 200, isPrimary: true });
+    const afterPrimary = __tapPosts.length;
+
+    return { openState, escState, calState, wakeCount, afterSecondary, afterPrimary };
+  })()`, ctx))
+  .then(
+    (res) => process.stdout.write(JSON.stringify(res)),
+    (err) => { process.stderr.write(String(err.stack || err)); process.exit(1); },
+  );
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "APP_SCRIPT": script},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    res = json.loads(proc.stdout)
+    assert res["openState"] == {"hidden": False, "expanded": "true"}
+    assert res["escState"] == {"hidden": True, "expanded": "false"}
+    assert res["calState"] == {"hidden": True, "expanded": "false"}
+    assert res["wakeCount"] == 1
+    assert res["afterSecondary"] == 0
+    assert res["afterPrimary"] == 1
+
+
+def test_screen_js_wcag_contrast_zero_padded_clock_and_valid_viewport_query():
+    node = _node_or_skip()
+    screen_js_path = REPO_ROOT / "app" / "static" / "screen.js"
+    code = screen_js_path.read_text(encoding="utf-8")
+    assert not re.search(r"https?://", code), "screen.js must not reference external URLs"
+
+    check_proc = subprocess.run(
+        [node, "--check", str(screen_js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_proc.returncode == 0, f"node --check failed for screen.js: {check_proc.stderr}"
+
+    runner = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.env.SCREEN_JS_PATH, "utf8");
+
+function runBoardAndClock(displayVal) {
+  const els = {
+    screenLayer: { hidden: true, className: "", addEventListener() {} },
+    boardView: { hidden: true },
+    clockView: { hidden: true },
+    centreView: { hidden: true },
+    boardImg: { src: "", style: {} },
+    boardHint: { textContent: "", style: {}, hidden: false },
+    clock: {
+      width: 0, height: 0, style: {},
+      getContext: () => ({ fillStyle: "", fillRect() {} }),
+    },
+    clockInfo: { textContent: "" },
+  };
+  let pollFn = null;
+  let serverState = { mode: "board", version: 1 };
+  const screenUrls = [];
+  let tick = 1000;
+  const sandbox = {
+    document: { getElementById: (id) => els[id], addEventListener() {} },
+    window: { devicePixelRatio: 2, addEventListener() {} },
+    innerWidth: 0,
+    innerHeight: 0,
+    fullscreenAsked: true,
+    displayMode: () => displayVal,
+    enterFullscreen: () => {},
+    showViewport: () => {},
+    URLSearchParams,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+    Date: { now: () => 12345 },
+    performance: { now: () => { tick += 4.2; return tick; } },
+    navigator: {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => { if (ms === 250) pollFn = fn; return 1; },
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    fetch: (url) => {
+      if (url.startsWith("/api/screen")) {
+        screenUrls.push(url);
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve(serverState),
+        });
+      }
+      if (url.startsWith("/board.png")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          headers: { get: () => "20.00" },
+          blob: () => Promise.resolve({ id: 1 }),
+        });
+      }
+      if (url.startsWith("/api/latency_markers")) {
+        const bits = Array.from({ length: 50 }, () => [[0, 1], [1, 0]]);
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ slot_ms: 100, n: 50, bits }),
+        });
+      }
+      if (url.startsWith("/time")) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ ms: 700 }),
+        });
+      }
+      throw new Error("unexpected fetch: " + url);
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+  const flush = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  };
+  return (async () => {
+    await flush();
+    const zeroViewportUrl = screenUrls[0];
+    sandbox.innerWidth = 1180;
+    sandbox.innerHeight = 820;
+    const boardColor = els.boardHint.style.color;
+    serverState = { mode: "latency", version: 2 };
+    await pollFn();
+    await flush();
+    return {
+      zeroViewportUrl,
+      boardColor,
+      clockText: els.clockInfo.textContent,
+    };
+  })();
+}
+
+Promise.all([runBoardAndClock("fullscreen"), runBoardAndClock("browser")]).then(([full, win]) => {
+  process.stdout.write(JSON.stringify({ full, win }));
+}).catch((err) => { process.stderr.write(String(err.stack || err)); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node, "-e", runner],
+        env={**os.environ, "SCREEN_JS_PATH": str(screen_js_path)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    # Zero-sized viewport omits w & h instead of sending invalid w=0&h=0.
+    assert "w=" not in res["full"]["zeroViewportUrl"]
+    assert "h=" not in res["full"]["zeroViewportUrl"]
+    # WCAG AA ink colors on white background (#52525b >= 7:1, #b91c1c >= 6.4:1).
+    assert res["full"]["boardColor"] == "#52525b"
+    assert res["win"]["boardColor"] == "#b91c1c"
+    # Zero-padded tabular clock readout matching scripts/latency_page.py.
+    assert "ID 07" in res["full"]["clockText"], res["full"]["clockText"]
+    assert "RTT 4.2 ms" in res["full"]["clockText"], res["full"]["clockText"]

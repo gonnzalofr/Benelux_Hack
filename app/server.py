@@ -39,6 +39,11 @@ BOARD_FILE = REPO_ROOT / "results" / "board.json"  # written by /board.png?save=
 # What the tablet page shows (app/API.md "Screen mode"): the tap app, the ChArUco calibration
 # board, the latency clock marker, nothing, or the centre alignment dot. Only "app" records taps.
 SCREEN_MODES = ("app", "board", "latency", "blank", "centre")
+DISPLAY_MODES = ("fullscreen", "standalone", "browser")
+DEFAULT_PORT = 5000
+MAX_JSON_BODY_BYTES = 65_536
+MAX_ID_LEN = 128
+MAX_TRIAL_ID = 1_000_000_000
 
 # Column order of results/taps.csv. Keep in sync with app/API.md.
 CSV_COLUMNS = [
@@ -113,6 +118,15 @@ from benelux_hack.board import (  # noqa: E402
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+app.config["MAX_CONTENT_LENGTH"] = MAX_JSON_BODY_BYTES
+
+
+@app.errorhandler(413)
+def payload_too_large(_error):
+    return jsonify(
+        {"ok": False, "message": f"request body exceeds {MAX_JSON_BODY_BYTES} bytes"}
+    ), 413
+
 
 # When this server started (ISO 8601). trial_id starts again at 1 after a restart, so the page and
 # the robot loop compare run_id to notice a restart even when a trial_id repeats.
@@ -171,10 +185,11 @@ settings: dict = dict.fromkeys(SETTING_NAMES)
 
 # Flask handles requests in parallel threads. `lock` serializes shared trial/tap state updates;
 # `calibration_file_lock` serializes calibration.csv file I/O/archiving independently so disk scans
-# in GET /api/calibration never block ordinary trial/tap requests. Never acquire `lock` while
-# holding `calibration_file_lock`.
+# in GET /api/calibration never block ordinary trial/tap requests; `latency_markers_lock` guards
+# one-time OpenCV marker generation. Never acquire `lock` while holding either secondary lock.
 lock = threading.Lock()
 calibration_file_lock = threading.Lock()
+latency_markers_lock = threading.Lock()
 _disk_cal_stat: tuple[Path, int, int] | None = None
 _disk_cal_ids: set[str] = set()
 
@@ -193,7 +208,7 @@ def parse_number(
     else:
         try:
             number = float(value)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             number = math.nan
     if low is not None and high is not None:
         if not low <= number <= high:
@@ -203,14 +218,117 @@ def parse_number(
     return number
 
 
+def parse_json_number(
+    name: str,
+    value: object,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    positive: bool = False,
+) -> int | float:
+    """Turn a strict JSON number (int/float, never bool or str) into a finite number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    if positive and number <= 0:
+        raise ValueError(f"{name} must be > 0")
+    if min_value is not None and number < min_value:
+        raise ValueError(f"{name} must be >= {min_value}")
+    if max_value is not None and number > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
+    return value if isinstance(value, int) else number
+
+
 def parse_json_object(label: str) -> dict:
     """Read an optional JSON object body. Empty counts as {}; malformed JSON raises ValueError."""
-    if not request.get_data(as_text=True).strip():
+    if not request.get_data().strip():
         return {}
-    raw = request.get_json(silent=True)
+    raw = request.get_json(force=True, silent=True)
     if not isinstance(raw, dict):
         raise ValueError(f"{label} body must be a JSON object")
     return raw
+
+
+def _parse_bounded_str(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > MAX_ID_LEN or "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must be a single-line string of at most {MAX_ID_LEN} characters")
+    return value
+
+
+def _parse_tap_payload(data: dict) -> dict:
+    """Validate and normalize a POST /api/tap JSON object before acquiring `lock`."""
+    raw_touch = data.get("touch")
+    if not isinstance(raw_touch, dict) or "x" not in raw_touch or "y" not in raw_touch:
+        raise ValueError("touch must be an object with numeric x and y")
+    touch = {
+        "x": parse_json_number("touch.x", raw_touch["x"], min_value=0.0, max_value=1.0),
+        "y": parse_json_number("touch.y", raw_touch["y"], min_value=0.0, max_value=1.0),
+    }
+
+    raw_tid = data.get("trial_id")
+    if raw_tid is None:
+        trial_id = 0
+    elif (
+        isinstance(raw_tid, bool)
+        or not isinstance(raw_tid, int)
+        or not 0 <= raw_tid <= MAX_TRIAL_ID
+    ):
+        raise ValueError(f"trial_id must be an integer from 0 to {MAX_TRIAL_ID}")
+    else:
+        trial_id = raw_tid
+
+    raw_run_id = _parse_bounded_str("run_id", data.get("run_id"))
+    if "calibration" in data and not isinstance(data["calibration"], bool):
+        raise ValueError("calibration must be true or false")
+    claimed_cal_id = _parse_bounded_str("calibration_id", data.get("calibration_id"))
+
+    raw_corner = data.get("corner")
+    if raw_corner is not None and (
+        isinstance(raw_corner, bool)
+        or not isinstance(raw_corner, int)
+        or not 0 <= raw_corner < CALIBRATION_CORNERS
+    ):
+        raise ValueError("corner must be an integer 0, 1, 2 or 3")
+
+    raw_touch_px = data.get("touch_px")
+    touch_px: dict[str, float | int | None] = {}
+    if raw_touch_px is not None:
+        if not isinstance(raw_touch_px, dict):
+            raise ValueError("touch_px must be an object")
+        for axis in ("x", "y"):
+            if axis in raw_touch_px and raw_touch_px[axis] is not None:
+                touch_px[axis] = parse_json_number(f"touch_px.{axis}", raw_touch_px[axis])
+
+    raw_screen_px = data.get("screen_px")
+    screen_px: dict[str, float | int | None] = {}
+    if raw_screen_px is not None:
+        if not isinstance(raw_screen_px, dict):
+            raise ValueError("screen_px must be an object")
+        for dim in ("w", "h"):
+            if dim in raw_screen_px and raw_screen_px[dim] is not None:
+                screen_px[dim] = parse_json_number(
+                    f"screen_px.{dim}", raw_screen_px[dim], positive=True
+                )
+
+    raw_client_ms = data.get("client_time_ms")
+    if raw_client_ms is not None:
+        parse_json_number("client_time_ms", raw_client_ms, min_value=0.0)
+
+    return {
+        "touch": touch,
+        "trial_id": trial_id,
+        "raw_run_id": raw_run_id,
+        "claimed_calibration": (data.get("calibration") is True) or bool(claimed_cal_id),
+        "touch_px": touch_px,
+        "screen_px": screen_px,
+    }
 
 
 def pick_scene(body: dict) -> dict:
@@ -716,35 +834,37 @@ def next_trial():
 @app.post("/api/tap")
 def tap():
     """Record one touch and return how far it was from the target."""
-    data = request.get_json(force=True)
+    try:
+        data = parse_json_object("tap")
+        parsed = _parse_tap_payload(data)
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
+    touch = parsed["touch"]
+    trial_id = parsed["trial_id"]
+    raw_run_id = parsed["raw_run_id"]
+    claimed_calibration = parsed["claimed_calibration"]
+    touch_px = parsed["touch_px"]
+    screen_px = parsed["screen_px"]
+    # Omitted run_id (e.g. SimTapper) means this server run; any other value keeps its own run_id.
+    sender_run = RUN_ID if raw_run_id is None else raw_run_id
+    note = None  # extra explanation for the reply, e.g. when the trial is unknown
+    # Single-lock check-save-mark sequence: screen mode, duplicate detection, and CSV write are
+    # atomic with respect to concurrent POST /api/screen switches and duplicate taps.
     with lock:
         mode = screen["mode"]
-    if mode != "app":
-        # A non-app screen (board, clock, blank or centre) is showing: a touch is not a trial tap.
-        message = f"screen mode is {mode!r}, not 'app': tap not recorded"
-        return jsonify({"ok": False, "ignored": True, "screen": mode, "message": message}), 423
-    touch = data["touch"]
-    trial_id = data.get("trial_id")
-    raw_run_id = data.get("run_id")
-    if "calibration" in data and not isinstance(data["calibration"], bool):
-        return jsonify({"ok": False, "message": "calibration must be true or false"}), 400
-    claimed_cal_id = data.get("calibration_id")
-    if claimed_cal_id is not None and not isinstance(claimed_cal_id, str):
-        return jsonify({"ok": False, "message": "calibration_id must be a string"}), 400
-    claimed_calibration = (data.get("calibration") is True) or bool(claimed_cal_id)
-    # Omitted run_id (e.g. SimTapper) means this server run; any other value keeps its own run_id.
-    sender_run = RUN_ID if raw_run_id is None else str(raw_run_id)
-    note = None  # extra explanation for the reply, e.g. when the trial is unknown
-    # The whole check-save-mark sequence holds the lock, so two copies of one tap can't both save.
-    with lock:
+        if mode != "app":
+            # A non-app screen (board, clock, blank or centre) is showing: not a trial tap.
+            message = f"screen mode is {mode!r}, not 'app': tap not recorded"
+            return (
+                jsonify({"ok": False, "ignored": True, "screen": mode, "message": message}),
+                423,
+            )
         if trial_id and (sender_run, trial_id) in tapped_trials:
             # Second tap for the same trial in the same run (double tap or bounce): don't save it.
             return jsonify({"ok": False, "message": f"trial {trial_id} already has a tap"}), 409
         # Score the tap against ITS OWN trial (looked up by trial_id), not the one shown now:
         # a late tap for trial 3 that arrives after trial 4 started still uses trial 3's target.
         trial = trial_history.get(trial_id) if trial_id and sender_run == RUN_ID else None
-        touch_px = data.get("touch_px") or {}
-        screen_px = data.get("screen_px") or {}
         is_calibration = bool(trial and trial.get("calibration"))
         if trial is not None and not is_calibration and claimed_calibration:
             return (
@@ -855,6 +975,16 @@ def tap():
     return jsonify(reply)
 
 
+def _parse_csv_trial_id(raw: str | None) -> int | None:
+    """Parse a trial_id cell from taps.csv, returning None for corrupted rows."""
+    if raw is None or raw == "":
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 @app.get("/api/taps")
 def taps():
     """Saved taps of trials after ?since=TRIAL_ID (default 0, so trial-0 taps need ?since=-1)."""
@@ -863,7 +993,11 @@ def taps():
         if not TAPS_FILE.exists():
             return jsonify([])
         with TAPS_FILE.open(newline="", encoding="utf-8") as f:
-            rows = [r for r in csv.DictReader(f) if int(r["trial_id"] or 0) > since]
+            rows = [
+                r
+                for r in csv.DictReader(f)
+                if (tid := _parse_csv_trial_id(r.get("trial_id"))) is not None and tid > since
+            ]
     return jsonify(rows)
 
 
@@ -912,27 +1046,72 @@ def screen_state() -> dict:
     return {**screen, "modes": list(SCREEN_MODES)}
 
 
+def _parse_optional_positive_query_float(args, key: str) -> float | None:
+    """Parse an optional query parameter as a finite float > 0 (or None when omitted)."""
+    if key not in args:
+        return None
+    raw = args.get(key, "")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{key} {raw!r} must be a finite number > 0") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} {raw!r} must be a finite number > 0")
+    return value
+
+
 @app.get("/api/screen")
 def get_screen():
     """The screen mode. The page polls this ~4x a second with what it shows now:
     ?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H (all optional)."""
     args = request.args
+    shown_update: dict | None = None
+    if "shown" in args:
+        raw_shown = args.get("shown", "")
+        try:
+            shown_version = int(raw_shown)
+        except ValueError:
+            return jsonify({"ok": False, "message": f"shown {raw_shown!r} must be an integer"}), 400
+        if not -1 <= shown_version <= MAX_TRIAL_ID:
+            return (
+                jsonify(
+                    {"ok": False, "message": f"shown must be an integer in -1..{MAX_TRIAL_ID}"}
+                ),
+                400,
+            )
+        shown_mode = args.get("mode")
+        if shown_mode is not None and shown_mode not in SCREEN_MODES:
+            msg = f"unknown shown mode {shown_mode!r}: use one of {', '.join(SCREEN_MODES)}"
+            return jsonify({"ok": False, "message": msg}), 400
+        shown_display = args.get("display")
+        if shown_display is not None and shown_display not in DISPLAY_MODES:
+            msg = f"unknown display {shown_display!r}: use one of {', '.join(DISPLAY_MODES)}"
+            return jsonify({"ok": False, "message": msg}), 400
+        try:
+            w = _parse_optional_positive_query_float(args, "w")
+            h = _parse_optional_positive_query_float(args, "h")
+        except ValueError as error:
+            return jsonify({"ok": False, "message": str(error)}), 400
+        shown_update = {
+            "version": shown_version,
+            "mode": shown_mode,
+            "display": shown_display,
+            "css_px": [w, h],
+            "at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        }
     with lock:
-        if "shown" in args:
-            screen["shown"] = {
-                "version": args.get("shown", type=int),
-                "mode": args.get("mode"),
-                "display": args.get("display"),
-                "css_px": [args.get("w", type=float), args.get("h", type=float)],
-                "at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            }
+        if shown_update is not None:
+            screen["shown"] = shown_update
         return jsonify(screen_state())
 
 
 @app.post("/api/screen")
 def set_screen():
     """Switch what the tablet shows: body {"mode": ...} for one of SCREEN_MODES."""
-    body = request.get_json(silent=True) or {}
+    try:
+        body = parse_json_object("screen")
+    except ValueError as error:
+        return jsonify({"ok": False, "message": str(error)}), 400
     mode = body.get("mode")
     if mode not in SCREEN_MODES:
         message = f"unknown screen mode {mode!r}: use one of {', '.join(SCREEN_MODES)}"
@@ -1002,18 +1181,37 @@ def laptop_time():
 def get_latency_markers():
     """The latency clock's markers (src/benelux_hack/latency.py): slot length, count, bits."""
     global latency_markers
-    if latency_markers is None:
-        from benelux_hack.latency import DICTIONARY, N_IDS, SLOT_MS, marker_bits
+    cached = latency_markers
+    if cached is None:
+        with latency_markers_lock:
+            cached = latency_markers
+            if cached is None:
+                from benelux_hack.latency import DICTIONARY, N_IDS, SLOT_MS, marker_bits
 
-        try:
-            bits = marker_bits(DICTIONARY)
-        except ImportError as error:
-            return jsonify({"ok": False, "message": f"needs OpenCV: {error}"}), 500
-        latency_markers = {"slot_ms": SLOT_MS, "n": N_IDS, "bits": bits}
-    return jsonify(latency_markers)
+                try:
+                    bits = marker_bits(DICTIONARY)
+                except (ImportError, RuntimeError, ValueError) as error:
+                    return jsonify({"ok": False, "message": f"needs OpenCV: {error}"}), 500
+                cached = {"slot_ms": SLOT_MS, "n": N_IDS, "bits": bits}
+                latency_markers = cached
+    return jsonify(cached)
+
+
+def default_port() -> int:
+    """Validated APP_PORT from env/.env (1..65535), else DEFAULT_PORT (5000)."""
+    raw = config.get("APP_PORT")
+    if raw is None:
+        return DEFAULT_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        raise SystemExit(f"APP_PORT must be a number, got {raw!r}") from None
+    if not (1 <= port <= 65535):
+        raise SystemExit(f"APP_PORT must be between 1 and 65535, got {port}")
+    return port
 
 
 if __name__ == "__main__":
-    port = int(config.get("APP_PORT") or 5000)
+    port = default_port()
     # 0.0.0.0 lets the tablet on the same Wi-Fi reach the laptop.
     app.run(host="0.0.0.0", port=port, debug=False)

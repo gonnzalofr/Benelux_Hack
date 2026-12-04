@@ -12,6 +12,7 @@ back from GET /api/taps. Standard library only (urllib + json).
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import time
@@ -27,7 +28,7 @@ from benelux_hack import config
 from benelux_hack.bench import Corrector, Point, TabletFrame, TrialLog, run_trial
 from benelux_hack.bench_sim import SimTablet
 from benelux_hack.dobot import DobotError, WorkspaceError
-from benelux_hack.preflight import open_http
+from benelux_hack.preflight import build_http_opener, open_http, validate_http_url
 from benelux_hack.vlm_grab import (
     GrabPrediction,
     VLMError,
@@ -38,6 +39,8 @@ from benelux_hack.vlm_grab import (
 
 DEFAULT_RETRY_DELAY_S = 0.5
 MAX_IMAGE_FETCH_BYTES = 10_000_000
+MAX_RESPONSE_BYTES = 4_194_304
+_MAX_ERROR_BODY_BYTES = 4096
 APP_STATIC_DIR = config.REPO_ROOT / "app" / "static"
 # All object SVGs use viewBox="0 0 1600 1000" (16:10), fitted uniformly (object-fit: contain).
 # Keep in sync with `app/server.py:PHOTO_ASPECT`.
@@ -53,16 +56,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise VLMError(f"refused HTTP {code} redirect while fetching app image")
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
-
-
 def default_url() -> str:
     """APP_URL from env or .env, else the app on this laptop (APP_PORT, default 5000).
 
     Uses 127.0.0.1 rather than localhost: on Windows, Flask binds IPv4 only so urllib trying
     IPv6 ::1 first adds ~2 s of fallback lag to every HTTP call.
     """
-    return config.get("APP_URL") or f"http://127.0.0.1:{config.get('APP_PORT') or 5000}"
+    explicit = config.get("APP_URL")
+    if explicit:
+        return validate_http_url("APP_URL", explicit)
+    raw_port = config.get("APP_PORT")
+    if raw_port is None:
+        return "http://127.0.0.1:5000"
+    try:
+        port = int(raw_port)
+    except ValueError as error:
+        raise ValueError(f"APP_PORT={raw_port!r} must be an integer between 1 and 65535") from error
+    if not (1 <= port <= 65535):
+        raise ValueError(f"APP_PORT={port} must be between 1 and 65535")
+    return f"http://127.0.0.1:{port}"
 
 
 # -- coordinates -----------------------------------------------------------------------------
@@ -195,40 +207,83 @@ class AppClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.url = (url or default_url()).rstrip("/")
-        self.http_timeout_s = http_timeout_s
-        self.poll_s = poll_s
+        if (
+            isinstance(http_timeout_s, bool)
+            or not isinstance(http_timeout_s, (int, float))
+            or not math.isfinite(http_timeout_s)
+            or http_timeout_s <= 0.0
+        ):
+            raise ValueError(
+                f"http_timeout_s must be a positive finite number, got {http_timeout_s!r}"
+            )
+        if (
+            isinstance(poll_s, bool)
+            or not isinstance(poll_s, (int, float))
+            or not math.isfinite(poll_s)
+            or poll_s < 0.0
+        ):
+            raise ValueError(f"poll_s must be a non-negative finite number, got {poll_s!r}")
+        self.url = validate_http_url("APP_URL", url) if url is not None else default_url()
+        self.http_timeout_s = float(http_timeout_s)
+        self.poll_s = float(poll_s)
         self.sleep = sleep
         self.clock = clock
 
     def _call(self, method: str, path: str, body: dict | None = None) -> Any:
-        data = None if body is None else json.dumps(body).encode()
+        data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(self.url + path, data=data, method=method)
         request.add_header("Content-Type", "application/json")
         try:
             with open_http(request, timeout=self.http_timeout_s) as reply:
-                return json.loads(reply.read())
+                raw = reply.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
-            raise AppError(f"{method} {path}: HTTP {error.code} {error.read()[:200]!r}") from error
-        except (urllib.error.URLError, TimeoutError) as error:
+            try:
+                detail = error.read(_MAX_ERROR_BODY_BYTES)
+            except (OSError, TimeoutError, http.client.HTTPException, ValueError) as read_err:
+                raise AppError(
+                    f"{method} {path}: HTTP {error.code} (error body unreadable: {read_err})"
+                ) from error
+            finally:
+                error.close()
+            raise AppError(f"{method} {path}: HTTP {error.code} {detail[:200]!r}") from error
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
             raise AppError(
                 f"cannot reach the tablet app at {self.url} ({error}). "
                 "Start it with `python app/server.py`, or set APP_URL."
             ) from error
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise AppError(f"{method} {path}: response exceeds limit of {MAX_RESPONSE_BYTES} bytes")
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise AppError(f"{method} {path}: invalid JSON response ({error})") from error
+
+    def _call_object(self, method: str, path: str, body: dict | None = None) -> dict:
+        reply = self._call(method, path, body)
+        if not isinstance(reply, dict):
+            raise AppError(f"{method} {path}: expected JSON object, got {type(reply).__name__}")
+        return reply
 
     def current(self) -> dict:
-        return self._call("GET", "/api/current")
+        return self._call_object("GET", "/api/current")
 
     def taps(self, since: int = 0) -> list[dict]:
         """Saved taps of trials after `since` (CSV rows from the server: every value a string)."""
-        return self._call("GET", f"/api/taps?since={since}")
+        reply = self._call("GET", f"/api/taps?since={since}")
+        if not isinstance(reply, list):
+            raise AppError(
+                f"GET /api/taps?since={since}: expected JSON list, got {type(reply).__name__}"
+            )
+        return reply
 
     def _taps_of(self, trial_id: int) -> list[dict]:
         return [r for r in self.taps(since=trial_id - 1) if int(r["trial_id"] or 0) == trial_id]
 
     def next_trial(self, object_name: str | None = None) -> Trial:
         """POST /api/next: the app picks (or is told) an object and shows its grab point."""
-        reply = self._call("POST", "/api/next", {"object": object_name} if object_name else {})
+        reply = self._call_object(
+            "POST", "/api/next", {"object": object_name} if object_name else {}
+        )
         target = reply.get("target")
         if not target:
             raise AppError(f"/api/next returned no target: {reply}")
@@ -266,7 +321,7 @@ class AppClient:
 
     def calibration(self, calibration_id: str = "latest") -> dict:
         """GET /api/calibration?id=<id>: corner taps of one 4-corner calibration."""
-        return self._call("GET", f"/api/calibration?{urlencode({'id': calibration_id})}")
+        return self._call_object("GET", f"/api/calibration?{urlencode({'id': calibration_id})}")
 
     def next_calibration_corner(
         self,
@@ -280,7 +335,7 @@ class AppClient:
             body["inset"] = {"x": inset[0], "y": inset[1]}
         if calibration_id is not None:
             body["calibration_id"] = calibration_id
-        reply = self._call("POST", "/api/next", body)
+        reply = self._call_object("POST", "/api/next", body)
         target = reply.get("target")
         cal_id = reply.get("calibration_id")
         if (
@@ -368,7 +423,7 @@ class AppClient:
     def post_tap(self, trial_id: int, touch: Point, screen_px: tuple[int, int]) -> dict:
         """POST /api/tap exactly as the page does (used by the simulated tapper)."""
         touch_px = norm_to_px(touch, screen_px)
-        return self._call(
+        return self._call_object(
             "POST",
             "/api/tap",
             {
@@ -399,7 +454,13 @@ class SimTapper:
 
     def tap(self, trial_id: int, command_mm: Point) -> None:
         size = self.tablet.frame.size_px
-        self.client.post_tap(trial_id, px_to_norm(self.tablet.tap(command_mm), size), size)
+        px = self.tablet.tap(command_mm)
+        w, h = size
+        eps = 1e-6
+        if not (-eps <= px[0] <= w + eps and -eps <= px[1] <= h + eps):
+            return  # missed the glass: no touch registers on the tablet (like tap_in_bounds)
+        clamped_px = (min(max(px[0], 0.0), float(w)), min(max(px[1], 0.0), float(h)))
+        self.client.post_tap(trial_id, px_to_norm(clamped_px, size), size)
 
 
 def tap_and_read(
@@ -457,12 +518,21 @@ class VLMTargetResolver:
         http_timeout_s: float = 5.0,
         require_aspect: bool = False,
     ) -> None:
+        if (
+            isinstance(http_timeout_s, bool)
+            or not isinstance(http_timeout_s, (int, float))
+            or not math.isfinite(http_timeout_s)
+            or http_timeout_s <= 0.0
+        ):
+            raise ValueError(
+                f"http_timeout_s must be a positive finite number, got {http_timeout_s!r}"
+            )
         self.vlm_client = vlm_client
         self.require_aspect = require_aspect
-        self.app_url = app_url.rstrip("/") if app_url else None
+        self.app_url = validate_http_url("app_url", app_url) if app_url else None
         self.static_dir = (static_dir or APP_STATIC_DIR).resolve()
         self.cache = cache
-        self.http_timeout_s = http_timeout_s
+        self.http_timeout_s = float(http_timeout_s)
         self._cache: dict[tuple[str, str], GrabPrediction] = {}
         self.total = 0
         self.vlm_used = 0
@@ -490,18 +560,29 @@ class VLMTargetResolver:
                 return candidate.read_bytes(), infer_mime(candidate)
 
         if self.app_url and image_ref.startswith("/") and not image_ref.startswith("//"):
-            parts = urlsplit(self.app_url)
-            if parts.scheme in ("http", "https") and parts.hostname:
-                url = self.app_url + image_ref
-                with _NO_REDIRECT_OPENER.open(url, timeout=self.http_timeout_s) as reply:
+            url = self.app_url + image_ref
+            req = urllib.request.Request(url, method="GET")
+            opener = build_http_opener(url, extra_handlers=(_NoRedirectHandler(),))
+            try:
+                with opener.open(req, timeout=self.http_timeout_s) as reply:
                     raw = reply.read(MAX_IMAGE_FETCH_BYTES + 1)
                     header_mime = (reply.headers.get("Content-Type") or "").split(";", 1)[0].strip()
-                if len(raw) > MAX_IMAGE_FETCH_BYTES:
+            except urllib.error.HTTPError as error:
+                try:
+                    detail = error.read(_MAX_ERROR_BODY_BYTES)
+                except (OSError, TimeoutError, http.client.HTTPException, ValueError) as read_err:
                     raise VLMError(
-                        f"app image {image_ref} exceeds limit of {MAX_IMAGE_FETCH_BYTES} bytes"
-                    )
-                mime = header_mime if header_mime.startswith("image/") else infer_mime(ref_path)
-                return raw, mime
+                        f"GET {image_ref}: HTTP {error.code} (error body unreadable: {read_err})"
+                    ) from error
+                finally:
+                    error.close()
+                raise VLMError(f"GET {image_ref}: HTTP {error.code} {detail[:200]!r}") from error
+            if len(raw) > MAX_IMAGE_FETCH_BYTES:
+                raise VLMError(
+                    f"app image {image_ref} exceeds limit of {MAX_IMAGE_FETCH_BYTES} bytes"
+                )
+            mime = header_mime if header_mime.startswith("image/") else infer_mime(ref_path)
+            return raw, mime
 
         raise FileNotFoundError(f"trial image not found: {image_ref}")
 
