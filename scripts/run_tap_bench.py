@@ -62,12 +62,6 @@ from benelux_hack.bump_pause import (  # noqa: E402
     default_path,
     lock_path,
 )
-from benelux_hack.camera_target import (  # noqa: E402
-    DEFAULT_CAMERA_VIEW_URL,
-    CameraTargetClient,
-    CameraTargetMiss,
-    CameraTargetResolver,
-)
 from benelux_hack.dobot import DobotError, TabletSetup, WorkspaceError  # noqa: E402
 from benelux_hack.preflight import validate_http_url  # noqa: E402
 from benelux_hack.screen import show_probe_screen, try_set_screen  # noqa: E402
@@ -78,6 +72,27 @@ from benelux_hack.vlm_grab import (  # noqa: E402
     VLMError,
     VLMGrabClient,
 )
+
+try:  # the camera target finder needs OpenCV; without it only --camera-targets is unavailable
+    from benelux_hack.camera_target import (
+        DEFAULT_CAMERA_VIEW_URL,
+        CameraTargetClient,
+        CameraTargetMiss,
+        CameraTargetResolver,
+    )
+
+    CAMERA_IMPORT_ERROR: ImportError | None = None
+except ImportError as _error:  # e.g. CI, which installs no opencv-python
+    CAMERA_IMPORT_ERROR = _error
+    DEFAULT_CAMERA_VIEW_URL = "http://127.0.0.1:8092"
+    CameraTargetClient = None
+
+    class CameraTargetMiss(RuntimeError):  # noqa: N818 (same name as the real one)
+        """Stand-in: never raised without OpenCV."""
+
+    class CameraTargetResolver:
+        """Stand-in: never created without OpenCV, so isinstance() checks are simply False."""
+
 
 DOBOT_WARNING = """\
 --tapper dobot MOVES A REAL ARM. Before adding --yes, check:
@@ -837,6 +852,9 @@ def main(argv: list[str] | None = None) -> int:
 
     vlm_resolver: VLMTargetResolver | CameraTargetResolver | None = None
     if args.camera_targets:
+        if CAMERA_IMPORT_ERROR is not None:
+            print(f"Refusing --camera-targets: OpenCV is not installed ({CAMERA_IMPORT_ERROR})")
+            return 1
         camera_url = args.camera_url or config.get("CAMERA_VIEW_URL") or DEFAULT_CAMERA_VIEW_URL
         # New pictures reach the cameras after ~0.4-0.6 s and exposure settles by ~1.6 s: look
         # from 1.5 s after the trial on (the detect delay, if any, already covers part of it).

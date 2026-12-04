@@ -10,11 +10,12 @@ import json
 import math
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
-from benelux_hack.camera_target import (
+cv2 = pytest.importorskip("cv2")  # CI installs no OpenCV: these tests then skip
+
+from benelux_hack.camera_target import (  # noqa: E402
     RING_OBJECT,
     SHAPES,
     CameraTargetClient,
@@ -30,7 +31,7 @@ from benelux_hack.camera_target import (
     svg_mm_per_unit,
     views_from_scene,
 )
-from benelux_hack.vision import look_at
+from benelux_hack.vision import look_at  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 SCREEN_MM = (227.06, 145.28)
