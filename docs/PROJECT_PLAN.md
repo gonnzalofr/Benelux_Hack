@@ -57,8 +57,9 @@ draft until run on hardware).
    [SETUP_AND_CALIBRATION.md](SETUP_AND_CALIBRATION.md) (Gonzalo on the arm, Daniel on the loop).
 2. Calibration mode in the app, spec "PROPOSED: calibration mode" in
    [app/API.md](../app/API.md) (Tuana).
-3. Overnight rendered simulation on a cloud L4 GPU, tonight only: it stops at 07:00 and writes its
-   results to a Cloud Storage bucket (Daniel).
+3. Overnight rendered simulation on cloud L4 GPU (`sim-l4`): auto-powers off at **09:00** Friday
+   (first action at **08:30** arrival: pull tonight's `best.npz` + `best_summary.json` from
+   `sim-l4` before its **09:00** power-off, with `work@vitruvian` as backup; Daniel).
 
 **Simulation honesty:** the simulator's default error (offset, rotation, scale, arm error field,
 noise) is a model we chose, so the sim numbers only show that the pipeline works. Once real trials
@@ -99,14 +100,17 @@ Tablet pixels to millimetres: tap the 4 corners once at the start and fit a simp
 
 **Goal by 16:00:** one full loop works, even if it's inaccurate.
 
-### Tomorrow (Fri, 08:30–12:30)
+### Tomorrow (Fri, 08:30–14:00; internal freeze 12:30)
 
 | Time | Everyone |
 |---|---|
-| 08:30–10:00 | Correction on: run 100+ taps, check the error goes down (C leads, A watches the arm) |
+| 08:30 | **Arrival — first action:** pull tonight's `best.npz` + `best_summary.json` from `sim-l4` before its **09:00** power-off (backup on `work@vitruvian`), then preflight & home the Dobot |
+| 08:45–10:00 | Bed probe, 40-tap calibration, correction on: check the error goes down (C leads, A watches the arm) |
 | 10:00–11:00 | "Bump test": move the tablet, check it recovers. Fix what breaks. |
-| 11:00–11:45 | D: final chart and before/after numbers, post the video (tag **northstar**, **imec NL and partners**, #beneluxroboticshackhton) |
-| 11:45–12:30 | Rehearse the 2-minute demo twice. Freeze the code. |
+| 11:00–11:45 | D: final chart and before/after numbers, record 30 s video, draft Build-in-Public post |
+| 11:45–12:30 | Rehearse the 2-minute demo twice. **12:30 internal code & demo freeze.** |
+| 12:30–13:45 | **75-minute buffer:** final rehearsal, publish Build-in-Public post (tag **northstar**, **imec NL and partners**, `#beneluxroboticshackhton`), and upload submission with post link |
+| **14:00** | **Official hard deadline:** submit project before judging starts (per organisers' kickoff slide) |
 
 ## Risks and backups
 
