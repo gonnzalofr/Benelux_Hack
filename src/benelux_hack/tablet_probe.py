@@ -23,25 +23,47 @@ import json
 import math
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from benelux_hack.bench import Point
 from benelux_hack.dobot import (
+    DEFAULT_APPROACH_DECAY_MM,
+    DEFAULT_APPROACH_MARGIN_MM,
+    DEFAULT_APPROACH_SPEED,
     DEFAULT_Z_MIN,
+    DEFAULT_Z_SPEED,
     HARD_Z_MIN_RANGE,
+    SAFE_MAX_SPEED,
     TABLET_Z_RANGE,
+    DobotError,
     Pose,
     Workspace,
     WorkspaceError,
+    descent_speed,
 )
 
 DEFAULT_MAX_TRAVEL_MM = 8.0
 MAX_TRAVEL_CAP_MM = 15.0  # no flag can make the probe travel further than this below the start
 DEFAULT_STEP_MM = 0.5
 DEFAULT_FINE_STEP_MM = 0.1
+# With an estimate of the glass height (`ProbeSettings.glass_z`) the coarse steps are bigger while
+# the stylus is clearly above it and shrink to `step_mm` as it gets close (`step_from`). No step is
+# ever bigger than MAX_FAR_STEP_MM: that is how far a wrong estimate can push the stylus into the
+# glass before the touch is seen, the same as a dead stylus may in --auto (AUTO_BELOW_HINT_MM).
+DEFAULT_FAR_STEP_MM = 2.0
+MAX_FAR_STEP_MM = 2.5
+# Speeds (mm/s) the probe asks of an arm that takes one per move (`DobotArm.per_move_speed`).
+# A step near the glass is as fast as it was before speeds were set per move: the arm then
+# accelerated at 16 mm/s^2, so a step of d mm peaked at sqrt(16 * d): 4 mm/s for 1 mm, 1.3 mm/s
+# for 0.1 mm.
+PROBE_APPROACH_SPEED = 4.0
+# Down to a height known to be clear of the glass. Capped at the old 12 mm/s: the start height
+# comes from --start-z or a level file, and a wrong one should not meet the glass at full speed.
+PROBE_Z_SPEED = min(DEFAULT_Z_SPEED, 12.0)
+_OLD_STEP_ACCELERATION = 16.0
 REFINE_FROM_MM = 1.0  # the fine pass starts this far above the coarse contact
 REFINE_SLACK_MM = 0.3  # and may go this far below it before the run aborts (not repeatable)
 DEFAULT_DWELL_S = 0.3  # wait after each step for a touch to reach the app
@@ -53,6 +75,7 @@ DEFAULT_SPAN_MM = 50.0  # half-width around an anchor: probes (ax, ay) and (ax+-
 START_GAP_MM = 5.0  # start height above the highest contact (or anchor z_above_glass)
 ANCHOR_START_GAP_MM = START_GAP_MM
 DEFAULT_PRESS_MM = 0.5  # recommended DOBOT_PRESS_MM once the contact height is probed
+PRESS_RESIDUAL_MARGIN_MM = 0.5  # and at least this much past the worst fit residual
 TILT_WARN_DEG = 1.0
 RESIDUAL_WARN_MM = 0.3
 _EPS = 1e-6
@@ -66,6 +89,7 @@ class ProbeArm(Protocol):
     """What the probe needs from an arm: `DobotArm` and `RemoteDobotArm` both have it."""
 
     def pose(self) -> Pose: ...
+    # An arm with `per_move_speed = True` also takes `speed=` (mm/s), and the probe uses it.
     def move_to(self, x: float, y: float, z: float) -> Pose: ...
 
 
@@ -100,8 +124,34 @@ class ProbeSettings:
     global_floor_z: float = GLOBAL_FLOOR_Z
     place_tolerance_mm: float = DEFAULT_PLACE_TOLERANCE_MM
     workspace: Workspace = field(default_factory=Workspace)
+    # An estimate of the glass height (mm) at the probe points, or None when it is unknown. It
+    # only makes the way down faster while clearly above it; the floor does not depend on it.
+    glass_z: float | None = None
+    margin_mm: float = DEFAULT_APPROACH_MARGIN_MM  # how far above the estimate "close" begins
+    decay_mm: float = DEFAULT_APPROACH_DECAY_MM
+    far_step_mm: float = DEFAULT_FAR_STEP_MM  # largest coarse step, far above the estimate
+    approach_speed: float = PROBE_APPROACH_SPEED
+    z_speed: float = PROBE_Z_SPEED
 
     def __post_init__(self) -> None:
+        if self.glass_z is not None and not math.isfinite(self.glass_z):
+            raise ValueError(f"glass estimate {self.glass_z} is not a finite number (mm)")
+        if not 1.0 <= self.margin_mm <= MAX_TRAVEL_CAP_MM:
+            raise ValueError(f"margin {self.margin_mm} mm must be in [1, {MAX_TRAVEL_CAP_MM:g}]")
+        if not 0.5 <= self.decay_mm <= 60.0:
+            raise ValueError(f"decay {self.decay_mm} mm must be in [0.5, 60]")
+        if not 0.0 < self.far_step_mm <= MAX_FAR_STEP_MM:
+            raise ValueError(f"far step {self.far_step_mm} mm must be in (0, {MAX_FAR_STEP_MM}]")
+        if not 0.0 < self.approach_speed <= DEFAULT_APPROACH_SPEED:
+            raise ValueError(
+                f"approach speed {self.approach_speed} mm/s must be in "
+                f"(0, {DEFAULT_APPROACH_SPEED:g}]"
+            )
+        if not self.approach_speed <= self.z_speed <= SAFE_MAX_SPEED:
+            raise ValueError(
+                f"z speed {self.z_speed} mm/s must be in [{self.approach_speed:g}, "
+                f"{SAFE_MAX_SPEED:g}]"
+            )
         if not math.isfinite(self.start_z):
             raise ValueError(f"start z {self.start_z} is not a finite number (mm)")
         if not 0.0 < self.max_travel_mm <= MAX_TRAVEL_CAP_MM:
@@ -144,6 +194,48 @@ class ProbeSettings:
     def travel_z(self) -> float:
         """Height of every sideways move."""
         return self.start_z + self.clearance_mm
+
+    def step_from(self, z: float) -> float:
+        """The coarse step (mm) to take down from height `z`.
+
+        `step_mm` when the glass height is unknown, and always within `margin_mm` of its estimate
+        and below. Higher up the step grows exponentially with the room left above that zone,
+        `step_mm * exp(room / decay_mm)`, up to `far_step_mm`, and never reaches into the zone.
+        """
+        if self.glass_z is None:
+            return self.step_mm
+        room = z - self.glass_z - self.margin_mm
+        if room <= self.step_mm:
+            return self.step_mm
+        return min(self.far_step_mm, self.step_mm * math.exp(min(room / self.decay_mm, 50.0)), room)
+
+    def start_speed(self) -> float:
+        """Speed (mm/s) for coming down to `start_z`, the height the descent starts from.
+
+        Limited by the height left above the estimated glass. With no estimate `start_z` is taken
+        at its word (the operator measured it clear of the glass) and the vertical speed is used.
+        """
+        if self.glass_z is None:
+            return self.z_speed
+        return self._limit(self.start_z)
+
+    def step_speed(self, z_from: float, z_to: float) -> float:
+        """Speed (mm/s) for one step down. Near the glass, or with no estimate: as slow as ever."""
+        step = max(z_from - z_to, 0.0)
+        slow = min(self.approach_speed, math.sqrt(_OLD_STEP_ACCELERATION * step))
+        if self.glass_z is None or step <= self.step_mm + _EPS:
+            return max(slow, 0.5)
+        return self._limit(z_to)
+
+    def _limit(self, z: float) -> float:
+        assert self.glass_z is not None
+        return descent_speed(
+            z - self.glass_z,
+            approach=self.approach_speed,
+            cruise=self.z_speed,
+            margin_mm=self.margin_mm,
+            decay_mm=self.decay_mm,
+        )
 
 
 @dataclass(frozen=True)
@@ -253,13 +345,26 @@ def check_points(points: Sequence[Point], settings: ProbeSettings) -> None:
                 ) from None
 
 
-def descent_heights(top: float, bottom: float, step: float) -> list[float]:
-    """top, top - step, ... down to `bottom` (included, as the last, possibly shorter, step)."""
+def descent_heights(
+    top: float, bottom: float, step: float, step_from: Callable[[float], float] | None = None
+) -> list[float]:
+    """top, top - step, ... down to `bottom` (included, as the last, possibly shorter, step).
+
+    With `step_from` the step taken from each height is `step_from(height)`, but never smaller
+    than `step` (`ProbeSettings.step_from`: bigger steps while far above the estimated glass).
+    """
     if not (math.isfinite(top) and math.isfinite(bottom)) or top < bottom:
         raise ValueError(f"descent range [{bottom}, {top}] is invalid")
     if not (math.isfinite(step) and step > 0):
         raise ValueError(f"descent step {step} must be a positive finite number")
     heights = [top]
+    while step_from is not None:
+        here = heights[-1]
+        down = step_from(here)
+        if not (math.isfinite(down) and down > step + _EPS) or here - down <= bottom + _EPS:
+            break  # the rest is even steps, counted from here
+        heights.append(round(here - down, 4))
+    top = heights[-1]
     k = 1
     while top - k * step > bottom + _EPS:
         # Never let 4-decimal rounding push a target below `bottom` (and thus below the floor).
@@ -276,6 +381,8 @@ class TabletProber:
     `ask` makes it manual (the paper test): before each step down the human answers Enter (step),
     "f" (fine step), "t" (touching now) or "q" (abort). `touches` may then be None (eyes only).
     `to_mm` (normalised touch -> arm mm) turns on the check that the touch is near the probe point.
+    `on_point(index, x, y)` is called before each point is probed (the tablet's calibration screen
+    shows "point k of N"); if it fails, the probe only logs a note and goes on.
     """
 
     def __init__(
@@ -287,6 +394,7 @@ class TabletProber:
         ask: Callable[[str], str] | None = None,
         log: Callable[[str], None] = print,
         sleep: Callable[[float], None] = time.sleep,
+        on_point: Callable[[int, float, float], None] | None = None,
     ) -> None:
         if touches is None and ask is None:
             raise ValueError("the automatic probe needs the tablet app as its touch sensor")
@@ -297,7 +405,9 @@ class TabletProber:
         self.ask = ask
         self.log = log
         self.sleep = sleep
+        self.on_point = on_point
         self._trial: tuple[int, str] | None = None
+        self._clear_z = settings.start_z  # the lowest height that showed no touch, last descent
         self.lifted_after_abort: bool | None = None
 
     # -- the run ----------------------------------------------------------------------------
@@ -318,21 +428,29 @@ class TabletProber:
         self.lift()
         return contacts
 
-    def probe_point(self, index: int, x: float, y: float) -> Contact:
+    def probe_point(self, index: int, x: float, y: float, resume: bool = False) -> Contact:
+        """Probe one point. `resume`: the stylus already hangs over it at `start_z` with no
+        touch (the search's last window stopped there), so it goes on down without a lift."""
         s = self.s
-        self.log(f"P{index} ({x:.1f}, {y:.1f}): over the point at z={s.travel_z:.2f}")
-        self.lift()
-        self._move(x, y, s.travel_z)
+        self._announce(index, x, y)
+        if not resume:
+            self.log(f"P{index} ({x:.1f}, {y:.1f}): over the point at z={s.travel_z:.2f}")
+            self.lift()
+            self._move(x, y, s.travel_z)
+        # Resuming, the stylus is already there, with nothing known about what is below.
+        top_speed = s.approach_speed if resume else s.start_speed()
         coarse, touch, reported = self._descend(
-            index, x, y, s.start_z, s.floor_z, s.step_mm, "coarse"
+            index, x, y, s.start_z, s.floor_z, s.step_mm, "coarse", top_speed
         )
         self._move(x, y, s.start_z)  # lift straight away
         contact_z = coarse
         if s.refine and self.ask is None:
-            top = min(coarse + REFINE_FROM_MM, s.start_z)
+            # From the last height that showed no touch, which after one of the bigger steps is
+            # more than REFINE_FROM_MM above the contact. Just above the glass: go there slowly.
+            top = min(max(coarse + REFINE_FROM_MM, self._clear_z), s.start_z)
             bottom = max(coarse - REFINE_SLACK_MM, s.floor_z)
             contact_z, touch, reported = self._descend(
-                index, x, y, top, bottom, s.fine_step_mm, "fine"
+                index, x, y, top, bottom, s.fine_step_mm, "fine", s.approach_speed
             )
             self._move(x, y, s.start_z)
         touch_mm = self._touch_mm(touch)
@@ -345,18 +463,44 @@ class TabletProber:
         if now.z < self.s.travel_z - 0.5:
             self._move(now.x, now.y, self.s.travel_z)
 
+    def _announce(self, index: int, x: float, y: float) -> None:
+        """Tell `on_point` (the tablet's calibration screen) which point comes next. Only a
+        picture: whatever goes wrong there, the probe goes on."""
+        if self.on_point is None:
+            return
+        try:
+            self.on_point(index, x, y)
+        except Exception as error:
+            self.log(f"note: calibration screen not updated for P{index} ({error})")
+
     # -- one descent ------------------------------------------------------------------------
 
     def _descend(
-        self, index: int, x: float, y: float, top: float, bottom: float, step: float, phase: str
+        self,
+        index: int,
+        x: float,
+        y: float,
+        top: float,
+        bottom: float,
+        step: float,
+        phase: str,
+        top_speed: float,
     ) -> tuple[float, Point, float]:
-        """Step down from `top` to `bottom` until contact; return (z, touch, reported z)."""
+        """Step down from `top` to `bottom` until contact; return (z, touch, reported z).
+
+        The stylus comes down to `top` at `top_speed` (mm/s), then every step has its own speed
+        (`ProbeSettings.step_speed`). Only the coarse pass takes bigger steps far above the glass.
+        """
         self._begin_trial(index)
-        heights = descent_heights(top, bottom, step)
+        grow = self.s.step_from if phase == "coarse" else None
+        heights = descent_heights(top, bottom, step, grow)
         z = heights[0]
         k = 0  # index into `heights` (automatic mode)
+        above: float | None = None  # the height the step to `z` starts from
         while True:
-            reported = self._move(x, y, z).z
+            speed = top_speed if above is None else self.s.step_speed(above, z)
+            reported = self._move(x, y, z, speed).z
+            above = z
             self.sleep(self.s.dwell_s)
             below = self.s.start_z - z
             touch = self._poll_touch(index, x, y)
@@ -369,6 +513,7 @@ class TabletProber:
                         "measure --start-z again, higher."
                     )
                 return z, touch.point, reported
+            self._clear_z = z
             if self.ask is None:
                 self.log(f"P{index} {phase} z={z:.2f} ({below:.2f} below start): no touch")
                 k += 1
@@ -462,10 +607,14 @@ class TabletProber:
 
     # -- moves ------------------------------------------------------------------------------
 
-    def _move(self, x: float, y: float, z: float) -> Pose:
+    def _move(self, x: float, y: float, z: float, speed: float | None = None) -> Pose:
+        """Checked move. `speed` (mm/s) is for the way down; without it, and for sideways moves
+        and lifts, the arm picks its own (`DobotArm`: sideways faster than vertical)."""
         if z < self.s.floor_z - _EPS:
             raise ProbeAbort(f"refusing z={z:.2f}: below the probe floor {self.s.floor_z:.2f}")
         self.s.workspace.check(x, y, z, self.s.floor_z)
+        if speed is not None and getattr(self.arm, "per_move_speed", False):
+            return self.arm.move_to(x, y, z, speed=speed)  # type: ignore[call-arg]
         return self.arm.move_to(x, y, z)
 
     def _lift_after_abort(self) -> bool:
@@ -480,6 +629,198 @@ class TabletProber:
             return False
 
 
+# -- hands-off levelling ---------------------------------------------------------------------------
+
+AUTO_START_GAP_MM = 6.0  # the centre search starts this far above the glass hint
+AUTO_BELOW_HINT_MM = 2.5  # and stops this far below it: all a dead stylus can press into the glass
+AUTO_CORNER_GAP_MM = 7.0  # corners start this far above the centre contact (room for tilt)
+AUTO_CORNER_BELOW_MM = 4.0  # and stop this far below it
+
+
+@dataclass(frozen=True)
+class Skipped:
+    """A probe point the automatic levelling left out, and why."""
+
+    index: int
+    x: float
+    y: float
+    reason: str
+
+
+def auto_settings(base: ProbeSettings, glass_hint_z: float) -> tuple[ProbeSettings, ProbeSettings]:
+    """(centre search settings, envelope covering every height the automatic run may use)."""
+    centre = replace(
+        base,
+        start_z=glass_hint_z + AUTO_START_GAP_MM,
+        max_travel_mm=AUTO_START_GAP_MM + AUTO_BELOW_HINT_MM,
+        glass_z=glass_hint_z,
+    )
+    envelope = replace(
+        centre,
+        max_travel_mm=AUTO_START_GAP_MM + AUTO_BELOW_HINT_MM + AUTO_CORNER_BELOW_MM,
+    )
+    return centre, envelope
+
+
+class AutoProber:
+    """Levelling with nobody placing the stylus: only a rough glass height (`glass_hint_z`).
+
+    The first point (the tablet centre) is searched from above the hint down to a little below it.
+    Every other point then starts above that contact. A point the arm cannot reach (workspace
+    box, joint-limit alarm) or where no touch arrives is skipped, not fatal: `recover` (the local
+    arm's `DobotArm.recover`) clears the alarm and lifts. A wrong touch still aborts the run.
+
+    `search=True` is for no height at all: `glass_hint_z + AUTO_START_GAP_MM` is then only where
+    the stylus hangs now. The centre is stepped down from there in even steps (nothing is known,
+    so nothing is faster), window after window without lifting in between, until the touch or the
+    z floor. `rewindow(envelope)` is called before each further window with the heights it may
+    use, so the local arm's own floor and lift height can follow (`probe_envelope`).
+    """
+
+    def __init__(
+        self,
+        arm: ProbeArm,
+        touches: TouchSource,
+        base: ProbeSettings,
+        glass_hint_z: float,
+        to_mm: Callable[[Point], Point] | None = None,
+        recover: Callable[[], Any] | None = None,
+        log: Callable[[str], None] = print,
+        sleep: Callable[[float], None] = time.sleep,
+        search: bool = False,
+        rewindow: Callable[[ProbeSettings], None] | None = None,
+        on_point: Callable[[int, float, float], None] | None = None,
+    ) -> None:
+        self.arm = arm
+        self.touches = touches
+        self.base = base
+        self.search = search
+        self.rewindow = rewindow
+        self.on_point = on_point  # passed on to every TabletProber (see there)
+        self.centre_settings, self.envelope = auto_settings(base, glass_hint_z)
+        if search:
+            self.centre_settings = replace(self.centre_settings, glass_z=None)
+        self.settings = self.centre_settings  # the settings of the pass that ran last
+        self.glass_hint_z = glass_hint_z
+        self.to_mm = to_mm
+        self.recover = recover
+        self.log = log
+        self.sleep = sleep
+        self.skipped: list[Skipped] = []
+        self.lifted_after_abort: bool | None = None
+
+    def _prober(self, settings: ProbeSettings) -> TabletProber:
+        self.settings = settings
+        return TabletProber(
+            self.arm,
+            self.touches,
+            settings,
+            to_mm=self.to_mm,
+            log=self.log,
+            sleep=self.sleep,
+            on_point=self.on_point,
+        )
+
+    def probe_all(self, points: Sequence[Point]) -> list[Contact]:
+        if not points:
+            raise WorkspaceError("no probe points")
+        self.skipped = []
+        self.lifted_after_abort = None
+        check_points(points[:1], self.centre_settings)
+        contacts = [self._find_centre(*points[0])]
+        # The centre contact is the estimate of the glass height for the corners.
+        corner_settings = replace(
+            self.centre_settings,
+            start_z=contacts[0].z + AUTO_CORNER_GAP_MM,
+            max_travel_mm=AUTO_CORNER_GAP_MM + AUTO_CORNER_BELOW_MM,
+            glass_z=contacts[0].z,
+        )
+        rest = self._prober(corner_settings)
+        try:
+            for index, (x, y) in enumerate(points[1:], start=2):
+                reason = self._probe_or_skip(rest, index, x, y, contacts)
+                if reason is not None:
+                    self.log(f"P{index} ({x:.1f}, {y:.1f}): SKIPPED: {reason}")
+                    self.skipped.append(Skipped(index, x, y, reason))
+            rest.lift()
+        except Exception:
+            self.lifted_after_abort = rest._lift_after_abort()
+            raise
+        return contacts
+
+    def _find_centre(self, x: float, y: float) -> Contact:
+        """Probe the first point; in a search, window after window with no lift in between."""
+        searched_from = self.centre_settings.start_z
+        resume = False
+        while True:
+            prober = self._prober(self.centre_settings)
+            try:
+                return prober.probe_point(1, x, y, resume=resume)
+            except ProbeAbort as error:
+                no_touch = "no touch down" in str(error)
+                if no_touch and self.search and self._next_window(x, y):
+                    resume = True
+                    continue
+                self.lifted_after_abort = prober._lift_after_abort()
+                if not no_touch:
+                    raise
+                if self.search:
+                    raise ProbeAbort(
+                        f"{error} SEARCH: no touch from z={searched_from:.2f} down to "
+                        f"z={prober.s.floor_z:.2f}, as low as the z floor (DOBOT_Z_MIN / --floor) "
+                        "and the arm's workspace allow. Is the stylus over the tablet, charged "
+                        "and paired?"
+                    ) from error
+                raise ProbeAbort(
+                    f"{error} AUTO: the glass was expected near z={self.glass_hint_z:.2f}. Is the "
+                    "stylus charged and paired (an Apple Pencil with an empty battery makes no "
+                    "touch)? If it moved in its holder, pass a new --glass-hint."
+                ) from error
+            except Exception:
+                self.lifted_after_abort = prober._lift_after_abort()
+                raise
+
+    def _next_window(self, x: float, y: float) -> bool:
+        """Search: put the next window right below the last one. False when there is no room."""
+        hint = self.centre_settings.floor_z - AUTO_START_GAP_MM  # it starts where that one ended
+        try:
+            centre, envelope = auto_settings(self.base, hint)
+            centre = replace(centre, glass_z=None)
+            if centre.floor_z >= centre.start_z - _EPS:
+                return False
+            check_points([(x, y)], centre)
+            if self.rewindow is not None:
+                self.rewindow(envelope)
+        except (ValueError, WorkspaceError):
+            return False  # at the z floor, or the arm's own limits do not allow it
+        self.centre_settings, self.envelope, self.glass_hint_z = centre, envelope, hint
+        self.log(f"Search: no touch yet, going on down from z={centre.start_z:.2f}")
+        return True
+
+    def _probe_or_skip(
+        self, rest: TabletProber, index: int, x: float, y: float, contacts: list[Contact]
+    ) -> str | None:
+        """Probe one more point; return None, or why it was left out (the stylus is lifted)."""
+        try:
+            check_points([(x, y)], rest.s)
+        except WorkspaceError as error:
+            return f"outside the arm's workspace ({error})"
+        try:
+            contacts.append(rest.probe_point(index, x, y))
+            return None
+        except ProbeAbort as error:
+            if "no touch down" not in str(error):
+                raise
+            rest.lift()
+            return "no touch within the travel"
+        except DobotError as error:
+            if self.recover is None:
+                raise
+            self.recover()  # clears the alarm and lifts; raises if the arm cannot be trusted
+            rest.lift()
+            return f"the arm could not reach it ({error})"
+
+
 # -- the tablet app as the touch sensor ----------------------------------------------------------
 
 
@@ -490,6 +831,10 @@ class AppTouches:
     touch for that trial) so an early tap on the new trial is never swallowed into the baseline.
     poll() reads GET /api/taps?since=<trial before this one>, so a late touch for the previous
     trial shows up too (and aborts the probe), and returns only rows it has not seen before.
+
+    The trial is only bookkeeping here. scripts/tablet_probe.py puts the tablet on the "probe"
+    screen (app/API.md), which records touches like the app but keeps showing one static screen,
+    so nothing on the tablet changes when a pass starts a new trial.
     """
 
     def __init__(self, client: Any) -> None:
@@ -669,6 +1014,10 @@ def recommended_env(
     mm) when the tap z, DOBOT_TABLET_Z - DOBOT_PRESS_MM, would sit below it: the driver refuses a
     tap below its workspace floor. Raises ValueError if that needs a floor below the hard -140 mm.
     """
+    # The plane is a fit: where the glass sits below it (the centre was 0.95 mm below on the
+    # bench) a press of 0.5 mm stops short of the glass. Press at least the worst residual deeper.
+    worst = max((abs(r) for r in result.residuals if math.isfinite(r)), default=0.0)
+    press_mm = max(press_mm, math.ceil((worst + PRESS_RESIDUAL_MARGIN_MM) * 10.0) / 10.0)
     values = {"DOBOT_TABLET_Z": result.tablet_z, "DOBOT_PRESS_MM": press_mm}
     tap_z = result.tablet_z - press_mm
     z_min = workspace_z_min
@@ -692,7 +1041,10 @@ def env_lines(
 ) -> list[str]:
     """The .env lines for `recommended_env` (raises ValueError the same way)."""
     values = recommended_env(result, press_mm, workspace_z_min)
-    lines = [f"DOBOT_TABLET_Z={values['DOBOT_TABLET_Z']:.2f}", f"DOBOT_PRESS_MM={press_mm:g}"]
+    lines = [
+        f"DOBOT_TABLET_Z={values['DOBOT_TABLET_Z']:.2f}",
+        f"DOBOT_PRESS_MM={values['DOBOT_PRESS_MM']:g}",
+    ]
     if "DOBOT_Z_MIN" in values:
         lines.append(f"DOBOT_Z_MIN={values['DOBOT_Z_MIN']:g}")
     return lines
