@@ -62,10 +62,19 @@ and shadow. Hovering the chart shows each tap's object too.
   target (`error_mm`). The improvement is `1 - mean(error_mm) / mean(|touch - command|)` over those
   20 taps (shown from the 5th tap on), so it is what the correction is worth right now. A log
   without the `command_*` and `touch_*` columns shows "–" for both.
-- Bump threshold: a tap more than 2 mm above the rolling mean marks a bump. The 2 mm was tuned on
-  the simulator; check it after the first real run (real touch noise may be larger) and change it
-  with `?bump=<mm>`, e.g. `http://127.0.0.1:8050/?bump=3`. Use `?gap=<n>` (default 10, clamped
-  1..100) to adjust the minimum number of taps before the first bump mark and between two marks.
+- Bump threshold & active pills: a tap more than 2 mm above the rolling mean marks a bump. The
+  2 mm was tuned on the simulator; check it after the first real run (real touch noise may be
+  larger) and change it with `?bump=<mm>`, e.g. `http://127.0.0.1:8050/?bump=3`. Use `?gap=<n>`
+  (default 10, clamped 1..100) to adjust the minimum number of taps before the first bump mark and
+  between two marks. The chart legend always shows a `Bump ≥ <mm> mm` pill with the active
+  threshold so operators and judges can see it without checking the URL bar.
+- Optional Y-axis outlier cap (`?ymax=<mm>`): pass a positive finite cap such as
+  `http://127.0.0.1:8050/?bump=2&ymax=10` so a single stray 40 mm spike cannot squash the sub-mm
+  curve into the bottom pixels. When active, the legend shows a `Y cap ≤ <mm> mm` pill and taps
+  above the cap sit on the top edge of the plot as amber upward triangles; hovering any clipped tap
+  still shows its true unclipped `error_mm` (for example `42.10 mm (above 10 mm cap)`) and true
+  rolling mean. Omitting `?ymax=` (or passing an invalid/non-positive value) keeps the default
+  auto-scaling unchanged.
 
 ## Publish to Hugging Face (build in public)
 

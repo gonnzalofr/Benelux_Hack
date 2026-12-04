@@ -1,7 +1,8 @@
 # Friday demo script (Fri 4 Dec)
 
-Three parts: the morning bringup runbook (08:30–12:30), the 2-minute live demo for the judges,
-and the Build-in-Public posts. The setup details behind each step are in
+Three parts: the Friday bringup runbook (08:30–14:00; internal code & demo freeze at 12:30,
+official submission & judging start at 14:00), the 2-minute live demo for the judges, and the
+Build-in-Public posts. The setup details behind each step are in
 [SETUP_AND_CALIBRATION.md](SETUP_AND_CALIBRATION.md), [DOBOT.md](DOBOT.md) and
 [LIVE_CHART.md](LIVE_CHART.md).
 
@@ -12,22 +13,28 @@ from an error model we chose ([REVIEW_OF_APPROACH.md](REVIEW_OF_APPROACH.md)).
 Everything below is on `main`: run `git pull` before 08:30. `NeuralCorrector` (PR #52) is a
 simulation ablation; skip it in the pitch unless overnight GPU training produced a real benchmark.
 
-## Bringup runbook, 08:30–12:30
+## Bringup runbook, 08:30–14:00 (internal freeze 12:30)
 
 PowerShell in the repo folder with the venv active. A hand stays near the **power switch at the
 back of the Dobot's base** whenever a command has `--yes`. Ctrl+C halts and lifts the stylus.
 
 | Time | Step | Done when |
 |---|---|---|
-| 08:30 | 1. Preflight, homing, app, chart | Preflight passes, iPad in kiosk, chart open |
-| 08:45 | 2. Centre anchor and 5-point bed levelling | `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` in `.env`, one good tap |
+| 08:30 | 1. Pull `sim-l4` weights (before **09:00** power-off), preflight, homing, app, chart | `best.npz` + `best_summary.json` saved locally (or from `work@vitruvian` backup), preflight passes, iPad in kiosk, chart open |
+| 08:45 | 2. Centre anchor and 5-point bed levelling | `DOBOT_TABLET_Z`, `DOBOT_PRESS_MM` and safe full-area `DOBOT_Z_MIN` in `.env`, one good tap |
 | 09:30 | 3. 40-tap calibration run and noise fit | Noise σ and the bump threshold `J` written down |
 | 10:00 | 4. Live bump test, twice | Rolling mean back under 1 mm after a bump, both times |
 | 10:45 | 5. Optional: VLM and Jetson cameras | Only if steps 1–4 are solid |
-| 11:15 | 6. Publish, video, post | Dataset on the Hub, post live, link in the submission |
-| 11:45 | 7. Rehearse the 2-minute demo twice, freeze the code | Two clean rehearsals |
+| 11:15 | 6. Publish, video, draft post | Dataset on the Hub, 30 s video recorded, Build-in-Public draft ready |
+| 11:45–12:30 | 7. Rehearse twice & **12:30 internal code & demo freeze** | Two clean rehearsals; no more code merges after 12:30 |
+| 12:30–13:45 | 8. **75-minute buffer:** final rehearsal, Build-in-Public post, submission upload | Post live (`northstar`, `imec NL and partners`, `#beneluxroboticshackhton`), submission uploaded with post link |
+| **14:00** | **Official hard deadline:** submit project before judging starts (per organisers' kickoff slide) | Submission locked, bench pre-warmed |
 
-### 1. Preflight, homing, app, chart (08:30)
+### 1. Pull `sim-l4` weights, preflight, homing, app, chart (08:30)
+
+**First action at 08:30 arrival (before `sim-l4` powers off at 09:00):** pull tonight's `best.npz` +
+`best_summary.json` from `sim-l4` onto this laptop (`work@vitruvian` has the backup if `sim-l4` is
+already down). Then run preflight, home the arm, and start the app and chart:
 
 ```powershell
 python scripts/demo_preflight.py                 # read-only checks; nothing moves
@@ -36,35 +43,71 @@ python app/server.py                             # terminal 1, leave running
 python scripts/live_chart.py --open              # terminal 2, http://127.0.0.1:8050/
 ```
 
-On the iPad: open `http://LAPTOP-IP:5000/` (or `APP_PORT` from `.env`), tap once by hand for full screen (that tap must come
-before the robot's first one), then turn on Guided Access, Auto-Lock Never and the rotation lock.
-Use a phone hotspot if `WLAN-PUB` drops. `python scripts/ipad_screen.py` prints what the iPad shows.
+Place and tape the iPad flat in landscape centred near arm **`(220, 0)`** (within **~15 mm in `y`**)
+so `--calibrate` corners stay inside the Dobot's 310 mm reach. On the iPad only, open
+`http://LAPTOP-IP:5000/` (or `APP_PORT` from `.env`) and tap once by hand for full screen (that tap
+must come before the robot's first one). **Never open the app URL in a laptop browser tab** — a
+second tab overwrites the server's global `screen_aspect` and `screen.shown`, warping targets and
+breaking preflight; watch the live chart on `:8050` on the laptop instead. Use a phone hotspot if
+`WLAN-PUB` drops. `python scripts/ipad_screen.py` prints what the iPad shows.
+
+> **iPad iOS Kiosk Settings (Before First Tap)**
+> - **Auto-Lock:** `Never` (Settings → Display & Brightness → Auto-Lock)
+> - **Rotation Lock:** `ON` (landscape, screen top away from the arm)
+> - **Guided Access:** `ON` (locks out Safari chrome, corner swipes, and accidental `#controls` taps)
+> - **Apple Pencil corner swipes:** `OFF` (Settings → Apple Pencil → disable bottom-corner gestures)
 
 ### 2. Centre anchor and 5-point bed levelling (08:45)
 
 1. Put the iPad in red-dot centre mode (`python scripts/ipad_screen.py centre`; one red dot at the
-   screen centre).
-2. Hold the unlock button, guide the stylus just above the dot (not touching), release, and save
-   the anchor. Read-only, nothing moves:
+   screen centre) and confirm the iPad sits centred near arm `(220, 0)` within ~15 mm in `y` so
+   `--calibrate` corners stay inside the 310 mm reach.
+2. **Save the anchor (read-only, nothing moves):** hold the Dobot unlock button, place the stylus
+   **~0.5–1 mm above the red centre dot** (paper thickness, not touching — `--save-anchor` adds a
+   `+5 mm` start gap), **release the unlock button**, then run `--save-anchor`:
 
    ```powershell
    python scripts/tablet_probe.py --save-anchor
    ```
 
-3. If it prints a `DOBOT_Z_MIN` hint (our iPad sat near `z = -100` mm, below the `-80` mm default
-   floor), set it in `.env`, for example `DOBOT_Z_MIN=-115` (allowed `-140` to `-20`).
-4. Check the plan, then probe the 5 points (centre and centre ±50 mm) with a short travel:
-
-   ```powershell
-   python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; nothing moves
-   python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes    # hand on the power switch
-   ```
-
-5. Copy the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` into `.env`, put the app back and check
-   one tap at the probed centre:
+3. **Switch the iPad back to `app` mode BEFORE probing** (`centre` mode ignores touches and rejects
+   `/api/tap` with **HTTP 423**):
 
    ```powershell
    python scripts/ipad_screen.py app
+   ```
+
+4. If `--save-anchor` prints a `DOBOT_Z_MIN` hint because the glass sits below the `-80` mm default
+   floor (our iPad sat near `z = -100` mm), set a temporary pre-probe floor via `--floor <Z>` or
+   `DOBOT_Z_MIN` in `.env` (allowed `-140` to `-20` mm). Review the dry-run plan and its `floor_z`
+   first (nothing moves), then run the first 5-point probe with `--max-travel 6` (matching
+   [DOBOT.md](DOBOT.md): with the stylus anchored ~0.5–1 mm above the glass plus the `+5 mm` start
+   gap, `6 mm` reaches a 5.5–6.0 mm gap; never skip the touch check on the first probe). Because the
+   5-point probe uses one shared `start_z` and one shared `floor_z`, the ~0.5 mm missed-touch cap
+   holds at the anchor (for a 0.5 mm gap on a level tablet); on a tilted tablet, a corner sitting
+   `delta_z` mm higher than the anchor can overshoot by up to `(~0.5 + delta_z)` mm on a missed
+   touch, so lay the iPad flat on the table and check `floor_z` in the dry-run plan before passing
+   `--yes`. If the probe stops short in mid-air without registering a touch (for example because the
+   anchor gap was >1 mm), check stylus registration and re-measure the anchor closer to the glass
+   before increasing `--max-travel`:
+
+   ```powershell
+   python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; review floor_z (nothing moves)
+   python scripts/tablet_probe.py --anchor-file --max-travel 6 --yes    # hand on the power switch
+   ```
+
+5. Copy the printed `DOBOT_TABLET_Z` and `DOBOT_PRESS_MM` into `.env`, and set `DOBOT_Z_MIN`
+   explicitly:
+   - **Safe `DOBOT_Z_MIN` rule:** `DOBOT_Z_MIN` is a workspace floor (**NOT** a contact stop — on a
+     missed touch the probe can descend all the way to `floor_z`). Because the 5-point probe spans
+     only ±50 mm while 4-corner calibration and tapping reach **~94.5 mm** along the iPad's long
+     axis, evaluate the fitted plane over the full intended calibration/tap area and set
+     `DOBOT_Z_MIN` to `floor(min_tap_area_z - DOBOT_PRESS_MM)` (within `-140` to `-20` mm — down to
+     `-140` mm as needed, never arbitrarily 5–10 mm below the glass, and do not assume the probe's
+     output tightens an already-lowered pre-probe floor).
+6. Check one tap at the probed centre (iPad is already in `app` mode from substep 3):
+
+   ```powershell
    python scripts/dobot_check.py --tap <cx> <cy>          # plan only; nothing moves
    python scripts/dobot_check.py --tap <cx> <cy> --yes    # stops 3 mm above the glass, asks first
    ```
@@ -93,8 +136,9 @@ chart's **Uncorrected** and **Corrected** numbers (last 20 taps). Those two are
 ### 4. Live bump test, twice (10:00)
 
 Put the fitted threshold in a variable (the number is step 3's `recommended_jump_mm`; `3.0` is
-only an example), reload the chart with the same number, e.g. `http://127.0.0.1:8050/?bump=3.0`,
-then run:
+only an example), reload the chart with the same number (and optional `?ymax=10` outlier cap so a
+stray spike cannot squash the curve), e.g. `http://127.0.0.1:8050/?bump=3.0&ymax=10` (verify the
+legend shows `Bump ≥ 3.0 mm`), then run:
 
 ```powershell
 $J = 3.0   # replace with recommended_jump_mm from step 3
@@ -176,9 +220,18 @@ python scripts/push_results_hf.py --space VitruvianHackathon/tap-bench-chart --y
 Record 30 s of a real bump and recovery (arm and chart in one shot). Fill the placeholders in the
 posts below from step 3 and step 4, post, and put the post link in the submission.
 
-### 7. Rehearse and freeze (11:45)
+### 7. Rehearse and internal freeze (11:45–12:30)
 
-Run the 2-minute script below twice with the real arm, timing each beat. Then no more merges.
+Run the 2-minute script below twice with the real arm, timing each beat. **12:30 is the internal
+code & demo freeze:** no more merges after 12:30.
+
+### 8. Final buffer and 14:00 official deadline (12:30–14:00)
+
+- **12:30–13:45 (75-minute buffer):** final rehearsal on the frozen build, publish the
+  Build-in-Public post (`northstar`, `imec NL and partners`, `#beneluxroboticshackhton`) with the
+  real Friday numbers and 30 s video, and upload the official submission (including the post link).
+- **14:00 (official hard deadline):** submit project before judging starts (per organisers' kickoff
+  slide). Start pre-warm taps a few minutes before 14:00 so ≥15 taps are already on the chart.
 
 ## The 2-minute live demo
 

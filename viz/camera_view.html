@@ -578,7 +578,7 @@ function draw() {
   }
   if (!S.cameras.some(c => c.pose)) {
     ctx.fillStyle = "#8a8f98"; ctx.font = "14px Inter, Segoe UI, sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("No camera has a pose yet: show the ChArUco board on the iPad (board_server.py)", rect.width / 2, 56);
+    ctx.fillText("No camera has a pose yet: show the ChArUco board on the iPad (app/server.py + python scripts/ipad_screen.py board)", rect.width / 2, 56);
     ctx.textAlign = "start";
   }
 }
