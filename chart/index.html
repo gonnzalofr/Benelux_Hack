@@ -46,6 +46,22 @@
     100% { box-shadow: 0 0 0 9px rgba(64, 181, 127, 0); }
   }
 
+  /* Pause for Bump (only next to scripts/live_chart.py): the state comes from the tap bench, so
+     the green "safe" banner shows only after the bench checked the stylus is at hover height. */
+  .topbar-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .pause-btn { font: inherit; font-size: clamp(13px, 1.05vw, 16px); font-weight: 600;
+    padding: 8px 16px; border-radius: 999px; cursor: pointer; color: var(--warn);
+    border: 1.5px solid var(--warn); background: rgba(232, 162, 58, .08); }
+  .pause-btn[hidden] { display: none; }
+  .pause-btn:disabled { cursor: not-allowed; opacity: .6; }
+  .pause-btn.pausing { color: #1a1200; background: #f2c94c; border-color: #f2c94c; }
+  .pause-btn.safe, .pause-btn.unverified { font-size: clamp(16px, 1.6vw, 26px); font-weight: 700;
+    padding: 12px 22px; letter-spacing: .01em; }
+  .pause-btn.safe { color: #04140b; background: var(--good); border-color: var(--good);
+    box-shadow: 0 0 0 4px rgba(64, 181, 127, .3), 0 0 28px rgba(64, 181, 127, .55); }
+  .pause-btn.unverified { color: #fff; background: var(--bad); border-color: var(--bad);
+    box-shadow: 0 0 0 4px rgba(217, 67, 74, .3); }
+
   /* Cards */
   .card { position: relative; min-width: 0; border: 1px solid var(--border); border-radius: 14px;
     background: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, .008)),
@@ -158,9 +174,18 @@
     flex-wrap: wrap; padding-bottom: 6px; }
   .title { font-size: clamp(15px, 1.25vw, 20px); font-weight: 600; letter-spacing: -.01em; }
   .subtitle { margin-top: 2px; color: var(--text-3); font-size: clamp(12px, .95vw, 15px); }
-  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--text-2);
+  .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; color: var(--text-2);
     font-size: clamp(12px, .95vw, 15px); }
   .legend span { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .legend .cfg-pill { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, .04); color: var(--text); font-size: clamp(11px, .9vw, 14px);
+    font-variant-numeric: tabular-nums; }
+  .legend .cfg-pill.cap { border-color: rgba(232, 162, 58, .45); color: var(--warn);
+    background: rgba(232, 162, 58, .08); }
+  .legend .cfg-pill.cap::before { content: ""; width: 0; height: 0;
+    border-left: 4px solid transparent; border-right: 4px solid transparent;
+    border-bottom: 7px solid var(--warn); }
+  .legend .cfg-pill[hidden] { display: none; }
   .k { display: inline-block; }
   .k.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
   .k.line { width: 16px; height: 2px; border-radius: 2px; background: var(--accent); }
@@ -179,6 +204,7 @@
     pointer-events: none; border: 1px solid var(--border-strong); background: rgba(22, 23, 26, .96);
     box-shadow: 0 10px 30px rgba(0, 0, 0, .5); font-size: 13px; color: var(--text-2); }
   .tip .v { color: var(--text); font-size: 18px; font-weight: 600; }
+  .tip .v.clipped { color: var(--warn); }
   .tip .row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .tip .row b { margin-left: auto; color: var(--text); font-weight: 600; }
   .tip .row i { width: 12px; height: 2px; border-radius: 2px; background: var(--accent); }
@@ -203,8 +229,11 @@
   <header class="topbar">
     <div class="brand"><span class="logo" aria-hidden="true"></span><b>Tap bench</b>
       <span>/ self-calibrating accuracy</span></div>
-    <div class="live" id="live"><span class="pulse" aria-hidden="true"></span>
-      <span id="status">Waiting for taps…</span></div>
+    <div class="topbar-right">
+      <button type="button" class="pause-btn" id="pauseBtn" hidden aria-live="polite">Pause for Bump</button>
+      <div class="live" id="live"><span class="pulse" aria-hidden="true"></span>
+        <span id="status">Waiting for taps…</span></div>
+    </div>
   </header>
 
   <section class="top">
@@ -257,6 +286,8 @@
         <span><i class="k line"></i>Rolling mean</span>
         <span><i class="k target"></i>1 mm target</span>
         <span><i class="k bump"></i>Bump</span>
+        <span class="cfg-pill" id="bumpPill">Bump ≥ 2.0 mm</span>
+        <span class="cfg-pill cap" id="ymaxPill" hidden></span>
       </div>
     </div>
     <div class="plot" id="plotBox">
@@ -288,6 +319,11 @@ const BUMP_JUMP_MM = Number.isFinite(rawBump) && rawBump > 0 ? rawBump : 2.0;
 const rawGap = params.get("gap");
 const parsedGap = rawGap !== null && rawGap.trim() !== "" ? Number(rawGap) : NaN;
 const BUMP_GAP = Number.isFinite(parsedGap) ? Math.min(100, Math.max(1, Math.round(parsedGap))) : 10;
+// Optional Y-axis display cap (?ymax=<mm>, strictly finite > 0). Keeps outlier spikes from
+// crushing the sub-mm curve; clipped taps sit on the top edge while tooltips show true error_mm.
+const rawYmax = params.get("ymax");
+const parsedYmax = rawYmax !== null && rawYmax.trim() !== "" ? Number(rawYmax) : NaN;
+const YMAX_MM = Number.isFinite(parsedYmax) && parsedYmax > 0 ? parsedYmax : null;
 const RECENT = 20;        // taps in the "uncorrected" and "corrected" means
 
 const $ = (id) => document.getElementById(id);
@@ -454,8 +490,28 @@ async function loadPictures() {
 
 const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
 const fmt = (v) => (Number.isFinite(v) ? v.toFixed(2) : "–");
+const fmtThreshold = (v) => (Number.isInteger(v) ? v.toFixed(1) : String(Number(v.toFixed(2))));
+const fmtCap = (v) => (v > 0 && v < 0.1 ? String(Number(v.toPrecision(3))) : String(Number(v.toFixed(2))));
 const tone = (v) => (v < TARGET_MM ? "good" : v < 2 * TARGET_MM ? "warn" : "bad");
 const TONE_TEXT = { good: "On target", warn: "Close: under 2 mm", bad: "Off target" };
+
+function updateConfigPills() {
+  const bumpText = fmtThreshold(BUMP_JUMP_MM);
+  const bumpPill = $("bumpPill");
+  bumpPill.textContent = `Bump ≥ ${bumpText} mm`;
+  bumpPill.title = `Active bump threshold (?bump=${bumpText}, ?gap=${BUMP_GAP})`;
+  const ymaxPill = $("ymaxPill");
+  if (YMAX_MM !== null) {
+    const capText = fmtCap(YMAX_MM);
+    ymaxPill.hidden = false;
+    ymaxPill.textContent = `Y cap ≤ ${capText} mm`;
+    ymaxPill.title = `Y-axis capped at ${capText} mm (?ymax=${capText}); amber triangles mark clipped taps`;
+  } else {
+    ymaxPill.hidden = true;
+    ymaxPill.textContent = "";
+    ymaxPill.title = "";
+  }
+}
 
 // Rolling mean. It restarts after each bump, so the line shows the new pose being learned
 // instead of averaging it with the taps from before the bump.
@@ -538,30 +594,46 @@ function draw() {
   const fontPx = Math.max(12, Math.min(16, w / 80));
   const pad = { l: fontPx * 3.6, r: 18, t: fontPx * 3.4, b: fontPx * 2.4 };
   const n = Math.max(errors.length, 20);
-  const yMax = Math.max(3, Math.ceil(Math.max(...errors, 0) + 0.5));
+  const autoYMax = Math.max(3, Math.ceil(Math.max(...errors, 0) + 0.5));
+  const yMax = YMAX_MM !== null ? Math.min(autoYMax, YMAX_MM) : autoYMax;
   const X = (i) => pad.l + (i / Math.max(n - 1, 1)) * (w - pad.l - pad.r);
-  const Y = (v) => h - pad.b - (Math.min(v, yMax) / yMax) * (h - pad.t - pad.b);
+  const Y = (v) => h - pad.b - (Math.max(0, Math.min(v, yMax)) / yMax) * (h - pad.t - pad.b);
   g.font = `${fontPx}px ${css("--font")}`;
-  layout = { l: pad.l, r: pad.r, n, w };
+  layout = { l: pad.l, r: pad.r, n, w, t: pad.t, b: pad.b, h, yMax };
 
   // Grid: solid hairlines, labels on the left.
   g.strokeStyle = css("--grid"); g.fillStyle = css("--text-3"); g.lineWidth = 1;
   g.textAlign = "right"; g.textBaseline = "middle";
   // At most about 6 gridlines, even when one wild tap (a miss of tens of mm) sets the scale.
-  const yStep = [1, 2, 5, 10, 20, 50, 100].find((s) => yMax / s <= 6) ?? Math.ceil(yMax / 6);
-  for (let v = 0; v <= yMax; v += yStep) {
-    const y = Math.round(Y(v)) + 0.5;
+  const ySteps = yMax < 2 ? [0.2, 0.5, 1] : [1, 2, 5, 10, 20, 50, 100];
+  const yStep =
+    ySteps.find((s) => yMax / s <= 6 && yMax / s >= 1) ??
+    (yMax < 2 ? yMax / 4 : Math.ceil(yMax / 6));
+  let lastTickY = Infinity;
+  for (let k = 0; k <= 20; k++) {
+    const v = k * yStep;
+    if (v > yMax + 1e-9) break;
+    const tick = Math.min(v, yMax);
+    const y = Math.round(Y(tick)) + 0.5;
     g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
-    g.fillText(`${v} mm`, pad.l - 10, y);
+    g.fillText(`${fmtCap(tick)} mm`, pad.l - 10, y);
+    lastTickY = y;
+  }
+  if (YMAX_MM !== null && lastTickY - (Math.round(Y(yMax)) + 0.5) > fontPx * 1.1) {
+    const y = Math.round(Y(yMax)) + 0.5;
+    g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
+    g.fillText(`${fmtCap(yMax)} mm`, pad.l - 10, y);
   }
   g.textAlign = "center"; g.textBaseline = "top";
   const step = Math.max(10, Math.ceil(n / 8 / 10) * 10);
   for (let i = 0; i < n; i += step) g.fillText(String(i), X(i), h - pad.b + 10);
 
   // 1 mm target: a dashed threshold (named in the legend, so no label to collide with the data).
-  g.strokeStyle = css("--good"); g.globalAlpha = .8; g.setLineDash([6, 6]); g.lineWidth = 1.5;
-  g.beginPath(); g.moveTo(pad.l, Y(TARGET_MM)); g.lineTo(w - pad.r, Y(TARGET_MM)); g.stroke();
-  g.setLineDash([]); g.globalAlpha = 1;
+  if (TARGET_MM <= yMax) {
+    g.strokeStyle = css("--good"); g.globalAlpha = .8; g.setLineDash([6, 6]); g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(pad.l, Y(TARGET_MM)); g.lineTo(w - pad.r, Y(TARGET_MM)); g.stroke();
+    g.setLineDash([]); g.globalAlpha = 1;
+  }
   if (!errors.length) return;
 
   const marks = bumps(errors, rolling(errors));
@@ -595,10 +667,17 @@ function draw() {
     flag.style.top = `${6 + row * (flag.offsetHeight + 6)}px`;
   });
 
-  // Every tap as a dot.
-  g.fillStyle = css("--dot");
+  // Every tap as a dot; taps above ?ymax= sit on the top edge as an amber upward triangle.
   const r = Math.max(2, Math.min(3.5, (w - pad.l - pad.r) / n / 2));
-  errors.forEach((v, i) => { g.beginPath(); g.arc(X(i), Y(v), r, 0, 2 * Math.PI); g.fill(); });
+  const clipped = [];
+  g.fillStyle = css("--dot");
+  errors.forEach((v, i) => {
+    if (YMAX_MM !== null && v > YMAX_MM) {
+      clipped.push(i);
+      return;
+    }
+    g.beginPath(); g.arc(X(i), Y(v), r, 0, 2 * Math.PI); g.fill();
+  });
 
   // Rolling mean: a soft wash underneath, then the line with a faint glow.
   const path = new Path2D();
@@ -614,6 +693,28 @@ function draw() {
   g.stroke(path);
   g.restore();
 
+  // Clipped outlier markers on top of the rolling mean so spikes above ?ymax= remain obvious.
+  if (clipped.length) {
+    const s = Math.max(4, r + 1.5);
+    const triH = s * 1.6;
+    g.save();
+    g.fillStyle = css("--surface");
+    g.strokeStyle = css("--warn");
+    g.lineWidth = 1.8;
+    g.lineJoin = "round";
+    for (const i of clipped) {
+      const x = X(i), y = Y(errors[i]);
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + s, y + triH);
+      g.lineTo(x - s, y + triH);
+      g.lineTo(x, y);
+      g.fill();
+      g.stroke();
+    }
+    g.restore();
+  }
+
   // The newest point: an end-dot with a surface ring and a halo.
   const last = roll.length - 1;
   g.fillStyle = "rgba(124, 132, 246, .18)";
@@ -626,18 +727,22 @@ function draw() {
   // Hover readout: a crosshair on the nearest tap, and the tooltip.
   const tip = $("tip");
   if (hover === null || hover >= errors.length) return;
+  const hoverClipped = YMAX_MM !== null && errors[hover] > YMAX_MM;
   g.strokeStyle = css("--border-strong"); g.lineWidth = 1;
   g.beginPath(); g.moveTo(Math.round(X(hover)) + .5, pad.t - 4); g.lineTo(Math.round(X(hover)) + .5, h - pad.b); g.stroke();
   g.fillStyle = css("--surface");
   g.beginPath(); g.arc(X(hover), Y(errors[hover]), 6, 0, 2 * Math.PI); g.fill();
-  g.fillStyle = css("--text");
+  g.fillStyle = hoverClipped ? css("--warn") : css("--text");
   g.beginPath(); g.arc(X(hover), Y(errors[hover]), 4, 0, 2 * Math.PI); g.fill();
   const head = document.createElement("div");
   const obj = objectOf(hover);
   const tapId = Number.isFinite(ids[hover]) ? ids[hover] : hover + 1;
   head.textContent = obj ? `Tap ${tapId} · ${obj.object}` : `Tap ${tapId}`;
   const value = document.createElement("div");
-  value.className = "v"; value.textContent = `${fmt(errors[hover])} mm`;
+  value.className = hoverClipped ? "v clipped" : "v";
+  value.textContent = hoverClipped
+    ? `${fmt(errors[hover])} mm (above ${fmtCap(YMAX_MM)} mm cap)`
+    : `${fmt(errors[hover])} mm`;
   const row = document.createElement("div");
   row.className = "row";
   const key = document.createElement("i");
@@ -736,8 +841,132 @@ async function pollTaps() {
   setTimeout(pollTaps, POLL_MS);
 }
 
+// Pause for Bump: only next to the local chart server (its /api/pause shares the tap bench's
+// pause file). Hidden on a static copy or a Space, and while no tap bench is running.
+const PAUSE_URL = CSV_URL === "trials.csv" ? "api/pause" : null;
+const PAUSE_TIMEOUT_MS = 3000;
+const PAUSE_VIEW = {
+  running: ["", "Pause for Bump", "Pause between taps, with the stylus at hover"],
+  pause_requested: ["pausing", "Pausing after current tap…", "Click to cancel"],
+  paused_safe: ["safe", "PAUSED AT HOVER — SAFE TO MOVE IPAD — Click to Resume",
+    "The tap bench checked the stylus is at hover height and sends no motion"],
+  paused_unverified: ["unverified", "PAUSED — NOT VERIFIED SAFE — DO NOT TOUCH — Click to Resume",
+    "The tap bench could not confirm the stylus is up: check the arm by eye or press Ctrl+C"],
+};
+let pauseState = null;
+let pausePending = false;
+let pauseSeq = 0;
+let resumeUncertain = false;
+
+function showResuming(uncertain, control = true) {
+  const btn = $("pauseBtn");
+  pauseState = "resuming";
+  btn.hidden = false;
+  btn.className = uncertain ? "pause-btn unverified" : "pause-btn";
+  btn.textContent = uncertain
+    ? "RESUME UNCONFIRMED — DO NOT TOUCH — Click to Resume"
+    : "Resuming…";
+  btn.title = uncertain
+    ? "Resume did not receive a reply; the bench may still tap. Click to retry Resume."
+    : "Resuming the tap bench…";
+  btn.disabled = pausePending || !control;
+  if (!control) btn.title = "Pause and resume work only on the laptop running the chart";
+}
+
+function showPause(info) {
+  const btn = $("pauseBtn");
+  if (
+    resumeUncertain &&
+    info &&
+    (info.state === "paused_safe" || info.state === "paused_unverified")
+  ) {
+    // After a Resume attempt with no reply, the server may still be writing "running".
+    // Never show SAFE TO MOVE IPAD until the server confirms running/idle/new pause request.
+    showResuming(true, Boolean(info.control));
+    return;
+  }
+  if (
+    info &&
+    (info.state === "running" || info.state === "pause_requested" || info.state === "idle")
+  ) {
+    resumeUncertain = false;
+  }
+  const view = info && PAUSE_VIEW[info.state];
+  pauseState = view ? info.state : null;
+  btn.hidden = !view;
+  if (!view) return;
+  btn.className = `pause-btn ${view[0]}`.trim();
+  btn.textContent = view[1];
+  btn.title = info.message ? `${view[2]} (${info.message})` : view[2];
+  btn.disabled = pausePending || !info.control;
+  if (!info.control) btn.title = "Pause and resume work only on the laptop running the chart";
+}
+
+async function pollPause() {
+  const startedIdle = !pausePending;
+  const seq = pauseSeq;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), PAUSE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${PAUSE_URL}?t=${Date.now()}`, {
+      cache: "no-store",
+      signal: ctrl.signal,
+    });
+    const info = res.ok ? await res.json() : null;
+    if (startedIdle && !pausePending && seq === pauseSeq) showPause(info);
+  } catch {
+    if (startedIdle && !pausePending && seq === pauseSeq) showPause(null);
+  } finally {
+    clearTimeout(timer);
+  }
+  setTimeout(pollPause, POLL_MS);
+}
+
+$("pauseBtn").addEventListener("click", async () => {
+  const btn = $("pauseBtn");
+  if (pausePending || btn.disabled || !PAUSE_URL || !pauseState) return;
+  const action = pauseState === "running" ? "pause" : "resume";
+  pausePending = true;
+  pauseSeq += 1;
+  btn.disabled = true;
+  if (action === "resume") {
+    // Clear the safe banner before sending Resume so the operator never sees "SAFE TO MOVE IPAD"
+    // while the bench may already be tapping again.
+    showResuming(false);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), PAUSE_TIMEOUT_MS);
+  let reply = null;
+  try {
+    const res = await fetch(PAUSE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+      signal: ctrl.signal,
+    });
+    if (res.ok) reply = await res.json();
+  } catch {
+    // Handled in finally: a missing Resume reply keeps a non-safe banner until confirmed.
+  } finally {
+    clearTimeout(timer);
+    pausePending = false;
+    pauseSeq += 1;
+    if (reply !== null) {
+      resumeUncertain = false;
+      showPause(reply);
+    } else if (action === "resume") {
+      resumeUncertain = true;
+      showResuming(true);
+    } else if (pauseState) {
+      btn.disabled = false;
+    }
+  }
+});
+
 window.addEventListener("resize", draw);
+updateConfigPills();
 draw();
+if (PAUSE_URL) pollPause();
 if (TAPS_URL) {
   loadPictures();
   pollTaps();

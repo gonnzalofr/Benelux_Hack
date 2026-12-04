@@ -6,12 +6,19 @@ Reads `(command, touch)` pairs from `results/trials.csv` (`LOG_COLUMNS`), fits a
 
 Also provides `tap_in_bounds` to model real off-glass misses and Dobot workspace limits without
 touching any hardware. Pure Python, zero external dependencies.
+
+Read-only CLI (prints the fit, including the recommended bump threshold `recommended_jump_mm`):
+
+    python -m benelux_hack.bench_fit results/trials_affine_20261204_0915.csv
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
+import json
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,3 +253,27 @@ def tap_in_bounds(
     if not (0.0 <= px[0] <= w and 0.0 <= px[1] <= h):
         return None
     return px
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fit noise, pose and the bump threshold from a trials CSV (read-only)."
+    )
+    parser.add_argument("csv", type=Path, nargs="?", default=DEFAULT_LOG, help="trials CSV")
+    parser.add_argument(
+        "--jump-mm", type=float, default=2.0, help="bump detection threshold, mm (default 2)"
+    )
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.jump_mm) or args.jump_mm <= 0:
+        parser.error("--jump-mm must be a finite number > 0")
+    try:
+        fit = fit_sim_config(load_trial_pairs(args.csv), jump_mm=args.jump_mm)
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(fit.to_dict(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

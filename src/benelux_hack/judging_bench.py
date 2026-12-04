@@ -155,7 +155,7 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
         "before": "Manual target selection & hand-crafted parametric estimators only",
         "after": (
             "Qwen2.5-VL 3B/7B on GCP L4 GPU + meta-learned Transformer "
-            "(<1 ms pure-NumPy CPU, PR #52 in review)"
+            "(<1 ms pure-NumPy CPU, PR #52, sim-validated)"
         ),
         "before_val": None,
         "after_val": 1.0,
@@ -164,7 +164,8 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
         "detail": (
             "Qwen2.5-VL 3B/7B hosted on a GCP L4 GPU provides zero-shot grab points via stdlib "
             "HTTP client, paired with a meta-learned In-Context Neural Corrector Transformer "
-            "exported to <1 ms pure-NumPy inference on laptop CPU (PR #52 in review)."
+            "exported to <1 ms pure-NumPy inference on laptop CPU (PR #52, sim-validated; "
+            "hardware validation pending)."
         ),
     },
     {
@@ -175,14 +176,14 @@ HARDWARE_EVIDENCE: list[dict[str, Any]] = [
         "source": "repo_verified",
         "before": "Untested prototype scripts with hardware regression risk",
         "after": (
-            "403+ pytest unit & integration tests passing in CI + ruff lint/format across 50+ PRs"
+            "667+ pytest unit & integration tests passing in CI + ruff lint/format across 50+ PRs"
         ),
         "before_val": None,
-        "after_val": 403.0,
+        "after_val": 667.0,
         "unit": "tests",
-        "improvement": "403+ automated tests & strict ruff CI across 50+ PRs",
+        "improvement": "667+ automated tests & strict ruff CI across 50+ PRs",
         "detail": (
-            "Hardware-free pure-stdlib core enables rapid CI verification: 403+ pytest unit and "
+            "Hardware-free pure-stdlib core enables rapid CI verification: 667+ pytest unit and "
             "integration tests plus ruff check/format and REVIEW.md safety gates across 50+ PRs."
         ),
     },
@@ -1139,7 +1140,7 @@ def run_all_benchmarks(
             "elapsed_sec": _round(elapsed, 2),
             "noise_floor_mm": _round(rayleigh_floor, 3),
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 435,
+            "pytest_count": 667,
             "sim_tablet": {
                 "size_px": list(SIZE_PX),
                 "mm_per_px": MM_PER_PX,

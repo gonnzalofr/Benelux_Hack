@@ -3,7 +3,7 @@
 Reads the reproducible benchmark JSON produced by `judging_bench` (default:
 `results/judging_benchmark.json`) and generates a single self-contained, zero-CDN,
 100%-offline interactive HTML deck (`docs/pitch/judging-showcase.html`) aligned
-with Criterion 1 (Creativity) and Criterion 3 (Technical Execution).
+with all four judging criteria (Creativity, Live Demo, Technical Execution, Build in Public).
 
 Pure Python standard library only.
 
@@ -106,17 +106,17 @@ def summarize_trials_csv(path: Path, bump_threshold_mm: float = 2.0) -> dict[str
         if unc_last_20 > 1e-6:
             improvement_pct = (1.0 - last_20 / unc_last_20) * 100.0
 
-    # Bump detection mirrors chart/index.html: jump > threshold above 5-tap rolling mean.
+    # Bump detection mirrors chart/index.html: 10-tap warmup, jump > threshold above 5-tap rolling.
     bumps: list[int] = []
     seg_start = 0
     for i, err in enumerate(errors):
         seg_len = i - seg_start
-        if seg_len >= 3:
+        if seg_len >= 10:
             win = errors[max(seg_start, i - 5) : i]
             roll = sum(win) / len(win)
             if err > roll + bump_threshold_mm:
                 bumps.append(i)
-                seg_start = i
+                seg_start = i + 1
 
     # Rough per-axis sigma estimate from settled tail errors (Rayleigh mean = sqrt(pi/2)*sigma).
     settled = errors[max(0, n - 30) :]
@@ -124,6 +124,7 @@ def summarize_trials_csv(path: Path, bump_threshold_mm: float = 2.0) -> dict[str
     rec_jump = max(2.0, round(6.5 * fitted_noise, 1))
 
     return {
+        "filename": path.name,
         "n_trials": n,
         "first_10_mean": round(first_10, 3),
         "last_20_mean": round(last_20, 3),
@@ -233,7 +234,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "noise_floor_mm": 0.376,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "pytest_count": 435,
+            "pytest_count": 667,
         },
         "corrector_evolution": {
             "trials": n,
@@ -599,7 +600,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             {
                 "id": "jetson_latency",
                 "category": "Vision / Edge Latency",
-                "source": "Measured Hardware",
+                "source": "measured_hardware",
                 "pr": "PR #48",
                 "title": "Jetson Dual-C920 Stream Latency & CPU",
                 "before": ">5,000 ms (growing), 7.7 fps, 233% CPU",
@@ -616,7 +617,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             {
                 "id": "tablet_probe",
                 "category": "Auto-Calibration / Safety",
-                "source": "Measured Hardware",
+                "source": "repo_verified",
                 "pr": "PR #49",
                 "title": "5-Point Capacitive Z-Bed Levelling Probe",
                 "before": "Manual hand-jog corner height guess",
@@ -633,7 +634,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             {
                 "id": "ipad_kiosk",
                 "category": "Metrology Integrity",
-                "source": "Measured Hardware",
+                "source": "repo_verified",
                 "pr": "PR #50",
                 "title": "One Locked Fullscreen Viewport = 4 Instruments",
                 "before": "Safari chrome shifts (~14 mm Y error)",
@@ -650,7 +651,7 @@ def demo_benchmark_data() -> dict[str, Any]:
             {
                 "id": "dobot_safety",
                 "category": "Hardware Safety",
-                "source": "Measured Hardware",
+                "source": "repo_verified",
                 "pr": "PR #21 / #30 / #36",
                 "title": "Dobot Firmware Homing & Convex Safety Cage",
                 "before": "Unsafe pydobot startup + un-homed pose",
@@ -685,13 +686,13 @@ def demo_benchmark_data() -> dict[str, Any]:
             {
                 "id": "test_rigor",
                 "category": "Engineering Rigor",
-                "source": "Measured CI",
-                "pr": "PR #21–#51",
+                "source": "repo_verified",
+                "pr": "PR #21–#58",
                 "title": "Automated Pytest Suite & Pure-Stdlib Core",
                 "before": "Ad-hoc hackathon scripts",
-                "after": "419+ automated pytest tests, ruff CI green",
+                "after": "667+ automated pytest tests, ruff CI green",
                 "before_val": 0.0,
-                "after_val": 419.0,
+                "after_val": 667.0,
                 "unit": "tests",
                 "improvement": "Hardware-free core + fake-arm CI",
                 "detail": (
@@ -850,6 +851,11 @@ code, .mono { font-family: var(--mono); }
   color: var(--green);
   border-color: var(--green);
   background: var(--green-soft);
+}
+.pill-repo {
+  color: var(--amber);
+  border-color: var(--amber);
+  background: var(--amber-soft);
 }
 .pill-sim {
   color: var(--blue);
@@ -1339,6 +1345,14 @@ JS_BLOCK = r"""
     "map",
   ];
 
+  function csvBaseName(rawPath) {
+    const s = String(rawPath || "").trim();
+    if (!s) return "";
+    const parts = s.split(/[\\/]/);
+    return parts[parts.length - 1] || s;
+  }
+
+  const initialCsvSummary = DATA.real_csv_summary || null;
   const state = {
     view: "overview",
     theme: "dark",
@@ -1346,12 +1360,16 @@ JS_BLOCK = r"""
     heatmapMode: "maps",
     stressTab: "bump",
     sweepMetric: "final",
-    csvSummary: DATA.real_csv_summary || null,
+    csvSummary: initialCsvSummary,
+    csvFileName: initialCsvSummary
+      ? (initialCsvSummary.filename || csvBaseName(initialCsvSummary.path) || "baked trials.csv")
+      : null,
+    csvSourceKind: initialCsvSummary ? "baked" : null,
     csvPoseBumps: (
-      DATA.real_csv_summary &&
-      DATA.real_csv_summary.bump_detector === "pose_fit" &&
-      Array.isArray(DATA.real_csv_summary.bumps)
-    ) ? DATA.real_csv_summary.bumps.slice() : null,
+      initialCsvSummary &&
+      initialCsvSummary.bump_detector === "pose_fit" &&
+      Array.isArray(initialCsvSummary.bumps)
+    ) ? initialCsvSummary.bumps.slice() : null,
     csvRawRows: null,
     csvBumpThresh: 2.0,
     csvReadSeq: 0,
@@ -1405,12 +1423,12 @@ JS_BLOCK = r"""
     const bumps = [];
     let segStart = 0;
     for (let i = 0; i < errs.length; i++) {
-      if (i - segStart >= 3) {
+      if (i - segStart >= 10) {
         const win = errs.slice(Math.max(segStart, i - 5), i);
         const roll = win.reduce(function (a, b) { return a + b; }, 0) / win.length;
         if (errs[i] > roll + bumpThresh) {
           bumps.push(i);
-          segStart = i;
+          segStart = i + 1;
         }
       }
     }
@@ -1484,7 +1502,7 @@ JS_BLOCK = r"""
     const recWin = intVal(EVO.recovery_window, 5);
     const hwTests = HW.find(function (h) { return h.unit === "tests" && h.after_val; });
     const tests = intVal(META.pytest_count, 0) ||
-      (hwTests ? intVal(hwTests.after_val, 435) : 435);
+      (hwTests ? intVal(hwTests.after_val, 667) : 667);
     const hwLat = HW.find(function (h) {
       return h.unit === "ms" && h.after_val &&
         String(h.id || "").toLowerCase().indexOf("latency") >= 0;
@@ -1531,7 +1549,7 @@ JS_BLOCK = r"""
         val: tests + "+ tests",
         cls: "amber",
         note: "0.096 mm/px iPad (264 ppi), 4 instruments, pure-stdlib core, CI green",
-        badge: '<span class="pill pill-hw"><i class="dot"></i>Measured CI / HW</span>',
+        badge: '<span class="pill pill-repo"><i class="dot"></i>Repo Verified · CI</span>',
       },
     ].map(function (k) {
       return (
@@ -2035,9 +2053,17 @@ JS_BLOCK = r"""
     if (!grid) return;
     grid.innerHTML = HW.map(function (item) {
       const srcRaw = String(item.source || "").toLowerCase();
-      const isHw = srcRaw.indexOf("hardware") >= 0 || srcRaw.indexOf("ci") >= 0 ||
-        srcRaw.indexOf("verified") >= 0;
-      const badgeCls = isHw ? "pill-hw" : "pill-sim";
+      let badgeCls = "pill-sim";
+      if (srcRaw === "measured_hardware" || srcRaw.indexOf("measured hardware") >= 0) {
+        badgeCls = "pill-hw";
+      } else if (
+        srcRaw === "repo_verified" ||
+        srcRaw.indexOf("repo") >= 0 ||
+        srcRaw.indexOf("ci") >= 0 ||
+        srcRaw.indexOf("software") >= 0
+      ) {
+        badgeCls = "pill-repo";
+      }
       const srcLabel = formatSourceLabel(item.source);
       const impLabel = item.improvement_label || item.improvement || "";
       const catLabel = item.category || item.pr || "Engineering";
@@ -2567,8 +2593,8 @@ JS_BLOCK = r"""
     if (!s || !Array.isArray(s.errors) || s.errors.length === 0) {
       out.innerHTML =
         '<p class="mono" style="font-size:12px;color:var(--muted);margin:12px 0 0">' +
-        "No real hardware trials.csv loaded yet — drop Friday's results/trials.csv above to " +
-        "populate live [Measured Hardware] numbers & chart offline.</p>";
+        "No CSV loaded yet — drop Friday's results/trials.csv (or any tap-bench CSV) above to " +
+        "inspect error, same-window improvement %, and bump recovery offline.</p>";
       return;
     }
 
@@ -2582,12 +2608,13 @@ JS_BLOCK = r"""
       : null;
     const activeBumps = poseBumps !== null ? poseBumps : errBumps;
     const bumpSet = new Set(activeBumps);
+    // Rolling-5 mean restarts at bump + 1 so the bump spike never poisons post-bump recovery.
     const rolling = [];
     let segStart = 0;
     for (let i = 0; i < errs.length; i++) {
-      if (bumpSet.has(i)) segStart = i;
       const win = errs.slice(Math.max(segStart, i - 4), i + 1);
       rolling.push(win.reduce(function (a, b) { return a + b; }, 0) / win.length);
+      if (bumpSet.has(i)) segStart = i + 1;
     }
 
     // Recovery taps after first bump, stopping before the next bump if one occurs.
@@ -2600,7 +2627,7 @@ JS_BLOCK = r"""
         if (rolling[j] < 1.0) { found = j - b0; break; }
       }
       if (found != null) {
-        recText = found + " taps";
+        recText = found + (found === 1 ? " tap" : " taps");
       } else if (activeBumps.length > 1) {
         recText = "not recovered before next bump";
       } else {
@@ -2608,24 +2635,50 @@ JS_BLOCK = r"""
       }
     }
 
-    const W = 860, H = 220, ml = 48, mr = 18, mt = 20, mb = 32;
+    const W = 860, H = 250, ml = 54, mr = 20, mt = 22, mb = 44;
     const pw = W - ml - mr, ph = H - mt - mb;
     const ymax = Math.max(2.0, Math.ceil(Math.max.apply(null, errs) * 1.1));
-    function sx(i) { return ml + (i / Math.max(1, errs.length - 1)) * pw; }
-    function sy(v) { return mt + ph - (Math.min(ymax, v) / ymax) * ph; }
+    function sx(i) {
+      if (errs.length <= 1) return ml + pw / 2;
+      return ml + (i / (errs.length - 1)) * pw;
+    }
+    function sy(v) { return mt + ph - (Math.min(ymax, Math.max(0, v)) / ymax) * ph; }
 
-    let svg = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H + '">';
+    let svg = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H +
+      '" role="img" aria-label="Loaded CSV per-tap error and rolling-5 mean chart">';
     for (let g = 0; g <= 4; g++) {
       const yv = (ymax * g) / 4;
       const y = sy(yv);
       svg += '<line x1="' + ml + '" y1="' + y.toFixed(1) + '" x2="' + (W - mr) + '" y2="' +
         y.toFixed(1) + '" stroke="var(--grid)"/>';
-      svg += '<text x="' + (ml - 6) + '" y="' + (y + 3.5).toFixed(1) +
+      svg += '<text x="' + (ml - 8) + '" y="' + (y + 3.5).toFixed(1) +
         '" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="9.5">' +
         yv.toFixed(1) + "</text>";
     }
+    // X-axis ticks (1-based tap numbers)
+    const xTicks = [];
+    if (errs.length === 1) {
+      xTicks.push(0);
+    } else {
+      const tickCount = Math.min(6, errs.length - 1);
+      for (let ti = 0; ti <= tickCount; ti++) {
+        const idx = Math.round((ti * (errs.length - 1)) / tickCount);
+        if (xTicks.length === 0 || xTicks[xTicks.length - 1] !== idx) xTicks.push(idx);
+      }
+    }
+    xTicks.forEach(function (idx) {
+      const tx = sx(idx);
+      svg += '<line x1="' + tx.toFixed(1) + '" y1="' + (mt + ph) + '" x2="' + tx.toFixed(1) +
+        '" y2="' + (mt + ph + 5) + '" stroke="var(--border-strong)"/>';
+      svg += '<text x="' + tx.toFixed(1) + '" y="' + (mt + ph + 17) +
+        '" text-anchor="middle" fill="var(--muted)" font-family="var(--mono)" font-size="9.5">' +
+        (idx + 1) + "</text>";
+    });
     svg += '<line x1="' + ml + '" y1="' + sy(1.0).toFixed(1) + '" x2="' + (W - mr) + '" y2="' +
       sy(1.0).toFixed(1) + '" stroke="var(--green)" stroke-dasharray="4 4" stroke-width="1.3"/>';
+    svg += '<text x="' + (W - mr - 4) + '" y="' + (sy(1.0) - 5).toFixed(1) +
+      '" text-anchor="end" fill="var(--green)" font-family="var(--mono)" font-size="9.5">' +
+      "1.0 mm target</text>";
     activeBumps.forEach(function (bi) {
       const bx = sx(bi);
       svg += '<line x1="' + bx.toFixed(1) + '" y1="' + mt + '" x2="' + bx.toFixed(1) + '" y2="' +
@@ -2645,20 +2698,35 @@ JS_BLOCK = r"""
       svg += '<circle cx="' + sx(i).toFixed(1) + '" cy="' + sy(v).toFixed(1) +
         '" r="2.2" fill="var(--muted)" opacity="0.75"/>';
     });
-    // Segmented rolling mean (restarts on bumps)
+    // Segmented rolling-5 mean: break after bump so post-bump segment starts cleanly at bump + 1
     let cur = [];
     for (let i = 0; i < rolling.length; i++) {
-      if (bumpSet.has(i) && cur.length > 1) {
-        svg += '<polyline fill="none" stroke="var(--blue)" stroke-width="2.2" points="' +
-          cur.join(" ") + '"/>';
+      cur.push(sx(i).toFixed(1) + "," + sy(rolling[i]).toFixed(1));
+      if (bumpSet.has(i)) {
+        if (cur.length > 1) {
+          svg += '<polyline fill="none" stroke="var(--blue)" stroke-width="2.2" points="' +
+            cur.join(" ") + '"/>';
+        } else if (cur.length === 1) {
+          svg += '<circle cx="' + sx(i).toFixed(1) + '" cy="' + sy(rolling[i]).toFixed(1) +
+            '" r="2.6" fill="var(--blue)"/>';
+        }
         cur = [];
       }
-      cur.push(sx(i).toFixed(1) + "," + sy(rolling[i]).toFixed(1));
     }
     if (cur.length > 1) {
       svg += '<polyline fill="none" stroke="var(--blue)" stroke-width="2.2" points="' +
         cur.join(" ") + '"/>';
+    } else if (cur.length === 1) {
+      const lastIdx = rolling.length - 1;
+      svg += '<circle cx="' + sx(lastIdx).toFixed(1) + '" cy="' + sy(rolling[lastIdx]).toFixed(1) +
+        '" r="2.6" fill="var(--blue)"/>';
     }
+    svg += '<text x="15" y="' + (mt + ph / 2) + '" transform="rotate(-90 15 ' +
+      (mt + ph / 2) + ')" text-anchor="middle" fill="var(--muted)" font-family="var(--mono)" ' +
+      'font-size="10">Touch Error (mm)</text>';
+    svg += '<text x="' + (ml + pw / 2) + '" y="' + (H - 6) +
+      '" text-anchor="middle" fill="var(--muted)" font-family="var(--mono)" font-size="10">' +
+      "Tap Number (dots = per tap · blue = rolling-5 reset at bump + 1 · red = bump)</text>";
     svg += "</svg>";
 
     const nTrials = intVal(s.n_trials, errs.length);
@@ -2672,10 +2740,20 @@ JS_BLOCK = r"""
       ? "Error-jump (>" + fmt(state.csvBumpThresh, 1) + " mm): " + errBumps.length +
         " · Recovery: " + recText
       : "Recovery to <1 mm: " + recText;
+    const isBaked = state.csvSourceKind === "baked";
+    const tapsLabel = isBaked ? "Baked CSV Taps" : "Loaded CSV Taps";
+    const fileLabel = state.csvFileName || s.filename || csvBaseName(s.path) || "trials.csv";
+    const sourcePill = isBaked
+      ? '<span class="pill pill-repo"><i class="dot"></i>Baked Run (--csv)</span>'
+      : '<span class="pill pill-repo"><i class="dot"></i>Local CSV Upload</span>';
 
     out.innerHTML =
+      '<div class="readout-bar" style="margin:12px 0 0">' +
+      '<span>Loaded CSV: <strong id="csvLoadedFileName">' + esc(fileLabel) + "</strong></span>" +
+      sourcePill +
+      "<span>Warmup: 10 taps · Rolling-5 resets at bump + 1</span></div>" +
       '<div class="grid-4" style="margin:14px 0">' +
-      '<div class="kpi"><div class="kpi-label">Real Taps Logged</div>' +
+      '<div class="kpi"><div class="kpi-label">' + esc(tapsLabel) + "</div>" +
       '<div class="kpi-val">' + esc(String(nTrials)) + "</div>" +
       '<div class="kpi-note">First-10 mean: ' + fmt(s.first_10_mean, 2) + " mm</div></div>" +
       '<div class="kpi"><div class="kpi-label">Last-20 Corrected</div>' +
@@ -2791,6 +2869,8 @@ JS_BLOCK = r"""
       showCsvError("");
       state.csvPoseBumps = null;
       state.csvRawRows = text;
+      state.csvFileName = file.name || "uploaded.csv";
+      state.csvSourceKind = "dropped";
       state.csvSummary = parsed;
       renderRealCsvSummary();
     };
@@ -2913,7 +2993,7 @@ def build_html(data: dict[str, Any]) -> str:
     seeds = _safe_int(meta.get("seeds"), 30)
     rmap_seed = _safe_int(rmap.get("seed"), 0)
     generated_at = html.escape(str(meta.get("generated_at", "")))
-    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 435
+    pytest_count = _safe_int(meta.get("pytest_count"), 0) or hw_tests or 667
     noise_floor = _safe_float(
         meta.get("noise_floor_mm") or sim_tab.get("rayleigh_noise_floor_mm"), 0.376
     )
@@ -2972,8 +3052,12 @@ def build_html(data: dict[str, Any]) -> str:
         data-view="execution">3 · Technical Execution [2]</button>
     </nav>
     <div class="topbar-right">
-      <span class="pill pill-hw" title="Directly measured on physical hardware or CI">
+      <span class="pill pill-hw" title="Directly measured on physical hardware">
         <i class="dot"></i>Measured Hardware
+      </span>
+      <span class="pill pill-repo"
+        title="Merged and CI-verified in repository; Friday hardware run pending">
+        <i class="dot"></i>Repo Verified
       </span>
       <span class="pill pill-sim" title="{html.escape(sim_badge_label)}">
         <i class="dot"></i>{html.escape(sim_badge_label)}
@@ -2992,8 +3076,12 @@ def build_html(data: dict[str, Any]) -> str:
     <div class="honesty">
       <strong>Scientific Honesty Protocol:</strong> Every claim in this deck is explicitly tagged.
       <span class="pill pill-hw" style="margin:0 4px"><i class="dot"></i>Measured Hardware</span>
-      covers physical Jetson dual-C920 latency &amp; CPU measurements, Dobot safety &amp; Z-probe
-      engineering, 264 ppi iPad metrology, and {pytest_count}+ automated pytest tests.
+      covers physical Jetson Orin Nano dual-C920 latency &amp; CPU measurements (PR #48) and
+      physical 264 ppi iPad pixel pitch.
+      <span class="pill pill-repo" style="margin:0 4px"><i class="dot"></i>Repo Verified</span>
+      covers merged, CI-tested software ({pytest_count}+ automated pytest tests), Dobot safety cage,
+      5-point Z-probe, 4-mode kiosk, cloud L4 VLM client, and NeuralCorrector (Friday physical
+      table run pending).
       <span class="pill pill-sim" style="margin:0 4px">
         <i class="dot"></i>{html.escape(sim_badge_label)}
       </span>
@@ -3029,6 +3117,33 @@ def build_html(data: dict[str, Any]) -> str:
       </article>
 
       <article class="rubric-card">
+        <div class="subcard-top">
+          <div class="plate-kicker" style="margin:0">Rubric Criterion 2</div>
+          <span class="pill pill-repo"><i class="dot"></i>Friday Table Demo</span>
+        </div>
+        <h2 class="plate-title">Live Demo — Closed-Loop Self-Calibration at the Table</h2>
+        <p class="plate-sub">
+          Live physical prototype showing what the AI does on every tap: a Dobot Magician stylus
+          taps targets on our 11" iPad kiosk, learns from capacitive landing error online, and
+          recovers live when a judge nudges the tablet.
+        </p>
+        <ul>
+          <li><strong>Live projector chart:</strong> <code>scripts/live_chart.py</code> plots every
+            tap, rolling-5 mean, bump markers, and same-window improvement offline.</li>
+          <li><strong>Novel judge objects:</strong> optional cloud L4 <code>Qwen2.5-VL</code>
+            returns a semantic grab point while local online RLS handles mm accuracy.</li>
+          <li><strong>Drop-in verification:</strong> drop Friday's <code>results/trials.csv</code>
+            into Fig 3.4 to audit live error and bump recovery in this deck.</li>
+        </ul>
+        <div class="rubric-foot">
+          <span class="mono" style="color:var(--amber)">live_chart.py + trials.csv</span>
+          <button type="button" class="btn" data-jump-view="execution">
+            Open CSV Verifier [2] →
+          </button>
+        </div>
+      </article>
+
+      <article class="rubric-card">
         <div class="plate-kicker">Rubric Criterion 3</div>
         <h2 class="plate-title">Technical Execution — Tested, Improved &amp; Resilient</h2>
         <p class="plate-sub">
@@ -3053,6 +3168,34 @@ def build_html(data: dict[str, Any]) -> str:
           </button>
         </div>
       </article>
+
+      <article class="rubric-card" id="rubricBuildInPublic">
+        <div class="subcard-top">
+          <div class="plate-kicker" style="margin:0">Rubric Criterion 4</div>
+          <span class="pill pill-repo"><i class="dot"></i>Build in Public</span>
+        </div>
+        <h2 class="plate-title">Build in Public — Open Artifacts, HF Hub &amp; Live Posts</h2>
+        <p class="plate-sub">
+          Sharing what we built, tested, and learned openly on <strong>X / LinkedIn</strong> and
+          Hugging Face during the Benelux Robotics Hackathon — crediting
+          <strong>northstar</strong> and <strong>imec NL and partners</strong> with the exact
+          organiser tag <code>#beneluxroboticshackhton</code>.
+        </p>
+        <ul>
+          <li><strong>One-command public HF publish:</strong>
+            <code>scripts/push_results_hf.py</code> uploads archival CSV runs, provenance cards,
+            and the live static chart Space (<code>VitruvianHackathon/tap-bench-results</code>
+            &amp; <code>VitruvianHackathon/tap-bench-chart</code>).</li>
+          <li><strong>Reproducible open codebase:</strong> pure-stdlib core, {pytest_count}+
+            automated tests, and zero-CDN offline pitch figures in GitHub.</li>
+          <li><strong>Required organiser tags:</strong> <strong>northstar</strong> ·
+            <strong>imec NL and partners</strong> · <code>#beneluxroboticshackhton</code>.</li>
+        </ul>
+        <div class="rubric-foot">
+          <span class="mono" style="color:var(--amber)">#beneluxroboticshackhton</span>
+          <span class="pill pill-repo"><i class="dot"></i>HF Dataset + Space Ready</span>
+        </div>
+      </article>
     </div>
 
     <section class="plate">
@@ -3062,7 +3205,7 @@ def build_html(data: dict[str, Any]) -> str:
           <h2 class="plate-title">Launch Companion Drafting-Plate Visuals</h2>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-hw"><i class="dot"></i>Zero External Assets</span>
+          <span class="pill pill-repo"><i class="dot"></i>Zero External Assets</span>
         </div>
       </div>
       <div class="grid-2">
@@ -3122,14 +3265,14 @@ def build_html(data: dict[str, Any]) -> str:
             <code>src/benelux_hack/</code>.</p>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-hw"><i class="dot"></i>Real Codebase</span>
+          <span class="pill pill-repo"><i class="dot"></i>Repo Verified</span>
         </div>
       </div>
       <div class="grid-5">
         <article class="subcard">
           <div class="subcard-top">
             <span class="subcard-idx">01 / METROLOGY</span>
-            <span class="pill pill-hw">0.096 mm/px</span>
+            <span class="pill pill-repo">0.096 mm/px</span>
           </div>
           <h3>Self-Grading Closed Loop</h3>
           <p>The 11" iPad (2360×1640, 264 ppi) displays rotated object targets and measures exact
@@ -3142,7 +3285,7 @@ def build_html(data: dict[str, Any]) -> str:
         <article class="subcard">
           <div class="subcard-top">
             <span class="subcard-idx">02 / KIOSK</span>
-            <span class="pill pill-hw">4 Instruments</span>
+            <span class="pill pill-repo">4 Instruments</span>
           </div>
           <h3>One Locked Viewport = Four Lab Instruments</h3>
           <p>One fullscreen URL switched remotely by laptop scripts between Tap App, 0.1 mm Z-Bed
@@ -3168,7 +3311,7 @@ def build_html(data: dict[str, Any]) -> str:
         <article class="subcard">
           <div class="subcard-top">
             <span class="subcard-idx">04 / SIM-TO-REAL</span>
-            <span class="pill pill-sim">&lt;1 ms Export</span>
+            <span class="pill pill-sim">Sim / L4 Overnight</span>
           </div>
           <h3>Closed-Loop Real-to-Sim-to-Real Twin</h3>
           <p><code>bench_fit.py</code> fits empirical offset, rotation, scale, noise σ, and
@@ -3182,7 +3325,7 @@ def build_html(data: dict[str, Any]) -> str:
         <article class="subcard">
           <div class="subcard-top">
             <span class="subcard-idx">05 / ZERO-SHOT</span>
-            <span class="pill pill-hw">L4 Qwen2.5-VL</span>
+            <span class="pill pill-repo">Repo Verified · L4 VLM</span>
           </div>
           <h3>"Bring Any Object" Semantic / Control Split</h3>
           <p>Cloud L4 <code>Qwen2.5-VL</code> predicts a semantic grab point <code>(x, y)</code> on
@@ -3312,6 +3455,30 @@ def build_html(data: dict[str, Any]) -> str:
           <tbody id="evoTableBody"></tbody>
         </table>
       </div>
+
+      <article class="subcard" id="neuralCorrectorNote" style="margin-top:14px">
+        <div class="subcard-top">
+          <span class="subcard-idx">OPTIONAL LEARNED TRACK · NEURALCORRECTOR (PR #52)</span>
+          <div class="plate-badges">
+            <span class="pill pill-sim"><i class="dot"></i>Sim / L4 Overnight</span>
+            <span class="pill pill-repo"><i class="dot"></i>Hardware Pending --csv Bake</span>
+          </div>
+        </div>
+        <h3>In-Context NeuralCorrector (3-Layer Pre-LN Transformer, &lt;1 ms Pure-NumPy CPU)</h3>
+        <p>
+          <code>benelux_hack.neural_corrector.NeuralCorrector</code> adapts online from the last
+          <code>K = 16</code> taps (~411k params, <code>d_model = 128</code>,
+          <code>nhead = 4</code>) trained overnight on GCP L4 across domain-randomized pose,
+          nonlinear arm fields, directional backlash, bumps, and stray outliers — using the same
+          <code>max_correction_mm = 15</code> and <code>max_outlier_mm = 25</code> guards. Kept out
+          of the pure-stdlib 6-method curve above because checkpoint training runs on L4 GPU;
+          physical Dobot metrics remain pending Friday morning's real <code>--csv</code> bake.
+        </p>
+        <div class="subcard-foot">
+          <span>src/benelux_hack/neural_corrector.py · scripts/train_neural_corrector.py</span>
+          <span>Zero fabricated hardware metrics</span>
+        </div>
+      </article>
     </section>
 
     <!-- 3.2 Real Hardware Breakthrough + Engineering Evidence -->
@@ -3492,7 +3659,7 @@ def build_html(data: dict[str, Any]) -> str:
           <article class="subcard">
             <div class="subcard-top">
               <span class="subcard-idx">TASK VARIATION</span>
-              <span class="pill pill-hw">PR #33 / #51</span>
+              <span class="pill pill-repo">Repo Verified · PR #33 / #51</span>
             </div>
             <h3>Random 0–360° Rotations, Scenes &amp; Lighting</h3>
             <p>Five top-down objects with uniform scaling, non-repeating sequence, randomized
@@ -3504,7 +3671,7 @@ def build_html(data: dict[str, Any]) -> str:
           <article class="subcard">
             <div class="subcard-top">
               <span class="subcard-idx">NOVEL OBJECTS</span>
-              <span class="pill pill-hw">PR #42</span>
+              <span class="pill pill-repo">Repo Verified · PR #42</span>
             </div>
             <h3>Zero-Shot Judge Objects via Cloud L4 VLM</h3>
             <p>Drop a photo of any unseen object to <code>scripts/vlm_server.py</code> (Qwen2.5-VL
@@ -3516,7 +3683,7 @@ def build_html(data: dict[str, Any]) -> str:
           <article class="subcard">
             <div class="subcard-top">
               <span class="subcard-idx">NEW TABLE / STYLUS HEIGHT</span>
-              <span class="pill pill-hw">PR #49</span>
+              <span class="pill pill-repo">Repo Verified · PR #49</span>
             </div>
             <h3>5-Point Capacitive Z-Bed Levelling Probe</h3>
             <p>Unknown stylus length or uneven venue table? Coarse 0.5 mm + fine 0.1 mm capacitive
@@ -3528,7 +3695,7 @@ def build_html(data: dict[str, Any]) -> str:
           <article class="subcard">
             <div class="subcard-top">
               <span class="subcard-idx">CAMERA REPOSITIONING</span>
-              <span class="pill pill-hw">PR #47 / #50</span>
+              <span class="pill pill-repo">Repo Verified · PR #47 / #50</span>
             </div>
             <h3>Self-Posing Dual C920 Field View</h3>
             <p>Move a camera mount at the venue? Each C920 re-estimates its 6-DoF pose live from
@@ -3545,15 +3712,15 @@ def build_html(data: dict[str, Any]) -> str:
       <div class="plate-head">
         <div>
           <div class="plate-kicker">Fig 3.4 · Live Friday Table Verification</div>
-          <h2 class="plate-title">Load Real Hardware Run (<code>results/trials.csv</code>)</h2>
+          <h2 class="plate-title">Load Tap-Bench CSV (<code>results/trials.csv</code>)</h2>
           <p class="plate-sub">
-            100% client-side pure JS — drag and drop a real Friday Dobot + iPad
-            <code>trials.csv</code> to compute live <code>[Measured Hardware]</code> before/after
-            numbers, same-window improvement %, and bump recovery right in this deck.
+            100% client-side pure JS — drag and drop Friday's Dobot + iPad
+            <code>trials.csv</code> (or any tap-bench CSV) to compute before/after error,
+            same-window improvement %, and bump recovery right in this deck.
           </p>
         </div>
         <div class="plate-badges">
-          <span class="pill pill-hw"><i class="dot"></i>Offline Browser Parser</span>
+          <span class="pill pill-repo"><i class="dot"></i>Offline Browser Parser</span>
         </div>
       </div>
 
@@ -3569,9 +3736,10 @@ def build_html(data: dict[str, Any]) -> str:
         </div>
         <div class="subcard" style="min-width:210px">
           <div class="kpi-label">Error-Jump Bump Marker Threshold</div>
-          <input type="range" id="csvBumpSlider" min="1.0" max="6.0" step="0.5" value="2.0">
+          <input type="range" id="csvBumpSlider" min="1.0" max="10.0" step="0.5" value="2.0"
+            aria-label="Error-jump bump marker threshold in millimetres">
           <div class="mono" style="font-size:12px;color:var(--strong)">
-            Jump &gt; <span id="csvBumpVal">2.0 mm</span> above rolling-5
+            Jump &gt; <span id="csvBumpVal">2.0 mm</span> above rolling-5 (10-tap warmup)
           </div>
         </div>
       </div>
