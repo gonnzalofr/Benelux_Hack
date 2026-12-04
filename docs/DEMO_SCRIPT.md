@@ -82,10 +82,14 @@ breaking preflight; watch the live chart on `:8050` on the laptop instead. Use a
    `DOBOT_Z_MIN` in `.env` (allowed `-140` to `-20` mm). Review the dry-run plan and its `floor_z`
    first (nothing moves), then run the first 5-point probe with `--max-travel 6` (matching
    [DOBOT.md](DOBOT.md): with the stylus anchored ~0.5–1 mm above the glass plus the `+5 mm` start
-   gap, `6 mm` reaches a 5.5–6.0 mm gap while capping a missed stylus touch to ≤0.5 mm past the
-   glass; never skip the touch check on the first probe). If the probe stops short in mid-air
-   without registering a touch (for example because the anchor gap was >1 mm), check stylus
-   registration and re-measure the anchor closer to the glass before increasing `--max-travel`:
+   gap, `6 mm` reaches a 5.5–6.0 mm gap; never skip the touch check on the first probe). Because the
+   5-point probe uses one shared `start_z` and one shared `floor_z`, the ~0.5 mm missed-touch cap
+   holds at the anchor (for a 0.5 mm gap on a level tablet); on a tilted tablet, a corner sitting
+   `delta_z` mm higher than the anchor can overshoot by up to `(~0.5 + delta_z)` mm on a missed
+   touch, so lay the iPad flat on the table and check `floor_z` in the dry-run plan before passing
+   `--yes`. If the probe stops short in mid-air without registering a touch (for example because the
+   anchor gap was >1 mm), check stylus registration and re-measure the anchor closer to the glass
+   before increasing `--max-travel`:
 
    ```powershell
    python scripts/tablet_probe.py --anchor-file --max-travel 6          # plan only; review floor_z (nothing moves)
