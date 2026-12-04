@@ -704,6 +704,49 @@ def test_check_calibration_files_uses_explicit_level_and_anchor_paths(tmp_path):
     assert any("tablet_level_3.json" in m for m in fails)
     assert any("tablet_anchor_3.json" in m for m in fails)
 
+    # Explicit level_file rejected by TabletSetup.from_level_file (e.g. {}) must FAIL.
+    empty_level = tmp_path / "tablet_level_empty.json"
+    empty_level.write_text("{}", encoding="utf-8")
+    rep_empty = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep_empty, tmp_path, level_file=empty_level)
+    empty_fails = [r.message for r in rep_empty.results if r.level == "FAIL"]
+    assert any("missing a 'plane' object" in m for m in empty_fails), rep_empty.results
+    assert not any(
+        r.level == "OK" and "tablet_level_empty.json" in r.message for r in rep_empty.results
+    )
+
+    # Default results_dir/tablet_level.json keeps existing summary behavior when not explicit.
+    default_dir = tmp_path / "default_only"
+    default_dir.mkdir()
+    (default_dir / "tablet_level.json").write_text("{}", encoding="utf-8")
+    rep_default = preflight.Reporter(quiet=True)
+    preflight.check_calibration_files(rep_default, default_dir)
+    assert rep_default.failures == 0
+    assert any("present (no height/tilt fields)" in r.message for r in rep_default.results)
+
+
+def test_format_demo_commands_appends_level_file_to_dobot_commands_only(tmp_path):
+    preflight = load_preflight()
+    weights = tmp_path / "neural_best.npz"
+    neural = preflight.NeuralWeights(path=weights, context_len=4)
+    level = tmp_path / "tablet_level_2.json"
+
+    text = preflight.format_demo_commands(
+        trials=100,
+        chart_port=8050,
+        neural=neural,
+        results_dir=tmp_path,
+        level_file=level,
+        now=datetime(2026, 12, 4, 9, 10),
+    )
+    cmd_lines = [line.strip() for line in text.splitlines() if "run_tap_bench.py" in line]
+    affine_line = next(line for line in cmd_lines if "--tapper dobot --corrector affine" in line)
+    neural_line = next(line for line in cmd_lines if "--tapper dobot --corrector neural" in line)
+    sim_line = next(line for line in cmd_lines if "--tapper sim" in line)
+    assert "--level-file " in affine_line and "tablet_level_2.json" in affine_line
+    assert "--level-file " in neural_line and "tablet_level_2.json" in neural_line
+    assert "--level-file" not in sim_line
+
 
 def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, capsys):
     preflight = load_preflight()
@@ -712,12 +755,15 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
     monkeypatch.setattr(config, "ENV_FILE", env_file)
     results_dir = tmp_path / "results"
     results_dir.mkdir()
-    _write_level_json(results_dir / "tablet_level.json", z=-52.0, tilt=0.1)
-    _write_anchor_json(results_dir / "tablet_anchor.json", z=-52.0, tilt=0.1)
+    _write_level_json(results_dir / "tablet_level.json", z=-53.0, tilt=0.1)
+    _write_anchor_json(results_dir / "tablet_anchor.json", z=-53.0, tilt=0.1)
     fresh_level = results_dir / "tablet_level_2.json"
     fresh_anchor = results_dir / "tablet_anchor_2.json"
     _write_level_json(fresh_level, z=-53.0, tilt=0.2)
     _write_anchor_json(fresh_anchor, z=-53.0, tilt=0.2)
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    if has_numpy:
+        _write_tiny_npz(results_dir / "neural_best.npz")
 
     app_srv, app_url, _ = _start_json_server(
         {
@@ -746,8 +792,17 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
         }
     )
     try:
-        env = {"DOBOT_URL": dobot_url}
-        monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: env.get(name))
+        # Local Dobot setup: explicit --level-file flows into printed dobot commands (never sim).
+        local_env = {"DOBOT_PORT": "FAKE_USB", "DOBOT_TABLET_Z": "-53.0"}
+        monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: local_env.get(name))
+        monkeypatch.setattr(
+            preflight.preflight, "list_serial_ports", lambda: {"FAKE_USB": "USB-SERIAL CH340"}
+        )
+        monkeypatch.setattr(
+            preflight.preflight,
+            "package_version",
+            lambda name: "1.0.0" if name == "pydobot" else None,
+        )
 
         rc = preflight.main(
             [
@@ -766,6 +821,42 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
         assert "tablet_level_2.json: centre z=-53.00 mm" in out
         assert "tablet_anchor_2.json: z=-53.00 mm" in out
         assert "stop any chart already on this port" in out
+        dobot_lines = [line for line in out.splitlines() if "--tapper dobot" in line]
+        sim_lines = [line for line in out.splitlines() if "--tapper sim" in line]
+        assert dobot_lines and all(
+            "--level-file " in line and "tablet_level_2.json" in line for line in dobot_lines
+        )
+        assert sim_lines and all("--level-file" not in line for line in sim_lines)
+
+        # Default results_dir/tablet_level.json is also appended to printed local dobot commands.
+        rc_default = preflight.main(["--app-url", app_url, "--results-dir", str(results_dir)])
+        out_default = capsys.readouterr().out
+        assert rc_default == 0, out_default
+        dobot_default = [line for line in out_default.splitlines() if "--tapper dobot" in line]
+        sim_default = [line for line in out_default.splitlines() if "--tapper sim" in line]
+        assert dobot_default and all(
+            "--level-file " in line and "tablet_level.json" in line for line in dobot_default
+        )
+        assert sim_default and all("--level-file" not in line for line in sim_default)
+
+        # Explicit level_file containing {} fails preflight with TabletSetup.from_level_file error.
+        empty_level = results_dir / "tablet_level_empty.json"
+        empty_level.write_text("{}", encoding="utf-8")
+        rc_empty = preflight.main(
+            [
+                "--app-url",
+                app_url,
+                "--results-dir",
+                str(results_dir),
+                "--level-file",
+                str(empty_level),
+                "--anchor-file",
+                str(fresh_anchor),
+            ]
+        )
+        out_empty = capsys.readouterr().out
+        assert rc_empty == 1
+        assert "missing a 'plane' object" in out_empty
 
         # Missing explicit level file fails the gate even though default tablet_level.json exists.
         rc_missing = preflight.main(
@@ -783,6 +874,14 @@ def test_cli_accepts_explicit_level_and_anchor_files(tmp_path, monkeypatch, caps
         out_missing = capsys.readouterr().out
         assert rc_missing == 1
         assert "tablet_level_9.json" in out_missing
+
+        # Remote Dobot (DOBOT_URL): run_tap_bench.py rejects --level-file, so it is omitted.
+        remote_env = {"DOBOT_URL": dobot_url}
+        monkeypatch.setattr(config, "get", lambda name, path=config.ENV_FILE: remote_env.get(name))
+        rc_remote = preflight.main(["--app-url", app_url, "--results-dir", str(results_dir)])
+        out_remote = capsys.readouterr().out
+        assert rc_remote == 0, out_remote
+        assert "--level-file" not in out_remote
     finally:
         for srv in (app_srv, dobot_srv):
             srv.shutdown()

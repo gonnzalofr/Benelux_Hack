@@ -40,6 +40,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benelux_hack import config, preflight  # noqa: E402
+from benelux_hack.dobot import TabletSetup  # noqa: E402
 from benelux_hack.preflight import (  # noqa: E402
     HTTP_TIMEOUT_S,
     NeuralWeights,
@@ -211,9 +212,16 @@ def check_calibration_files(
             )
     else:
         try:
+            if level_file is not None:
+                TabletSetup.from_level_file(level_path)
             record = _load_json_dict(level_path)
-        except (OSError, ValueError) as error:
+        except OSError as error:
             rep.report("FAIL", f"{level_name} is unreadable or invalid JSON ({error})")
+        except ValueError as error:
+            if level_file is not None:
+                rep.report("FAIL", str(error))
+            else:
+                rep.report("FAIL", f"{level_name} is unreadable or invalid JSON ({error})")
         else:
             tilt = finite_number(record.get("tilt_deg"))
             centre = record.get("centre") if isinstance(record.get("centre"), dict) else {}
@@ -345,19 +353,27 @@ def format_demo_commands(
     server_url: str | None = None,
     neural: NeuralWeights | None = None,
     results_dir: Path | None = None,
+    level_file: Path | None = None,
     now: datetime | None = None,
 ) -> str:
     """Return ready-to-paste Friday Demo v1 commands (matching --jump-mm, ?bump=, and --server).
 
     Each run writes its own `trials_<mode>_<YYYYMMDD_HHMM>.csv` so no earlier run is overwritten.
-    The neural command is printed only when `neural` (dry-loaded weights) is given. Omits `--yes`
-    on real-arm commands so `run_tap_bench.py` still prints its safety checklist until the
-    operator explicitly confirms motion.
+    When `level_file` is provided, `--level-file <path>` is appended to the `--tapper dobot`
+    commands (affine and neural) and never to `--tapper sim`. The neural command is printed only
+    when `neural` (dry-loaded weights) is given. Omits `--yes` on real-arm commands so
+    `run_tap_bench.py` still prints its safety checklist until the operator explicitly confirms
+    motion.
     """
     port = _chart_port() if chart_port is None else chart_port
     results = results_dir or (config.REPO_ROOT / "results")
     jump = f"{jump_mm:g}"
     server_flag = f" --server {_quote_shell_arg(server_url)}" if server_url else ""
+    level_flag = (
+        f" --level-file {_quote_shell_arg(display_path(level_file))}"
+        if level_file is not None
+        else ""
+    )
 
     def trials_csv(mode: str) -> str:
         return _quote_shell_arg(display_path(trials_csv_path(mode, results, now)))
@@ -375,14 +391,15 @@ def format_demo_commands(
         "     after confirming approach check, clear workspace, and iPad fullscreen with finger",
         "     mode off):",
         f"     python scripts/run_tap_bench.py --tapper dobot --corrector affine "
-        f"--jump-mm {jump} --trials {trials} --calibrate{server_flag} --out {affine_csv}",
+        f"--jump-mm {jump} --trials {trials} --calibrate{server_flag}{level_flag} "
+        f"--out {affine_csv}",
     ]
     if neural is not None:
         weights = _quote_shell_arg(display_path(neural.path))
         lines += [
             "  3b. Tonight's neural corrector (same checklist; restart the chart on its CSV):",
             f"     python scripts/run_tap_bench.py --tapper dobot --corrector neural "
-            f"--weights {weights} --trials {trials} --calibrate{server_flag} "
+            f"--weights {weights} --trials {trials} --calibrate{server_flag}{level_flag} "
             f"--out {trials_csv('neural')}",
         ]
     else:
@@ -842,6 +859,18 @@ def main(argv: list[str] | None = None) -> int:
         anchor_file=args.anchor_file,
         timeout=args.timeout,
     )
+    results = args.results_dir or (config.REPO_ROOT / "results")
+    default_level = results / "tablet_level.json"
+    selected_level: Path | None
+    if config.get("DOBOT_URL"):
+        # run_tap_bench.py rejects --level-file when DOBOT_URL is active (Jetson keeps its own z).
+        selected_level = None
+    elif args.level_file is not None:
+        selected_level = args.level_file
+    elif default_level.is_file():
+        selected_level = default_level
+    else:
+        selected_level = None
     print()
     print(
         format_demo_commands(
@@ -850,6 +879,7 @@ def main(argv: list[str] | None = None) -> int:
             server_url=resolved_app,
             neural=neural,
             results_dir=args.results_dir,
+            level_file=selected_level,
         )
     )
     if not rep.failures:

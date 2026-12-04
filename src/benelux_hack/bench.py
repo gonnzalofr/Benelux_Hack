@@ -13,7 +13,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -555,23 +554,13 @@ class MapCorrector:
             self.map.update(command, leftover)
 
 
-def _open_non_overwriting(path: Path) -> tuple[Path, TextIO]:
-    """Atomically create `path` (or `<stem>_2<suffix>`, `_3`, ...) with exclusive mode `'x'`."""
-    for n in range(1, 1000):
-        candidate = path if n == 1 else path.with_name(f"{path.stem}_{n}{path.suffix}")
-        try:
-            return candidate, candidate.open("x", newline="", encoding="utf-8")
-        except FileExistsError:
-            continue
-    raise FileExistsError(f"no free file name next to {path}")
-
-
 class TrialLog:
     """Writes `results/trials.csv` (columns in LOG_COLUMNS), one flushed row per tap.
 
-    Reruns of the default log (`DEFAULT_LOG`) overwrite as before. Non-default paths never
-    truncate an existing CSV: if the file already exists at open time, a free `_2`, `_3`, ...
-    sibling is created atomically instead.
+    Reruns of the default log (`DEFAULT_LOG`) overwrite as before. Non-default paths are opened
+    with exclusive mode `'x'` so an existing trial CSV is never truncated and cannot diverge from
+    printed `live_chart.py --csv` / `bench_fit` commands; a collision raises `FileExistsError`
+    before anything is written.
     """
 
     def __init__(self, path: Path = DEFAULT_LOG, *, overwrite: bool | None = None) -> None:
@@ -580,17 +569,17 @@ class TrialLog:
         allow_overwrite = (
             (target.resolve() == DEFAULT_LOG.resolve()) if overwrite is None else overwrite
         )
+        self.path = target
         if allow_overwrite:
-            self.path = target
             self._file: TextIO = target.open("w", newline="", encoding="utf-8")
         else:
-            self.path, self._file = _open_non_overwriting(target)
-            if self.path != target:
-                print(
-                    f"warning: {target} already exists; writing trials to {self.path} instead "
-                    "(earlier run preserved)",
-                    file=sys.stderr,
-                )
+            try:
+                self._file = target.open("x", newline="", encoding="utf-8")
+            except FileExistsError:
+                raise FileExistsError(
+                    f"trial CSV already exists and will not be overwritten: {target} "
+                    "(re-run morning_setup.py --plan-data-run or pass a fresh --out path)"
+                ) from None
         self._writer = csv.writer(self._file)
         self._writer.writerow(LOG_COLUMNS)
 

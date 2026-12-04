@@ -153,24 +153,23 @@ def test_trial_log_writes_plan_columns(tmp_path):
     assert rows[0]["time"] == "12.500"
 
 
-def test_trial_log_never_truncates_existing_non_default_csv_but_keeps_default_rerun_behavior(
-    tmp_path, monkeypatch, capsys
+def test_trial_log_refuses_existing_non_default_csv_but_keeps_default_rerun_behavior(
+    tmp_path, monkeypatch
 ):
     from benelux_hack import bench as bench_mod
 
-    # Non-default timestamped CSV from a printed plan must never overwrite an earlier run.
+    # Non-default timestamped CSV from a printed plan must fail cleanly instead of truncating or
+    # silently diverging from printed live_chart.py / bench_fit commands.
     planned = tmp_path / "trials_affine_20261204_0910.csv"
     with TrialLog(planned) as first:
         first.write(1, (220.0, 0.0), (220.0, 0.0), (221.0, 0.0), at=1.0)
     first_bytes = planned.read_bytes()
 
-    with TrialLog(planned) as second:
-        assert second.path == tmp_path / "trials_affine_20261204_0910_2.csv"
-        second.write(2, (220.0, 0.0), (220.0, 0.0), (220.5, 0.0), at=2.0)
+    with pytest.raises(FileExistsError, match="already exists and will not be overwritten"):
+        TrialLog(planned)
 
     assert planned.read_bytes() == first_bytes
-    assert len(list(csv.DictReader(second.path.open(encoding="utf-8")))) == 1
-    assert "already exists" in capsys.readouterr().err
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["trials_affine_20261204_0910.csv"]
 
     # Reruns of the default log (DEFAULT_LOG) still overwrite as before.
     default_log = tmp_path / "default_trials.csv"
