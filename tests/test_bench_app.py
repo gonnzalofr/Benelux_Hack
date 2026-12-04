@@ -1001,3 +1001,149 @@ def test_app_client_bounds_reads_wraps_bad_json_bypasses_proxy_and_closes_http_e
         client.current()
     assert closed["count"] == 1
     assert len(read_sizes) == 1 and read_sizes[0] is not None and read_sizes[0] > 0
+
+
+# -- run_tap_bench.py CLI bounds, collinear calibration, and NeuralCorrector centre ----------
+
+
+@pytest.mark.parametrize(
+    ("flag_args", "expected_err"),
+    [
+        (["--trials", "0"], "--trials must be >= 1"),
+        (["--trials", "-5"], "--trials must be >= 1"),
+        (["--delay", "-0.1"], "--delay must be a finite number >= 0"),
+        (["--delay", "nan"], "--delay must be a finite number >= 0"),
+        (["--delay", "inf"], "--delay must be a finite number >= 0"),
+        (["--timeout", "0"], "--timeout must be a finite number > 0"),
+        (["--timeout", "-1"], "--timeout must be a finite number > 0"),
+        (["--timeout", "nan"], "--timeout must be a finite number > 0"),
+        (["--timeout", "inf"], "--timeout must be a finite number > 0"),
+    ],
+)
+def test_cli_rejects_invalid_trials_delay_and_timeout(flag_args, expected_err, capsys):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit) as exc_info:
+        script.main(["--tapper", "sim", *flag_args])
+    assert exc_info.value.code == 2
+    assert expected_err in capsys.readouterr().err
+
+
+def test_cli_validates_server_url_and_defers_default_url_resolution(tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench()
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.delenv("APP_URL", raising=False)
+    monkeypatch.setenv("APP_PORT", "99999")
+
+    # Bad APP_PORT in env must not crash parse_args when --server is explicitly provided.
+    assert script.main(["--tapper", "dobot", "--server", "http://unused"]) == 2
+    capsys.readouterr()
+
+    # Bad APP_PORT when --server is omitted exits 1 cleanly (not an uncaught ValueError).
+    rc_env = script.main(["--tapper", "sim", "--trials", "1", "--out", str(tmp_path / "a.csv")])
+    assert rc_env == 1
+    assert "Bad server URL" in capsys.readouterr().out
+
+    # Unsafe --server scheme or invalid port exits 1 cleanly.
+    for bad_server in ("file:///etc/passwd", "http://127.0.0.1:70000"):
+        rc = script.main(
+            [
+                "--tapper",
+                "sim",
+                "--trials",
+                "1",
+                "--server",
+                bad_server,
+                "--out",
+                str(tmp_path / "b.csv"),
+            ]
+        )
+        assert rc == 1
+        assert "Bad server URL" in capsys.readouterr().out
+
+
+def test_cli_exits_cleanly_on_collinear_calibration_taps(client, tmp_path, monkeypatch, capsys):
+    script = _load_run_tap_bench()
+
+    class CollinearTapper:
+        def __init__(self, c, _tablet) -> None:
+            self.client = c
+
+        def tap(self, trial_id, _command_mm) -> None:
+            self.client.post_tap(trial_id, (0.5, 0.5), SIZE_PX)
+
+    monkeypatch.setattr(script, "AppClient", lambda _url: client)
+    monkeypatch.setattr(script, "SimTapper", CollinearTapper)
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--calibrate",
+            "--trials",
+            "1",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 1
+    assert "Stopped:" in capsys.readouterr().out
+
+
+def test_make_corrector_and_calibrate_pass_calibrated_centre_to_neural_corrector(
+    client, tmp_path, monkeypatch
+):
+    pytest.importorskip("numpy")
+    from benelux_hack.bench import real_tablet
+    from benelux_hack.neural_corrector import NeuralCorrector, NumpyTransformerWeights
+
+    script = _load_run_tap_bench()
+    weights = NumpyTransformerWeights.random_init(
+        d_model=16, nhead=2, num_layers=1, d_ff=32, context_len=4, seed=7, centre_mm=(220.0, 0.0)
+    )
+    npz_path = tmp_path / "model.npz"
+    weights.save_npz(npz_path)
+
+    # 1) make_corrector passes the frame's actual centre to NeuralCorrector (not hardcoded 220, 0).
+    shifted_frame = real_tablet().frame((245.0, -18.5))
+    direct = script.make_corrector("neural", shifted_frame, weights=npz_path)
+    assert isinstance(direct, NeuralCorrector)
+    assert direct.centre == pytest.approx((245.0, -18.5))
+
+    # 2) main() with --calibrate updates the preloaded NeuralCorrector to the calibrated centre.
+    created: list[NeuralCorrector] = []
+    real_make = script.make_corrector
+
+    def spy_make(*args, **kwargs):
+        c = real_make(*args, **kwargs)
+        if isinstance(c, NeuralCorrector):
+            created.append(c)
+        return c
+
+    monkeypatch.setattr(script, "AppClient", lambda _url: client)
+    monkeypatch.setattr(script, "make_corrector", spy_make)
+    monkeypatch.setattr(
+        script,
+        "SimTablet",
+        lambda seed=0: quiet_tablet(offset_mm=(12.0, -7.0), rotation_deg=0.0, scale=1.0),
+    )
+    rc = script.main(
+        [
+            "--tapper",
+            "sim",
+            "--calibrate",
+            "--corrector",
+            "neural",
+            "--weights",
+            str(npz_path),
+            "--trials",
+            "2",
+            "--server",
+            "http://fake",
+            "--out",
+            str(tmp_path / "trials.csv"),
+        ]
+    )
+    assert rc == 0
+    assert len(created) == 1
+    assert created[0].centre == pytest.approx((208.0, 7.0), abs=1e-2)
