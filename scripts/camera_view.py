@@ -5,7 +5,7 @@
     python scripts/camera_view.py --cams 0                    # a webcam on this laptop
     python scripts/camera_view.py --results ../Benelux_Hack/results   # another checkout's files
 
-http://127.0.0.1:8090/ shows each camera (detected ChArUco corners, the screen outline and axes
+http://127.0.0.1:8080/ shows each camera (detected ChArUco corners, the screen outline and axes
 from the live pose, object markers and where their 3D position reprojects) next to a 3D view of
 the field: the tablet, the board, every camera's frustum and the patch of table it sees, and
 the objects with markers 90-99, triangulated from all cameras that see them.
@@ -67,7 +67,7 @@ from benelux_hack.vision import (  # noqa: E402
 )
 
 PAGE = config.REPO_ROOT / "viz" / "camera_view.html"
-DEFAULT_PORT = 8090
+DEFAULT_PORT = 8080  # avoids colliding with VLM tunnel port 8090 (preflight.CAMERA_VIEW_PORT)
 PREVIEW_WIDTH = 960  # JPEG width sent to the page; overlays use full-resolution pixels
 IPAD_11_PX = (2360, 1640)
 MAX_POST_BYTES = 65536
@@ -409,7 +409,11 @@ def camera_worker(hub: Hub, name: str, opener) -> None:
 
 
 def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingHTTPServer:
+    loopback_bound = _is_loopback_host(host)
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             path = urlsplit(self.path).path
             if path in ("/", "/index.html"):
@@ -445,28 +449,33 @@ def make_server(host: str, port: int, hub: Hub, page: Path = PAGE) -> ThreadingH
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 )
                 return
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if loopback_bound:
+                host_name = urlsplit(f"//{host_hdr}").hostname or ""
+                if not _is_loopback_host(host_name):
+                    self._send_json(
+                        {"ok": False, "message": "Host must be localhost"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
             origin = self.headers.get("Origin")
             if origin is not None:
-                host_hdr = (self.headers.get("Host") or "").strip().lower()
                 if urlsplit(origin).netloc.lower() != host_hdr:
                     self._send_json(
                         {"ok": False, "message": "cross-origin POST refused"},
                         HTTPStatus.FORBIDDEN,
                     )
                     return
-            try:
-                raw_len = self.headers.get("Content-Length")
-                length = int(raw_len) if raw_len is not None else 0
-            except ValueError:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                length = 0
+            elif not (raw_len.isascii() and raw_len.isdigit()):
                 self._send_json(
                     {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
                 )
                 return
-            if length < 0:
-                self._send_json(
-                    {"ok": False, "message": "invalid Content-Length"}, HTTPStatus.BAD_REQUEST
-                )
-                return
+            else:
+                length = int(raw_len)
             if length > MAX_POST_BYTES:
                 self._send_json(
                     {

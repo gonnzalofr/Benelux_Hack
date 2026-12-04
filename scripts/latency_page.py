@@ -107,6 +107,8 @@ def page() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def do_GET(self):  # noqa: N802 (http.server naming)
         path = urlsplit(self.path).path
         if path == "/time":
@@ -130,15 +132,31 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
 
+def default_port() -> int:
+    raw = config.get("LATENCY_PORT")
+    if raw is None:
+        return DEFAULT_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        raise SystemExit(f"LATENCY_PORT must be a number, got {raw!r}") from None
+    if not (1 <= port <= 65535):
+        raise SystemExit(f"LATENCY_PORT must be between 1 and 65535, got {port}")
+    return port
+
+
 def main() -> None:
-    port = int(config.get("LATENCY_PORT") or DEFAULT_PORT)
+    port = default_port()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.daemon_threads = True
     server.page = page()
     print(f"latency clock on http://0.0.0.0:{port}/ - open http://LAPTOP-IP:{port}/ on the tablet")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

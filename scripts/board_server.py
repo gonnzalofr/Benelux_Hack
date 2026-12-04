@@ -93,6 +93,8 @@ def make_server(
     host: str, port: int, mm_per_px: float, spec_file: Path = SPEC_FILE
 ) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             url = urlsplit(self.path)
             if url.path == "/":
@@ -136,7 +138,9 @@ def make_server(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
 
 
 def main() -> int:
@@ -147,6 +151,8 @@ def main() -> int:
         "--host", default="0.0.0.0", help="0.0.0.0 so the tablet on the same Wi-Fi can open it"
     )
     args = parser.parse_args()
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
     if not math.isfinite(args.ppi) or args.ppi <= 0:
         parser.error("--ppi must be a finite number > 0")
     mm_per_px = ppi_to_mm_per_px(args.ppi)

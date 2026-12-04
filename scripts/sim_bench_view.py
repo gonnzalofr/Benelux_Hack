@@ -295,21 +295,35 @@ class SimBenchSession:
             return self._snapshot_unlocked()
 
 
+def _parse_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
 def _parse_target(payload: dict[str, Any]) -> Point | None:
     if "target_mm" in payload and payload["target_mm"] is not None:
         raw = payload["target_mm"]
         if not isinstance(raw, list) or len(raw) != 2:
             raise ValueError("target_mm must be a [x_mm, y_mm] pair")
-        return (float(raw[0]), float(raw[1]))
+        return (_parse_float(raw[0], "target_mm[0]"), _parse_float(raw[1], "target_mm[1]"))
     if "target_x_mm" in payload or "target_y_mm" in payload:
         if "target_x_mm" not in payload or "target_y_mm" not in payload:
             raise ValueError("both target_x_mm and target_y_mm are required")
-        return (float(payload["target_x_mm"]), float(payload["target_y_mm"]))
+        return (
+            _parse_float(payload["target_x_mm"], "target_x_mm"),
+            _parse_float(payload["target_y_mm"], "target_y_mm"),
+        )
     return None
 
 
 def make_handler(session: SimBenchSession) -> type[BaseHTTPRequestHandler]:
     class SimViewHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -326,12 +340,14 @@ def make_handler(session: SimBenchSession) -> type[BaseHTTPRequestHandler]:
             )
 
         def _read_json(self) -> dict[str, Any]:
-            raw_len = self.headers.get("Content-Length", "0")
-            try:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                length = 0
+            elif not (raw_len.isascii() and raw_len.isdigit()):
+                raise ValueError("invalid Content-Length header")
+            else:
                 length = int(raw_len)
-            except ValueError as error:
-                raise ValueError("invalid Content-Length header") from error
-            if length < 0 or length > MAX_BODY_BYTES:
+            if length > MAX_BODY_BYTES:
                 raise ValueError("request body too large")
             if length == 0:
                 return {}
@@ -367,8 +383,8 @@ def make_handler(session: SimBenchSession) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, session.step(target))
                     return
                 if path == "/api/bump":
-                    shift = float(body.get("shift_mm", 4.0))
-                    rot = float(body.get("rotation_deg", 1.0))
+                    shift = _parse_float(body.get("shift_mm", 4.0), "shift_mm")
+                    rot = _parse_float(body.get("rotation_deg", 1.0), "rotation_deg")
                     self._send_json(HTTPStatus.OK, session.bump(shift_mm=shift, rotation_deg=rot))
                     return
                 if path == "/api/reset":
@@ -389,7 +405,9 @@ def make_handler(session: SimBenchSession) -> type[BaseHTTPRequestHandler]:
 
 def make_server(host: str, port: int, session: SimBenchSession) -> ThreadingHTTPServer:
     """Create a `ThreadingHTTPServer` bound to `(host, port)` serving `session`."""
-    return ThreadingHTTPServer((host, port), make_handler(session))
+    server = ThreadingHTTPServer((host, port), make_handler(session))
+    server.daemon_threads = True
+    return server
 
 
 def default_port() -> int:
