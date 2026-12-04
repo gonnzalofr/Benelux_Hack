@@ -2744,7 +2744,7 @@ JS_BLOCK = r"""
     const tapsLabel = isBaked ? "Baked CSV Taps" : "Loaded CSV Taps";
     const fileLabel = state.csvFileName || s.filename || csvBaseName(s.path) || "trials.csv";
     const sourcePill = isBaked
-      ? '<span class="pill pill-hw"><i class="dot"></i>Baked Run (--csv)</span>'
+      ? '<span class="pill pill-repo"><i class="dot"></i>Baked Run (--csv)</span>'
       : '<span class="pill pill-repo"><i class="dot"></i>Local CSV Upload</span>';
 
     out.innerHTML =

@@ -596,6 +596,7 @@ def test_showcase_honesty_rubric_fig34_and_regenerated_html(tmp_path: Path):
         assert '<span class="pill pill-hw">L4 Qwen2.5-VL</span>' not in text
         assert '<span class="pill pill-hw">PR #42</span>' not in text
         assert '<span class="pill pill-hw">PR #49</span>' not in text
+        assert '<span class="pill pill-hw"><i class="dot"></i>Baked Run (--csv)</span>' not in text
 
         # No stale PR #52 status or conflicting legacy test counts
         assert "PR #52 in review" not in text
