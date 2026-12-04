@@ -307,7 +307,7 @@ def _retry(client, tapper, **kw):
     )
 
 
-def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
+def test_retry_re_taps_the_same_trial_after_a_lost_touch(tmp_path):
     app = FakeApp()
     client = _client_for(app)
     tapper = FlakyTapper(client, [LOST])
@@ -316,7 +316,9 @@ def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
         trial, error, retries = _retry(
             client, tapper, log=log, max_retries=2, on_retry=lambda *a: seen.append(a)
         )
-    assert retries == 1 and trial.trial_id == 2  # the timed-out trial 1 is abandoned
+    # The picture only changes after a registered tap: same trial 1, one /api/next in all.
+    assert retries == 1 and trial.trial_id == 1 and app.trial_id == 1
+    assert tapper.taps == 2
     assert error < 5.0
     assert seen[0][:2] == (1, 2) and isinstance(seen[0][2], TouchTimeout)
     assert "no tap for trial 1" in str(seen[0][2])
@@ -325,13 +327,79 @@ def test_retry_recovers_from_a_lost_touch_on_a_fresh_trial(tmp_path):
 
 
 def test_retry_is_off_by_default_and_gives_up_after_the_limit():
-    client = _client_for(FakeApp())
+    app = FakeApp()
+    client = _client_for(app)
     with pytest.raises(TouchTimeout):
         _retry(client, FlakyTapper(client, [LOST]))
+    assert app.trial_id == 1
     tapper = FlakyTapper(client, [LOST, LOST, LOST])
     with pytest.raises(TouchTimeout):
         _retry(client, tapper, max_retries=2)
     assert tapper.taps == 3
+    assert app.trial_id == 2  # one new picture per call: giving up never shows another one
+
+
+def _count_nexts(app):
+    """Wrap `app.handle` so the returned list grows by one per POST /api/next."""
+    nexts, real = [], app.handle
+
+    def handle(method, path, body=None):
+        if (method, path.split("?")[0]) == ("POST", "/api/next"):
+            nexts.append(path)
+        return real(method, path, body)
+
+    app.handle = handle
+    return nexts
+
+
+def test_a_late_touch_is_scored_instead_of_tapping_again(tmp_path):
+    app = FakeApp()
+    nexts = _count_nexts(app)
+    client = _client_for(app)
+    client._call = app.handle
+    inner = SimTapper(client, SimTablet(nonlinearity_mm=0.0, noise_mm=0.0))
+    late = []
+
+    class LateTapper:
+        """The first tap's touch reaches the app only after the wait timed out."""
+
+        def __init__(self):
+            self.taps = 0
+
+        def tap(self, trial_id, command_mm):
+            self.taps += 1
+            late.append((trial_id, command_mm))
+
+    tapper = LateTapper()
+
+    def deliver_late_touch():  # runs after the timeout, before the re-tap
+        inner.tap(*late[0])
+
+    with TrialLog(tmp_path / "trials.csv") as log:
+        trial, error, retries = _retry(
+            client, tapper, log=log, max_retries=2, before_retry=deliver_late_touch
+        )
+    assert retries == 1 and trial.trial_id == 1
+    assert tapper.taps == 1  # scored the late touch: no second tap
+    assert len(nexts) == 1  # and no new picture between the attempts
+    assert error < 5.0
+    rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2 and rows[1].startswith("1,")
+
+
+def test_a_re_tap_stops_if_the_tablet_moved_on_to_another_trial():
+    from benelux_hack.bench_app import AppError
+
+    app = FakeApp()
+    client = _client_for(app)
+    tapper = FlakyTapper(client, [LOST])
+
+    def someone_else_calls_next():
+        app.handle("POST", "/api/next", {})
+
+    with pytest.raises(AppError, match="shows trial 2, not trial 1"):
+        _retry(client, tapper, max_retries=2, before_retry=someone_else_calls_next)
+    assert tapper.taps == 1
 
 
 def test_retry_does_not_repeat_a_finished_tap_on_other_timeouts(tmp_path):
@@ -510,6 +578,9 @@ def test_cli_level_file_reaches_the_local_arm_and_the_frame(tmp_path, monkeypatc
             raise WorkspaceError("stop after the first tap")
 
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
+    # config.get's default path was bound at import: keep this laptop's .env (e.g. its
+    # DOBOT_PRESS_MM) from coming back after the delenv calls below.
+    monkeypatch.setattr(config, "load_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("DOBOT_URL", raising=False)
     monkeypatch.delenv("DOBOT_PRESS_MM", raising=False)
     monkeypatch.delenv("DOBOT_HOVER_MM", raising=False)
@@ -645,3 +716,37 @@ def test_cli_sim_combines_neural_corrector_with_vlm(tmp_path, monkeypatch, capsy
     assert "VLM targets: 4/4 used (1 queries, 3 cached, 0 fallbacks" in out
     rows = (tmp_path / "trials.csv").read_text(encoding="utf-8").splitlines()
     assert len(rows) == 5
+
+
+def test_a_lost_position_model_is_never_retried():
+    from benelux_hack.dobot import ArmPositionError
+
+    client = _client_for(FakeApp())
+    recovered = []
+    tapper = FlakyTapper(client, [ArmPositionError("blocked")])
+    with pytest.raises(ArmPositionError):
+        _retry(client, tapper, max_retries=3, recover=lambda: recovered.append(1))
+    assert tapper.taps == 1 and not recovered  # stop: no recovery motion, no second tap
+
+
+def test_a_dobot_error_is_retried_once_until_a_trial_succeeds():
+    from benelux_hack.bench_app import DobotRetryGate
+
+    client = _client_for(FakeApp())
+    gate = DobotRetryGate()
+    recover = lambda: None  # noqa: E731
+    # Two arm failures in a row: the second is not retried, even with retries left.
+    tapper = FlakyTapper(client, [DobotError("no reply"), DobotError("no reply")])
+    with pytest.raises(DobotError):
+        _retry(client, tapper, max_retries=3, recover=recover, dobot_retry_gate=gate)
+    assert tapper.taps == 2
+    # The gate is per run: still used up for the next trial, until one succeeds.
+    gate = DobotRetryGate()
+    tapper = FlakyTapper(client, [DobotError("no reply")])
+    assert _retry(client, tapper, max_retries=3, recover=recover, dobot_retry_gate=gate)[2] == 1
+    assert gate.open  # the good trial reopened it
+    tapper = FlakyTapper(client, [DobotError("no reply")])
+    assert _retry(client, tapper, max_retries=3, recover=recover, dobot_retry_gate=gate)[2] == 1
+    # Lost touches are not arm failures: they keep their own retry budget.
+    tapper = FlakyTapper(client, [LOST, LOST])
+    assert _retry(client, tapper, max_retries=3, dobot_retry_gate=gate)[2] == 2

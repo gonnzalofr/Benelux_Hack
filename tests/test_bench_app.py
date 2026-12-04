@@ -1,6 +1,8 @@
 import csv
 import importlib.util
 import json
+import os
+import random
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +13,7 @@ import pytest
 
 from benelux_hack import config
 from benelux_hack.bench import (
+    CALIBRATION_INSET_MM,
     AffineCorrector,
     MapCorrector,
     MeanOffsetCorrector,
@@ -525,6 +528,74 @@ def test_run_checks_viewport_on_retry_loop_when_pause_control_is_active(app, cli
     assert tap_count == 6
 
 
+class _ArmLikeTapper:
+    """Taps like the simulator but is not a `SimTapper`, as the real Dobot tapper isn't."""
+
+    def __init__(self, client, tablet):
+        self.inner = SimTapper(client, tablet)
+
+    def tap(self, trial_id, command_mm):
+        self.inner.tap(trial_id, command_mm)
+
+
+def _assert_fits(frame, tablet):
+    for command in [(200.0, 30.0), (250.0, -60.0)]:
+        touch = px_to_norm(tablet.tap(command), SIZE_PX)
+        assert norm_to_mm(frame, touch) == pytest.approx(command, abs=1e-6)
+
+
+def test_calibration_shows_each_corner_on_the_calibration_screen(client, monkeypatch):
+    import benelux_hack.bench_app as bench_app
+
+    shown = []
+    monkeypatch.setattr(
+        bench_app, "show_calibration_step", lambda *a, **kw: shown.append((a, kw)) or True
+    )
+    guess, tablet = nominal_frame(), quiet_tablet(offset_mm=(4.0, -3.0), rotation_deg=2.0)
+    frame = calibrate_via_app(client, _ArmLikeTapper(client, tablet), guess, 1.0, inset_px=100.0)
+    _assert_fits(frame, tablet)
+    w, h = guess.size_px
+    assert [a for a, _ in shown] == [("corners", k, 4) for k in (1, 2, 3, 4)]
+    # The whole plan every time (all 4 corners drawn from the first tap on), in tap order.
+    expected = [(x / w, y / h) for x, y in guess.corners_px(100.0)]
+    for _, kw in shown:
+        assert kw["targets"] == [pytest.approx(m) for m in expected]
+        assert kw["server"] == "http://fake"
+
+
+@pytest.mark.parametrize("failure", ["helper raises", "server unreachable"])
+def test_calibration_goes_on_when_the_screen_fails(client, monkeypatch, capsys, failure):
+    import benelux_hack.bench_app as bench_app
+    from benelux_hack import screen
+
+    if failure == "helper raises":
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("screen helper broke")
+
+        monkeypatch.setattr(bench_app, "show_calibration_step", broken)
+    else:
+
+        def unreachable(url, body, timeout):
+            raise screen.ScreenError(f"no app server ({url})")
+
+        monkeypatch.setattr(screen, "_request", unreachable)
+        monkeypatch.setattr(screen, "_calib_warned", set())
+    tablet = quiet_tablet(offset_mm=(4.0, -3.0), rotation_deg=2.0)
+    frame = calibrate_via_app(client, _ArmLikeTapper(client, tablet), nominal_frame(), 1.0)
+    _assert_fits(frame, tablet)
+    assert "calibration screen not updated" in capsys.readouterr().err
+
+
+def test_simulated_calibration_leaves_the_tablet_screen_alone(client, monkeypatch):
+    import benelux_hack.bench_app as bench_app
+
+    shown = []
+    monkeypatch.setattr(bench_app, "show_calibration_step", lambda *a, **kw: shown.append(a))
+    calibrate_via_app(client, SimTapper(client, quiet_tablet()), nominal_frame(), timeout=1.0)
+    assert shown == []
+
+
 def _load_run_tap_bench():
     spec = importlib.util.spec_from_file_location("run_tap_bench", SCRIPT)
     script = importlib.util.module_from_spec(spec)
@@ -720,7 +791,7 @@ def test_dobot_guess_is_the_ipad_and_sim_keeps_its_tablet(monkeypatch):
     monkeypatch.setenv("TABLET_PPI", "264")
     frame, inset_px = script.frame_guess("dobot")
     assert frame.size_px == (2360, 1640)
-    assert inset_px * 25.4 / 264 == pytest.approx(19.0)
+    assert inset_px * 25.4 / 264 == pytest.approx(CALIBRATION_INSET_MM)
     frame, inset_px = script.frame_guess("sim")
     assert frame == nominal_frame()
     assert inset_px == 100.0
@@ -737,8 +808,9 @@ def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch)
     frame, inset_px = script.frame_guess("dobot")
     script.check_calibration_plan(frame, inset_px, arm)
 
-    # Low TABLET_PPI pushes near corners below x=150: refused before any tap or app trial.
-    monkeypatch.setenv("TABLET_PPI", "233.9")
+    # Low TABLET_PPI makes the screen look bigger: the near corners land below x=150 (and the far
+    # ones out of reach) even 30 mm in. Refused before any tap or app trial.
+    monkeypatch.setenv("TABLET_PPI", "200")
     frame, inset_px = script.frame_guess("dobot")
     with pytest.raises(WorkspaceError):
         script.check_calibration_plan(frame, inset_px, arm)
@@ -752,6 +824,43 @@ def test_dobot_calibration_preflight_catches_bad_ppi_before_tapping(monkeypatch)
     assert (
         script.main(["--tapper", "dobot", "--calibrate", "--yes", "--server", "http://unused"]) == 1
     )
+
+
+@pytest.mark.parametrize("probe_shown", [True, False])
+def test_real_arm_calibration_uses_the_probe_screen_and_always_restores_the_app(
+    client, tmp_path, monkeypatch, probe_shown
+):
+    import argparse
+
+    script = _load_run_tap_bench()
+    screens = []
+    monkeypatch.setattr(
+        script, "show_probe_screen", lambda url: screens.append(("probe", url)) or probe_shown
+    )
+    monkeypatch.setattr(
+        script,
+        "try_set_screen",
+        lambda mode, wait=2.0, server=None: screens.append((mode, server)) or True,
+    )
+
+    def stuck(*args, **kwargs):
+        screens.append("corner taps")
+        raise DobotError("arm stuck on a corner tap")
+
+    monkeypatch.setattr(script, "run_calibration_via_app", stuck)
+    args = argparse.Namespace(tapper="dobot", calibrate=True, timeout=1.0, out=tmp_path / "t.csv")
+    with pytest.raises(DobotError, match="corner tap"):
+        script.run(args, client, object(), None, frame=nominal_frame(), inset_px=100.0)
+    calm = [("probe", "http://fake"), "corner taps"]
+    # Back on the app screen even though calibration failed (also when probe was refused: the
+    # restore runs in the finally whatever the switch did, so Ctrl+C mid-switch is undone too).
+    assert screens == calm + [("app", "http://fake")]
+
+    # The simulator (a SimTablet) never touches the real tablet's screen.
+    screens.clear()
+    with pytest.raises(DobotError):
+        script.run(args, client, object(), SimTablet(), frame=nominal_frame(), inset_px=100.0)
+    assert screens == ["corner taps"]
 
 
 def test_main_uses_remote_dobot_when_dobot_url_is_set(client, tmp_path, monkeypatch, capsys):
@@ -798,6 +907,7 @@ def test_main_uses_remote_dobot_when_dobot_url_is_set(client, tmp_path, monkeypa
             "--tapper",
             "dobot",
             "--yes",
+            "--no-pencil-check",  # this fake always answers trial 1; the check is tested below
             "--trials",
             "1",
             "--server",
@@ -811,6 +921,76 @@ def test_main_uses_remote_dobot_when_dobot_url_is_set(client, tmp_path, monkeypa
     assert used_remote[1][0] == "tap"
     assert used_remote[2] == ("exit", None)
     assert "Dobot service at http://127.0.0.1:8070" in capsys.readouterr().out
+
+
+def test_pencil_check_taps_the_centre_once_and_names_the_pencil_when_nothing_registers(client):
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+    w, h = frame.size_px
+    taps = []
+
+    class Registers:
+        def tap(self, trial_id, mm):
+            taps.append(mm)
+            client.post_tap(trial_id, mm_to_norm(frame, mm), frame.size_px)
+
+    class DeadPencil:
+        def tap(self, trial_id, mm):
+            taps.append(mm)  # the arm presses the glass, the iPad feels nothing
+
+    class WakesOnSecondTap(Registers):
+        def tap(self, trial_id, mm):
+            if len(taps) == 0:
+                taps.append(mm)  # the touch that wakes the pencil is lost
+            else:
+                super().tap(trial_id, mm)
+
+    script.pencil_check(client, Registers(), frame, timeout=2.0)
+    assert taps == [pytest.approx(frame.to_mm((w / 2, h / 2)))]  # one tap when it registers
+    taps.clear()
+    script.pencil_check(client, WakesOnSecondTap(), frame, timeout=0.3)
+    assert len(taps) == 2  # a sleeping pencil gets a second tap
+    taps.clear()
+    with pytest.raises(script.PencilCheckFailed, match="Apple Pencil charged"):
+        script.pencil_check(client, DeadPencil(), frame, timeout=0.3)
+    assert len(taps) == script.PENCIL_CHECK_TAPS  # then it stops
+
+
+def test_pencil_check_re_taps_the_same_trial_and_counts_a_late_touch(app, client):
+    script = _load_run_tap_bench()
+    frame = nominal_frame()
+    ids = []
+
+    class DeadPencil:
+        def tap(self, trial_id, mm):
+            ids.append(trial_id)
+
+    with pytest.raises(script.PencilCheckFailed):
+        script.pencil_check(client, DeadPencil(), frame, timeout=0.1)
+    assert ids == [1, 1] and app.trial_id == 1  # no new picture without a registered tap
+
+    ids.clear()
+    pending = []
+
+    class LateTouch:
+        def tap(self, trial_id, mm):
+            ids.append(trial_id)
+            pending.append((trial_id, mm))
+
+    real_wait = client.wait_for_tap
+
+    def wait_then_deliver(trial_id, timeout=30.0, skip=0, expected_screen_px=None):
+        try:
+            return real_wait(trial_id, timeout, skip)
+        finally:  # the touch reaches the app only after the wait gave up
+            for tid, mm in pending:
+                client.post_tap(tid, mm_to_norm(frame, mm), frame.size_px)
+            pending.clear()
+
+    client.wait_for_tap = wait_then_deliver
+    script.pencil_check(client, LateTouch(), frame, timeout=0.1)
+    assert ids == [2]  # the late touch counted: one tap, trial 2 only
+    assert app.trial_id == 2
 
 
 def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
@@ -833,7 +1013,7 @@ def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
         script.check_calibration_plan(frame, inset_px, arm)
         assert device.calls == []  # preflight never opens the serial port
 
-        monkeypatch.setenv("TABLET_PPI", "233.9")
+        monkeypatch.setenv("TABLET_PPI", "200")  # corners outside the box and reach
         frame, inset_px = script.frame_guess("dobot")
         with pytest.raises(WorkspaceError):
             script.check_calibration_plan(frame, inset_px, arm)
@@ -862,3 +1042,238 @@ def test_remote_dobot_calibration_preflight_checks_service_before_tapping(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_trial_logs_where_its_time_went(app, client, tmp_path):
+    class Arm:
+        last_tap_timing = {"to_hover": 1.5, "press": 2.0, "lift": 1.0, "other": 9.0}
+
+    class ArmTapper(SimTapper):
+        arm = Arm()
+
+    path = tmp_path / "trials.csv"
+    tapper = ArmTapper(client, SimTablet(seed=1))
+    with TrialLog(path) as log:
+        run_app_trial(client, nominal_frame(), NoCorrection(), tapper, log)
+        run_app_trial(client, nominal_frame(), NoCorrection(), SimTapper(client, SimTablet()), log)
+    first, second = list(csv.DictReader(path.open(encoding="utf-8")))
+    for row in (first, second):
+        for column in ("t_next_s", "t_arm_s", "t_touch_s"):
+            assert float(row[column]) >= 0.0
+    assert (first["t_to_hover_s"], first["t_press_s"], first["t_lift_s"]) == (
+        "1.500",
+        "2.000",
+        "1.000",
+    )
+    assert first["t_cycle_s"] == "" and float(second["t_cycle_s"]) >= 0.0
+    assert second["t_press_s"] == ""  # a tapper without an arm reports no arm phases
+    assert first["t_detect_s"] == second["t_detect_s"] == ""  # no detect delay by default
+
+
+# -- demo detect delay (--detect-delay) -------------------------------------------------------
+
+
+def _record_trial_steps(client, events):
+    """Wrap the client so `events` records next/wait in order (wait with its timeout)."""
+    real_next, real_wait = client.next_trial, client.wait_for_tap
+
+    def next_trial(*a, **kw):
+        events.append("next")
+        return real_next(*a, **kw)
+
+    def wait_for_tap(trial_id, timeout=30.0, skip=0, expected_screen_px=None):
+        events.append(("wait", timeout))
+        return real_wait(trial_id, timeout, skip)
+
+    client.next_trial, client.wait_for_tap = next_trial, wait_for_tap
+
+
+def test_detect_delay_waits_after_the_new_picture_before_resolving_and_tapping(client, tmp_path):
+    events: list = []
+    _record_trial_steps(client, events)
+
+    class RecordingTapper(SimTapper):
+        def tap(self, trial_id, command_mm):
+            events.append("tap")
+            super().tap(trial_id, command_mm)
+
+    def resolver(trial):
+        events.append("resolve")
+        return trial.target
+
+    path = tmp_path / "trials.csv"
+    with TrialLog(path) as log:
+        run_app_trial(
+            client,
+            nominal_frame(),
+            NoCorrection(),
+            RecordingTapper(client, SimTablet(seed=1)),
+            log,
+            30.0,
+            target_resolver=resolver,
+            detect_delay_s=2.5,
+            sleep=lambda s: events.append(("sleep", s)),
+        )
+    # The wait comes right after the picture is shown, before the target is resolved and before
+    # the arm moves; the 30 s touch timeout starts only after the tap.
+    assert events == ["next", ("sleep", 2.5), "resolve", "tap", ("wait", 30.0)]
+    row = next(csv.DictReader(path.open(encoding="utf-8")))
+    assert row["t_detect_s"] == "2.500" and float(row["t_next_s"]) >= 0.0
+
+
+def test_detect_jitter_draws_each_wait_and_logs_it(client, tmp_path):
+    rng = random.Random(7)
+    expected_rng = random.Random(7)
+    expected = [3.0 + expected_rng.uniform(-0.5, 0.5) for _ in range(5)]
+    sleeps: list[float] = []
+    path = tmp_path / "trials.csv"
+    with TrialLog(path) as log:
+        for _ in range(5):
+            run_app_trial(
+                client,
+                nominal_frame(),
+                NoCorrection(),
+                SimTapper(client, SimTablet(seed=1)),
+                log,
+                detect_delay_s=3.0,
+                detect_jitter_s=0.5,
+                sleep=sleeps.append,
+                uniform=rng.uniform,
+            )
+    assert sleeps == pytest.approx(expected)
+    assert all(2.5 <= s <= 3.5 for s in sleeps) and len(set(sleeps)) == 5
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    assert [row["t_detect_s"] for row in rows] == [f"{s:.3f}" for s in expected]
+
+
+def test_detect_jitter_never_makes_the_wait_negative(client, tmp_path):
+    sleeps: list[float] = []
+    path = tmp_path / "trials.csv"
+    with TrialLog(path) as log:
+        run_app_trial(
+            client,
+            nominal_frame(),
+            NoCorrection(),
+            SimTapper(client, SimTablet(seed=1)),
+            log,
+            detect_delay_s=0.2,
+            detect_jitter_s=0.5,
+            sleep=sleeps.append,
+            uniform=lambda lo, hi: lo,  # the most negative draw: 0.2 - 0.5 < 0
+        )
+    assert sleeps == []  # clamped to 0: no wait at all
+    assert next(csv.DictReader(path.open(encoding="utf-8")))["t_detect_s"] == "0.000"
+
+
+def test_detect_delay_is_not_repeated_before_a_re_tap(client, app):
+    from benelux_hack.bench_app import TouchTimeout, run_app_trial_with_retries
+
+    sleeps: list[float] = []
+    real_wait = client.wait_for_tap
+    lost = {"n": 1}
+
+    def wait_for_tap(trial_id, timeout=30.0, skip=0, expected_screen_px=None):
+        if lost["n"]:
+            lost["n"] -= 1
+            raise TouchTimeout("no touch")
+        return real_wait(trial_id, timeout, skip)
+
+    client.wait_for_tap = wait_for_tap
+    _, _, retries = run_app_trial_with_retries(
+        client,
+        nominal_frame(),
+        NoCorrection(),
+        SimTapper(client, SimTablet(seed=1)),
+        max_retries=1,
+        retry_delay_s=0.5,
+        sleep=sleeps.append,
+        detect_delay_s=2.5,
+    )
+    assert retries == 1 and app.trial_id == 1  # the same picture is re-tapped
+    assert sleeps == [2.5, 0.5]  # detect wait once (new picture), then only the retry delay
+
+
+@pytest.mark.parametrize("name", ["detect_delay_s", "detect_jitter_s"])
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_detect_delay_and_jitter_must_be_finite_and_non_negative(client, bad, name):
+    from benelux_hack.bench_app import run_app_trial_with_retries
+
+    with pytest.raises(ValueError, match=name):
+        run_app_trial_with_retries(
+            client,
+            nominal_frame(),
+            NoCorrection(),
+            SimTapper(client, SimTablet()),
+            **{name: bad},
+        )
+
+
+@pytest.mark.parametrize(
+    ("cli", "env", "expected", "banner"),
+    [
+        (
+            ["--detect-delay", "3", "--detect-jitter", "0.5"],
+            {},
+            (3.0, 0.5),
+            "Detect delay: 3.0 ± 0.5 s per target (simulated camera detection)",
+        ),
+        (
+            ["--detect-delay", "2.5"],
+            {},
+            (2.5, 0.0),
+            "Detect delay: 2.5 s per target (simulated camera detection)",
+        ),
+        (
+            [],
+            {"DEMO_DETECT_DELAY_S": "1.5", "DEMO_DETECT_JITTER_S": "0.25"},
+            (1.5, 0.25),
+            "Detect delay: 1.5 ± 0.2 s per target",  # .1f rounds the banner only
+        ),
+        (["--detect-delay", "0"], {"DEMO_DETECT_DELAY_S": "1.5"}, (0.0, 0.0), None),
+        ([], {}, (0.0, 0.0), None),
+    ],
+)
+def test_cli_detect_delay_flags_and_env(
+    client, tmp_path, monkeypatch, capsys, cli, env, expected, banner
+):
+    script = _load_run_tap_bench()
+    for name in ("DEMO_DETECT_DELAY_S", "DEMO_DETECT_JITTER_S"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(config, "get", lambda name, *a: os.environ.get(name) or None)
+    seen: list[tuple[float, float]] = []
+    sleeps: list[float] = []
+    real = script.run_app_trial_with_retries
+    rng = random.Random(0)
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs.get("detect_delay_s", 0.0), kwargs.get("detect_jitter_s", 0.0)))
+        return real(*args, **{**kwargs, "sleep": sleeps.append, "uniform": rng.uniform})
+
+    monkeypatch.setattr(script, "AppClient", lambda url: client)
+    monkeypatch.setattr(script, "run_app_trial_with_retries", spy)
+    rc = script.main(
+        ["--tapper", "sim", "--trials", "2", "--server", "http://fake", "--no-pause-control"]
+        + ["--out", str(tmp_path / "trials.csv"), *cli]
+    )
+    assert rc == 0
+    assert seen == [expected, expected]
+    delay, jitter = expected
+    assert len(sleeps) == (2 if delay else 0)
+    assert all(delay - jitter <= s <= delay + jitter for s in sleeps)
+    out = capsys.readouterr().out
+    if banner is None:
+        assert "Detect delay" not in out
+    else:
+        assert banner in out
+
+
+@pytest.mark.parametrize("flag", ["--detect-delay", "--detect-jitter"])
+@pytest.mark.parametrize("value", ["-1", "nan"])
+def test_cli_rejects_a_bad_detect_delay_or_jitter(value, flag, capsys):
+    script = _load_run_tap_bench()
+    with pytest.raises(SystemExit) as exc_info:
+        script.main(["--tapper", "sim", f"{flag}={value}"])
+    assert exc_info.value.code == 2
+    assert f"{flag} must be a finite number >= 0" in capsys.readouterr().err
