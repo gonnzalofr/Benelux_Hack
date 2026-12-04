@@ -152,9 +152,11 @@ The page also ignores touches until the next target.
 `results/calibration.csv` and **not** to `results/taps.csv`, and the reply adds
 `"calibration": true` (see "Calibration mode" below).
 
-**Not in app mode:** while the screen mode (below) is `board`, `latency`, `blank` or `centre`,
-every tap is refused with HTTP 423 `{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
-and nothing is saved or marked as tapped (the page doesn't send them either).
+**Not in app or probe mode:** while the screen mode (below) is `board`, `latency`, `blank` or
+`centre`, every tap is refused with HTTP 423
+`{"ok": false, "ignored": true, "screen": "board", "message": "..."}`
+and nothing is saved or marked as tapped (the page doesn't send them either). In `probe` mode
+taps are saved exactly as in `app` mode (same trial, same one-tap-per-trial rule, same CSV row).
 
 ### `GET /api/taps`
 Saved taps as a JSON list, newest last. `?since=TRIAL_ID` returns only later trials (default `0`).
@@ -173,28 +175,110 @@ scripts switch what that same page shows, without a reload (so full screen is ke
 | `latency` | the clock marker synced to the laptop (like `scripts/latency_page.py`) | ignored |
 | `blank` | black | ignored |
 | `centre` | white canvas with subtle 1 px crosshairs at 50%/50% and a red centre dot (alignment) | ignored |
+| `probe` | pure black, no text; touches drawn as red dots; with "Calibration steps" below also the white calibration targets; it never changes per probe pass | sent as trial taps, like `app` |
+
+**`probe` mode** is for the calibrations: the glass-height probe (`scripts/tablet_probe.py`) and
+the 4-corner screen calibration (`scripts/run_tap_bench.py --calibrate`), where the tablet is
+only a contact sensor. The trials go on underneath as in `app` mode (`POST /api/next` per probe
+pass, one tap per trial, `GET /api/taps`), but the page keeps showing the same screen: no object
+picture, no background change, no green target ring. The scripts switch to it when they start and
+back to `app` when they end (also on an abort or Ctrl+C). If the server or the page on the tablet
+is older and does not know `probe`, the scripts stay on `app`.
+
+### Calibration steps on the probe screen
+
+While a calibration runs, the probe screen shows only its targets, on pure black with no text at
+all: every target of the plan from the start, as thin white concentric rings with a fine
+crosshair (upcoming: faint, ~38% white; active: full white, a little thicker, slowly breathing;
+done: 60% white), and every touch of this calibration as a solid red dot (`#ff2b2b`, 9 CSS px),
+kept until the calibration ends. No numbers, offsets, labels or grid. The scripts send the step
+before each spot; the page draws each touch that lands while a step is shown. It changes only
+then, never per probe pass. Without step info the probe screen is plain black (the page's own red
+touch dots are still drawn and stay until the screen changes).
+
+The calibration is a `calib` object (all positions normalised like everywhere else):
+
+```json
+{"kind": "corners", "step": 2, "steps": 4,
+ "targets": [{"x": 0.042, "y": 0.061}, {"x": 0.958, "y": 0.061},
+             {"x": 0.958, "y": 0.939}, {"x": 0.042, "y": 0.939}],
+ "approx": false, "marker": {"x": 0.958, "y": 0.061},
+ "title": null, "label": null, "hint": null}
+```
+
+- `kind`: `height` or `corners`. `step`: 1 to `steps`; `steps`: 1 to 20 (whole numbers).
+- `targets` (optional, else `null`): the whole plan, exactly one `{x, y}` per step, at most 10.
+- `approx` (optional, default `false`): the targets are only roughly placed (no trusted
+  arm-to-screen map). Kept for scripts and logs; the page shows no text.
+- `marker` (optional): this step's spot; defaults to `targets[step - 1]`, `null` without a plan.
+- `title`, `label`, `hint` (optional): short plain-text notes (at most 60, 60 and 140
+  characters; empty means none). Accepted and returned, but the page currently shows no text.
+- Anything else (unknown field, wrong type, out of range, NaN, a boolean for a number) is
+  HTTP 400 and changes nothing.
+
+Ways to send it (`POST /api/screen`):
+
+- `{"mode": "probe", "calib": {...}}`: switch to the probe screen showing that step. `calib` with
+  any other mode is HTTP 400.
+- `{"calib": {...}}` (no `mode`): only the step changes. `version` stays (no screen switch, nothing
+  to re-confirm); `calib_version` goes up. On any screen other than `probe` it changes nothing and
+  answers `{"ok": true, "ignored": true, "message": "...", ...}`, so arm scripts can always send
+  it. `{"calib": null}` clears it.
+- `{"mode": ...}` alone (any mode, also `probe` again) clears `calib`: a fresh screen.
+
+`GET /api/screen` then has `calib` (or `null`) with two more fields, and `calib_version`:
+
+```json
+{"mode": "probe", "version": 5, "calib_version": 9,
+ "calib": {"kind": "corners", "step": 2, "steps": 4, "targets": [...], "approx": false,
+           "marker": {"x": 0.958, "y": 0.061}, "title": null, "label": null, "hint": null,
+           "mm_per_px": 0.09621,
+           "points": [{"step": 1, "marker": {"x": 0.042, "y": 0.061},
+                       "touch": {"x": 0.045, "y": 0.058}}]}, "...": "..."}
+```
+
+- `points`: the touches of this calibration so far, the latest touch per step, with the spot it
+  was aimed at. A touch saved by `POST /api/tap` while the probe screen shows a step is added for
+  that step (it is still saved in `taps.csv` as usual). The points stay while later steps of the
+  same calibration (same `kind`, `steps` and `targets`) are sent; a step lower than the last one,
+  another plan or any screen switch starts with none.
+- `mm_per_px`: millimetres per **physical** pixel from `TABLET_PPI` (`null` if it is not a valid
+  number); the page only uses it for its optional 10 mm grid, which is off by default.
+- `calib_version` goes up whenever `calib` or its points change; the page redraws the targets then.
+  A page loaded before this existed ignores both fields and shows the plain probe screen.
+
+From Python: `benelux_hack.screen.show_calibration_step("corners", 2, 4, targets=[...])`. It
+never raises (a warning at most, once per server), so a screen problem can never stop the arm.
 
 The page polls `GET /api/screen` 4 times a second and draws the mode whenever `version` changes.
-The board, clock, blank and centre views live in `app/static/screen.js`, as a layer over the app.
-The 4-corner calibration mode runs inside `app` mode (see "Calibration mode" below) so taps are
-accepted as usual.
+The board, clock, blank, centre and probe views live in `app/static/screen.js`, as a
+layer over the app. The 4-corner calibration mode runs inside `app` mode (see
+"Calibration mode" below) so taps are accepted as usual; `probe` mode records taps the
+same way, so the tap bench runs it under the calm probe screen, which then draws the 4
+corner targets itself (`calib`, below).
 Switch from the laptop with `python scripts/ipad_screen.py board` (or `app`, `latency`, `blank`,
-`centre`) or from Python with `benelux_hack.screen.set_screen("board")`.
+`centre`, `probe`) or from Python with `benelux_hack.screen.set_screen("board")`.
 
 ### `GET /api/screen`
 ```json
 {"mode": "board", "version": 3, "changed_at": "2026-12-03T15:38:20.310+01:00",
- "modes": ["app", "board", "latency", "blank", "centre"],
- "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820], "at": "..."}}
+ "modes": ["app", "board", "latency", "blank", "centre", "probe"],
+ "shown": {"version": 3, "mode": "board", "display": "fullscreen", "css_px": [1180, 820],
+           "touch": false, "at": "..."},
+ "calib": null, "calib_version": 0}
 ```
-The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H`;
+The page adds what it shows now: `?shown=VERSION&mode=MODE&display=fullscreen&w=CSS_W&h=CSS_H&touch=1`;
 the server keeps the latest as `shown` (`null` until a page polls), so a script can check the
 tablet really switched (`shown.version >= version`). The page updates `shown` only once the new
 view is ready (board image loaded or first clock marker drawn). `display` is `fullscreen`,
-`standalone` or `browser` as in "Full screen" above.
+`standalone` or `browser` as in "Full screen" above. `touch` is `true` when the page says it sends
+touches as trial taps in the mode it shows (`touch=1`: `app` and `probe`), else `false`. A page
+loaded before `probe` mode existed sends no `touch`, so it reads `false`: the probe script uses
+this to tell that the tablet must be reloaded before the probe screen can be trusted.
 
 ### `POST /api/screen`
-Body `{"mode": "board"}`. Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
+Body `{"mode": "board"}` (the probe screen may also carry `calib`, or `calib` comes alone: see
+"Calibration steps on the probe screen"). Reply: `{"ok": true, ...}` plus the `GET /api/screen` fields.
 `version` goes up by one on every POST, even for the same mode (e.g. to redraw the board). An
 unknown mode is HTTP 400 `{"ok": false, "message": "..."}`. The mode is not saved: a server
 restart starts in `app`.

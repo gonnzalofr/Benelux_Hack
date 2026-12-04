@@ -32,7 +32,7 @@ def test_screen_starts_in_app_mode(server):
 
     state = server.app.test_client().get("/api/screen").get_json()
     assert state["mode"] == "app" and state["version"] == 0
-    assert state["modes"] == ["app", "board", "latency", "blank", "centre"]
+    assert state["modes"] == ["app", "board", "latency", "blank", "centre", "probe"]
     assert list(MODES) == state["modes"]
 
 
@@ -270,6 +270,7 @@ const els = {{
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
   centreView: {{ hidden: true }},
+  probeView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -287,6 +288,7 @@ const sandbox = {{
   document: {{
     getElementById: (id) => els[id],
     addEventListener: (ev, fn) => {{ (listeners[ev] ||= []).push(fn); }},
+    querySelectorAll: () => [],
   }},
   window: {{
     devicePixelRatio: 2,
@@ -389,6 +391,7 @@ const els = {{
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
   centreView: {{ hidden: true }},
+  probeView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -402,7 +405,9 @@ const screenPolls = [];
 const boardReqs = [];
 
 const sandbox = {{
-  document: {{ getElementById: (id) => els[id], addEventListener() {{}} }},
+  document: {{
+    getElementById: (id) => els[id], addEventListener() {{}}, querySelectorAll: () => [],
+  }},
   window: {{ devicePixelRatio: 2, addEventListener() {{}} }},
   innerWidth: 1000,
   innerHeight: 800,
@@ -504,6 +509,7 @@ const els = {{
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
   centreView: {{ hidden: true }},
+  probeView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -517,7 +523,9 @@ const screenPolls = [];
 let markerAttempts = 0;
 
 const sandbox = {{
-  document: {{ getElementById: (id) => els[id], addEventListener() {{}} }},
+  document: {{
+    getElementById: (id) => els[id], addEventListener() {{}}, querySelectorAll: () => [],
+  }},
   window: {{ devicePixelRatio: 1, addEventListener() {{}} }},
   innerWidth: 600,
   innerHeight: 400,
@@ -614,6 +622,7 @@ const els = {{
   boardView: {{ hidden: true }},
   clockView: {{ hidden: true }},
   centreView: {{ hidden: true }},
+  probeView: {{ hidden: true }},
   boardImg: {{ src: "", style: {{}} }},
   boardHint: {{ textContent: "", style: {{}}, hidden: false }},
   clock: {{
@@ -627,7 +636,9 @@ const screenPolls = [];
 let serverState = {{ mode: "centre", version: 1 }};
 
 const sandbox = {{
-  document: {{ getElementById: (id) => els[id], addEventListener() {{}} }},
+  document: {{
+    getElementById: (id) => els[id], addEventListener() {{}}, querySelectorAll: () => [],
+  }},
   window: {{ devicePixelRatio: 2, addEventListener() {{}} }},
   innerWidth: 1180,
   innerHeight: 820,
@@ -711,3 +722,609 @@ const flush = async () => {{
         "currentMode": "app",
     }
     assert res["confirmedApp"] == {"shown": 2, "mode": "app"}
+
+
+# -- "probe" mode: the calm height-calibration screen (scripts/tablet_probe.py) ------------------
+
+
+def test_probe_mode_records_taps_like_app_mode(server):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "probe"})
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}}
+    assert client.post("/api/tap", json=tap).status_code == 200
+    # Still one tap per trial: a bounce on the glass is not a second contact.
+    assert client.post("/api/tap", json=tap).status_code == 409
+    rows = client.get("/api/taps").get_json()
+    assert [r["trial_id"] for r in rows] == [str(trial["trial_id"])]
+    # Leaving for a mode that takes no taps still refuses them.
+    client.post("/api/screen", json={"mode": "blank"})
+    later = client.post("/api/next").get_json()
+    refused = client.post("/api/tap", json={**tap, "trial_id": later["trial_id"]})
+    assert refused.status_code == 423
+
+
+def test_page_reports_whether_it_sends_touches(server):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "probe"})
+    # A page loaded before probe mode existed sends no `touch`: it must read as False.
+    client.get("/api/screen?shown=1&mode=probe&display=fullscreen&w=1180&h=820")
+    assert client.get("/api/screen").get_json()["shown"]["touch"] is False
+    client.get("/api/screen?shown=1&mode=probe&display=fullscreen&w=1180&h=820&touch=1")
+    shown = client.get("/api/screen").get_json()["shown"]
+    assert shown["touch"] is True and shown["mode"] == "probe"
+    client.get("/api/screen?shown=1&mode=blank&display=fullscreen&w=1180&h=820&touch=0")
+    assert client.get("/api/screen").get_json()["shown"]["touch"] is False
+
+
+def test_shell_page_has_a_static_probe_screen(server):
+    page = server.app.test_client().get("/").get_data(as_text=True)
+    # Black and silent: the probe view has no text; touches on it are red dots.
+    assert '<div id="probeView" hidden></div>' in page
+    assert "#screenLayer.probe { background: #000; }" in page
+    assert "#screenLayer.probe .touch" in page and "#ff2b2b" in page
+    assert "#screenLayer.probe" in page
+    # The page decides by screen.js's list of touch modes, not by "app" alone.
+    assert "window.screenTakesTouches" in page
+
+
+class _LiveServer:
+    """The Flask app on a free port, plus an optional fake tablet page polling /api/screen."""
+
+    def __init__(self, server):
+        from werkzeug.serving import make_server
+
+        self.http = make_server("127.0.0.1", 0, server.app, threaded=True)
+        self.url = f"http://127.0.0.1:{self.http.server_port}"
+        self.stop = threading.Event()
+        self.threads = [threading.Thread(target=self.http.serve_forever, daemon=True)]
+        self.threads[0].start()
+
+    def page(self, touch_param):
+        """A tablet page that shows whatever mode the server asks for, like screen.js."""
+        import urllib.request
+
+        def loop():
+            shown, mode = -1, "app"
+            while not self.stop.is_set():
+                query = f"shown={shown}&mode={mode}&display=fullscreen&w=1180&h=820{touch_param}"
+                with urllib.request.urlopen(f"{self.url}/api/screen?{query}", timeout=2) as reply:
+                    state = json.loads(reply.read())
+                shown, mode = state["version"], state["mode"]
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def close(self):
+        self.stop.set()
+        for thread in self.threads[1:]:
+            thread.join(timeout=3)
+        self.http.shutdown()
+
+
+def test_show_probe_screen_needs_a_page_that_confirms_touches(server, capsys):
+    from benelux_hack.screen import get_screen, show_probe_screen
+
+    # Nobody polls (iPad asleep, page closed): not confirmed, so back to the app screen.
+    live = _LiveServer(server)
+    try:
+        assert show_probe_screen(live.url, wait=0.3) is False
+        assert get_screen(live.url)["mode"] == "app"
+    finally:
+        live.close()
+    assert "Staying on the app" in capsys.readouterr().err
+
+
+def test_show_probe_screen_refuses_a_page_that_was_not_reloaded(server):
+    from benelux_hack.screen import get_screen, show_probe_screen
+
+    # An old page confirms "probe" but would drop every touch there: never probe on it.
+    live = _LiveServer(server)
+    live.page(touch_param="")
+    try:
+        assert show_probe_screen(live.url, wait=2.0) is False
+        assert get_screen(live.url)["mode"] == "app"
+    finally:
+        live.close()
+
+
+def test_show_probe_screen_and_app_touches_work_together(server):
+    """The whole chain on the probe screen: switch, one trial per pass, touch seen, no stale."""
+    import urllib.request
+
+    from benelux_hack.bench_app import AppClient
+    from benelux_hack.screen import get_screen, show_probe_screen
+    from benelux_hack.tablet_probe import AppTouches
+
+    live = _LiveServer(server)
+    live.page(touch_param="&touch=1")
+
+    def page_tap(trial_id, x, y):
+        body = json.dumps({"trial_id": trial_id, "touch": {"x": x, "y": y}}).encode()
+        request = urllib.request.Request(
+            f"{live.url}/api/tap", data=body, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=2) as reply:
+            return json.loads(reply.read())
+
+    try:
+        assert show_probe_screen(live.url, wait=2.0) is True
+        assert get_screen(live.url)["mode"] == "probe"
+        touches = AppTouches(AppClient(live.url))
+        first, run_id = touches.begin()
+        assert touches.poll() == []
+        page_tap(first, 0.25, 0.75)
+        (touch,) = touches.poll()
+        assert touch.trial_id == first and touch.point == (0.25, 0.75) and touch.run_id == run_id
+        # Next pass: the earlier touch is never reported again as contact for the new trial.
+        second, _ = touches.begin()
+        assert second == first + 1 and touches.poll() == []
+        page_tap(second, 0.5, 0.5)
+        assert [t.trial_id for t in touches.poll()] == [second]
+    finally:
+        live.close()
+
+
+def test_ipad_screen_cli_accepts_probe(server, capsys):
+    from benelux_hack.screen import get_screen
+
+    spec = importlib.util.spec_from_file_location("ipad_screen_cli_probe", CLI)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    live = _LiveServer(server)
+    try:
+        assert cli.main(["probe", "--server", live.url, "--wait", "0"]) == 0
+        assert get_screen(live.url)["mode"] == "probe"
+    finally:
+        live.close()
+
+
+def test_screen_js_probe_mode_shows_a_static_screen_and_forwards_touches():
+    screen_js = (ROOT / "app" / "static" / "screen.js").as_posix()
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync({json.dumps(screen_js)}, "utf8");
+
+const layerListeners = {{}};
+const els = {{
+  screenLayer: {{
+    hidden: true, className: "",
+    addEventListener: (ev, fn) => {{ (layerListeners[ev] ||= []).push(fn); }},
+  }},
+  boardView: {{ hidden: true }},
+  clockView: {{ hidden: true }},
+  centreView: {{ hidden: true }},
+  probeView: {{ hidden: true }},
+  boardImg: {{ src: "", style: {{}} }},
+  boardHint: {{ textContent: "", style: {{}}, hidden: false }},
+  clock: {{ width: 0, height: 0, style: {{}}, getContext: () => ({{ fillRect() {{}} }}) }},
+  clockInfo: {{ textContent: "" }},
+}};
+let pollFn = null;
+const screenPolls = [];
+const forwarded = [];
+let removedDots = 0;
+let serverState = {{ mode: "probe", version: 1 }};
+
+const sandbox = {{
+  document: {{
+    getElementById: (id) => els[id], addEventListener() {{}},
+    querySelectorAll: () => [{{ remove: () => {{ removedDots += 1; }} }}],
+  }},
+  window: {{ devicePixelRatio: 2, addEventListener() {{}} }},
+  innerWidth: 1180,
+  innerHeight: 820,
+  fullscreenAsked: true,
+  displayMode: () => "fullscreen",
+  enterFullscreen: () => {{}},
+  showViewport: () => {{}},
+  onTouch: (ev) => forwarded.push(ev.id),
+  URLSearchParams,
+  URL: {{ createObjectURL: () => "blob:1", revokeObjectURL() {{}} }},
+  Date: {{ now: () => 12345 }},
+  performance: {{ now: () => 1000 }},
+  navigator: {{}},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: (fn, ms) => {{ if (ms === 250) pollFn = fn; return 1; }},
+  clearInterval: () => {{}},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {{}},
+  fetch: (url) => {{
+    if (url.startsWith("/api/screen")) {{
+      const q = new URLSearchParams(url.split("?")[1] || "");
+      screenPolls.push(
+        {{ shown: Number(q.get("shown")), mode: q.get("mode"), touch: q.get("touch") }});
+      return Promise.resolve(
+        {{ ok: true, status: 200, json: () => Promise.resolve(serverState) }});
+    }}
+    throw new Error("unexpected fetch: " + url);
+  }},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+
+const flush = async () => {{
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+}};
+const touchLayer = (id) => (layerListeners.pointerdown || []).forEach((fn) => fn({{ id }}));
+
+(async () => {{
+  await flush();
+  const firstPoll = screenPolls[0];
+  const inProbe = {{
+    layerHidden: els.screenLayer.hidden,
+    layerClass: els.screenLayer.className,
+    probeHidden: els.probeView.hidden,
+    centreHidden: els.centreView.hidden,
+    takesTouches: sandbox.window.screenTakesTouches(),
+  }};
+  touchLayer("stylus-on-probe-screen");
+  await pollFn();
+  await flush();
+  const confirmedProbe = screenPolls[screenPolls.length - 1];
+
+  serverState = {{ mode: "centre", version: 2 }};
+  await pollFn();
+  await flush();
+  touchLayer("finger-on-centre-screen");
+  await pollFn();
+  await flush();
+  const inCentre = {{
+    probeHidden: els.probeView.hidden,
+    takesTouches: sandbox.window.screenTakesTouches(),
+    poll: screenPolls[screenPolls.length - 1],
+  }};
+
+  serverState = {{ mode: "app", version: 3 }};
+  await pollFn();
+  await flush();
+  const backInApp = {{
+    layerHidden: els.screenLayer.hidden,
+    probeHidden: els.probeView.hidden,
+    takesTouches: sandbox.window.screenTakesTouches(),
+  }};
+  console.log(JSON.stringify(
+    {{ firstPoll, inProbe, confirmedProbe, inCentre, backInApp, forwarded, removedDots }}));
+}})();
+"""
+    res = _run_node(script)
+    assert res["firstPoll"] == {"shown": -1, "mode": "app", "touch": "1"}
+    assert res["inProbe"] == {
+        "layerHidden": False,
+        "layerClass": "probe",
+        "probeHidden": False,
+        "centreHidden": True,
+        "takesTouches": True,
+    }
+    assert res["confirmedProbe"] == {"shown": 1, "mode": "probe", "touch": "1"}
+    assert res["inCentre"] == {
+        "probeHidden": True,
+        "takesTouches": False,
+        "poll": {"shown": 2, "mode": "centre", "touch": "0"},
+    }
+    assert res["backInApp"] == {"layerHidden": True, "probeHidden": True, "takesTouches": True}
+    # Only the touch on the probe screen went to the app's onTouch().
+    assert res["forwarded"] == ["stylus-on-probe-screen"]
+    assert res["removedDots"] == 3  # old red dots are cleared on every screen switch
+
+
+# -- calibration steps on the probe screen (app/API.md) ------------------------------------------
+
+
+def _calib(step, steps=5, kind="height", **extra):
+    return {"kind": kind, "step": step, "steps": steps, **extra}
+
+
+def test_probe_screen_shows_calibration_steps_and_their_touches(server):
+    client = server.app.test_client()
+    marker = {"x": 0.28, "y": 0.88}
+    reply = client.post("/api/screen", json={"mode": "probe", "calib": _calib(1, marker=marker)})
+    state = reply.get_json()
+    assert reply.status_code == 200 and state["mode"] == "probe" and state["version"] == 1
+    assert state["calib"]["step"] == 1 and state["calib"]["marker"] == marker
+    assert state["calib"]["points"] == []
+    assert state["calib"]["mm_per_px"] == pytest.approx(25.4 / 264, abs=1e-6)
+
+    # A touch for this step is saved as usual AND drawn for the step (the latest one per step).
+    trial = client.post("/api/next").get_json()
+    tap = {"trial_id": trial["trial_id"], "touch": {"x": 0.3, "y": 0.87}}
+    assert client.post("/api/tap", json=tap).status_code == 200
+    (point,) = client.get("/api/screen").get_json()["calib"]["points"]
+    assert point == {"step": 1, "marker": marker, "touch": {"x": 0.3, "y": 0.87}}
+    second = client.post("/api/next").get_json()
+    client.post("/api/tap", json={"trial_id": second["trial_id"], "touch": {"x": 0.29, "y": 0.88}})
+    (point,) = client.get("/api/screen").get_json()["calib"]["points"]
+    assert point["touch"] == {"x": 0.29, "y": 0.88}
+    assert len(client.get("/api/taps").get_json()) == 2  # both still saved as taps
+
+    # The next step: only the calib info changes (no screen switch, no re-confirm), and the
+    # earlier touches stay so the page can draw them faded.
+    before = client.get("/api/screen").get_json()
+    reply = client.post("/api/screen", json={"calib": _calib(2)})
+    after = reply.get_json()
+    assert reply.status_code == 200 and "ignored" not in after
+    assert after["version"] == before["version"] == 1
+    assert after["calib_version"] > before["calib_version"]
+    assert after["calib"]["step"] == 2 and after["calib"]["marker"] is None
+    assert [p["step"] for p in after["calib"]["points"]] == [1]
+
+    # Step 1 again (a new run) or another calibration starts a fresh picture...
+    for fresh in (_calib(1), _calib(2, steps=4, kind="corners")):
+        client.post("/api/screen", json={"calib": _calib(3)})
+        third = client.post("/api/next").get_json()
+        client.post("/api/tap", json={"trial_id": third["trial_id"], "touch": {"x": 0.5, "y": 0.5}})
+        assert client.get("/api/screen").get_json()["calib"]["points"]
+        assert client.post("/api/screen", json={"calib": fresh}).get_json()["calib"]["points"] == []
+    # ...and so does any screen switch; {"calib": null} clears it.
+    client.post("/api/screen", json={"calib": _calib(1)})
+    assert client.post("/api/screen", json={"calib": None}).get_json()["calib"] is None
+    client.post("/api/screen", json={"calib": _calib(1)})
+    assert client.post("/api/screen", json={"mode": "probe"}).get_json()["calib"] is None
+    assert client.post("/api/screen", json={"mode": "app"}).get_json()["calib"] is None
+
+
+def test_calib_info_is_ignored_outside_the_probe_screen(server):
+    client = server.app.test_client()
+    for mode in ("app", "board"):
+        client.post("/api/screen", json={"mode": mode})
+        before = client.get("/api/screen").get_json()
+        reply = client.post("/api/screen", json={"calib": _calib(1)})
+        body = reply.get_json()
+        assert reply.status_code == 200 and body["ok"] is True and body["ignored"] is True
+        assert body["calib"] is None and body["version"] == before["version"]
+        assert body["calib_version"] == before["calib_version"]
+    # Sending calib with another mode is a mistake in the script: refused, nothing changes.
+    reply = client.post("/api/screen", json={"mode": "centre", "calib": _calib(1)})
+    assert reply.status_code == 400 and client.get("/api/screen").get_json()["mode"] == "board"
+    # Taps on the app screen never become calibration points.
+    client.post("/api/screen", json={"mode": "app"})
+    trial = client.post("/api/next").get_json()
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.5, "y": 0.5}})
+    assert client.get("/api/screen").get_json()["calib"] is None
+
+
+@pytest.mark.parametrize(
+    "calib",
+    [
+        "step 2",
+        [1, 5],
+        {"step": 1, "steps": 5},  # no kind
+        _calib(1, kind="tilt"),
+        _calib(0),
+        _calib(6),
+        _calib(1, steps=0),
+        _calib(1, steps=21),
+        _calib(True),
+        _calib(1.0),
+        _calib("1"),
+        _calib(1, marker={"x": 0.5}),
+        _calib(1, marker={"x": 0.5, "y": 0.5, "z": 1}),
+        _calib(1, marker={"x": 1.2, "y": 0.5}),
+        _calib(1, marker={"x": -0.1, "y": 0.5}),
+        _calib(1, marker={"x": "0.5", "y": 0.5}),
+        _calib(1, marker={"x": True, "y": 0.5}),
+        _calib(1, marker=[0.5, 0.5]),
+        _calib(1, label="x" * 61),
+        _calib(1, hint="x" * 141),
+        _calib(1, title="line\nbreak"),
+        _calib(1, title=5),
+        _calib(1, colour="red"),
+    ],
+)
+def test_calib_info_is_checked_strictly(server, calib):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "probe", "calib": _calib(1)})
+    before = client.get("/api/screen").get_json()
+    for body in ({"calib": calib}, {"mode": "probe", "calib": calib}):
+        reply = client.post("/api/screen", json=body)
+        assert reply.status_code == 400 and reply.get_json()["ok"] is False
+    assert client.get("/api/screen").get_json() == before
+
+
+def test_marker_nan_and_inf_are_refused(server):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "probe"})
+    for bad in ("NaN", "Infinity"):
+        data = '{"calib": {"kind": "height", "step": 1, "steps": 5, "marker": {"x": %s, "y": 0.5}}}'
+        reply = client.post(
+            "/api/screen", data=data % bad, headers={"Content-Type": "application/json"}
+        )
+        assert reply.status_code == 400
+    assert client.get("/api/screen").get_json()["calib"] is None
+
+
+def test_calib_texts_are_kept_and_a_bad_tablet_ppi_gives_pixels(server, monkeypatch):
+    client = server.app.test_client()
+    words = {"title": " Height check ", "label": "Height calibration — point 2 of 5", "hint": ""}
+    state = client.post(
+        "/api/screen", json={"mode": "probe", "calib": _calib(2, **words)}
+    ).get_json()
+    assert state["calib"]["title"] == "Height check"
+    assert state["calib"]["label"] == "Height calibration — point 2 of 5"
+    assert state["calib"]["hint"] is None
+    monkeypatch.setenv("TABLET_PPI", "lots")
+    assert client.get("/api/screen").get_json()["calib"]["mm_per_px"] is None
+
+
+def test_shell_page_has_the_calibration_view(server):
+    page = server.app.test_client().get("/").get_data(as_text=True)
+    assert '<div id="calibView" hidden><svg id="calibSvg" aria-hidden="true"></svg></div>' in page
+    assert "#screenLayer.calib .touch" in page  # one touch dot only: the one the server drew
+
+
+def test_show_calibration_step_helper_never_raises(server, capsys):
+    from benelux_hack import screen
+    from benelux_hack.screen import get_screen, show_calibration_step
+
+    live = _LiveServer(server)
+    try:
+        # The tablet shows the app: the step is ignored (False), nothing changes, no warning.
+        assert show_calibration_step("corners", 1, 4, (0.04, 0.06), server=live.url) is False
+        assert get_screen(live.url)["calib"] is None
+        screen.set_screen("probe", server=live.url)
+        assert show_calibration_step("corners", 1, 4, (0.04, 0.06), server=live.url) is True
+        calib = get_screen(live.url)["calib"]
+        assert calib["kind"] == "corners" and calib["marker"] == {"x": 0.04, "y": 0.06}
+        # A point off the screen (or not a number) is simply not marked.
+        for bad in ((1.4, 0.5), (float("nan"), 0.5), ("left", "top"), (0.5,)):
+            assert show_calibration_step("height", 2, 5, bad, server=live.url) is True
+            assert get_screen(live.url)["calib"]["marker"] is None
+        # Refused by the server (bad step): False and a warning, never an exception.
+        assert show_calibration_step("height", 9, 5, server=live.url) is False
+    finally:
+        live.close()
+    assert "calibration screen not updated" in capsys.readouterr().err
+    # Server gone: False again, with at most one warning per server.
+    gone = live.url
+    screen._calib_warned.discard(gone)
+    assert show_calibration_step("height", 1, 5, server=gone, timeout=0.5) is False
+    assert show_calibration_step("height", 2, 5, server=gone, timeout=0.5) is False
+    assert capsys.readouterr().err.count("calibration screen not updated") == 1
+
+
+def test_screen_js_draws_the_calibration_targets_without_a_screen_switch():
+    import re
+
+    screen_js = (ROOT / "app" / "static" / "screen.js").as_posix()
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync({json.dumps(screen_js)}, "utf8");
+
+const el = (extra) => Object.assign({{ hidden: true, textContent: "", innerHTML: "", style: {{}},
+  attrs: {{}}, setAttribute(k, v) {{ this.attrs[k] = v; }} }}, extra || {{}});
+const els = {{
+  screenLayer: el({{ addEventListener() {{}}, className: "" }}),
+  boardView: el(), clockView: el(), centreView: el(), probeView: el(),
+  calibView: el(), calibSvg: el(),
+}};
+let pollFn = null;
+let removedDots = 0;
+const plan = [{{ x: 0.25, y: 0.25 }}, {{ x: 0.75, y: 0.25 }}, {{ x: 0.75, y: 0.75 }},
+              {{ x: 0.25, y: 0.75 }}];
+let serverState = {{ mode: "probe", version: 1, calib_version: 1, calib: {{
+  kind: "corners", step: 2, steps: 4, targets: plan, approx: false, marker: plan[1],
+  mm_per_px: 0.1, title: "<b>T</b>",
+  points: [{{ step: 1, marker: plan[0], touch: {{ x: 0.26, y: 0.25 }} }}] }} }};
+const sandbox = {{
+  document: {{ getElementById: (id) => els[id], addEventListener() {{}},
+    querySelectorAll: () => [{{ remove: () => {{ removedDots += 1; }} }}] }},
+  window: {{ devicePixelRatio: 2, addEventListener() {{}} }},
+  innerWidth: 1000, innerHeight: 800, fullscreenAsked: true,
+  displayMode: () => "fullscreen", enterFullscreen() {{}}, showViewport() {{}}, onTouch() {{}},
+  URLSearchParams, navigator: {{}}, performance: {{ now: () => 0 }}, Date: {{ now: () => 0 }},
+  setTimeout: () => 1, clearTimeout() {{}}, clearInterval() {{}},
+  setInterval: (fn, ms) => {{ if (ms === 250) pollFn = fn; return 1; }},
+  requestAnimationFrame: () => 1, cancelAnimationFrame() {{}},
+  fetch: () => Promise.resolve({{ ok: true, json: () => Promise.resolve(serverState) }}),
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+const flush = async () => {{
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+}};
+const look = () => ({{
+  layerClass: els.screenLayer.className, probeHidden: els.probeView.hidden,
+  calibHidden: els.calibView.hidden, svg: els.calibSvg.innerHTML,
+  viewBox: els.calibSvg.attrs.viewBox, removedDots,
+}});
+(async () => {{
+  await flush();
+  const first = look();
+  // The arm touches corners 2 to 4: same version, new calib_version -> only the drawing.
+  const touches = [{{ x: 0.76, y: 0.25 }}, {{ x: 0.75, y: 0.76 }}, {{ x: 0.24, y: 0.75 }}];
+  serverState = {{ ...serverState, calib_version: 2, calib: {{ ...serverState.calib, step: 4,
+    marker: plan[3], points: [...serverState.calib.points,
+      ...touches.map((t, i) => ({{ step: i + 2, marker: plan[i + 1], touch: t }}))] }} }};
+  await pollFn(); await flush();
+  const done = look();
+  // An older server: no calib at all -> the plain black probe screen.
+  serverState = {{ mode: "probe", version: 2 }};
+  await pollFn(); await flush();
+  const plain = look();
+  console.log(JSON.stringify({{ first, done, plain }}));
+}})();
+"""
+    res = _run_node(script)
+    first, done, plain = res["first"], res["done"], res["plain"]
+    assert first["layerClass"] == "probe calib"
+    assert first["probeHidden"] is True and first["calibHidden"] is False
+    assert first["viewBox"] == "0 0 1000 800"
+    svg = first["svg"]
+    # The whole plan from the start, white only: two rings each; one active, one done, two next.
+    assert svg.count('r="22"') == 4 and svg.count('r="10"') == 4
+    assert svg.count("target active breathe") == 1 and svg.count("target done") == 1
+    assert svg.count("target next") == 2
+    # One red dot per touch, and nothing else in colour, no text, no grid, no lines to targets.
+    assert svg.count('class="hit"') == 1 and svg.count("#ff2b2b") == 1
+    assert "<text" not in svg and "<path" not in svg and "<b>" not in svg
+    assert "crispEdges" not in svg
+    colours = set(re.findall(r'(?:stroke|fill)="(#[0-9a-fA-F]+)"', svg))
+    assert colours == {"#fff", "#ff2b2b"}
+    # All 4 touched: 4 done targets and 4 red dots, drawn without clearing the layer.
+    assert done["svg"].count("target done") == 4 and done["svg"].count('class="hit"') == 4
+    assert "breathe" not in done["svg"] and done["removedDots"] == first["removedDots"]
+    assert plain["layerClass"] == "probe"
+    assert plain["probeHidden"] is False and plain["calibHidden"] is True
+
+
+def test_calib_targets_are_the_whole_plan(server):
+    client = server.app.test_client()
+    plan = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.9}, {"x": 0.1, "y": 0.9}]
+    body = {"mode": "probe", "calib": _calib(1, steps=4, kind="corners", targets=plan)}
+    state = client.post("/api/screen", json=body).get_json()["calib"]
+    assert state["targets"] == plan and state["approx"] is False
+    assert state["marker"] == plan[0]  # this step's spot comes from the plan
+    trial = client.post("/api/next").get_json()
+    client.post("/api/tap", json={"trial_id": trial["trial_id"], "touch": {"x": 0.11, "y": 0.1}})
+    state = client.post(
+        "/api/screen", json={"calib": _calib(2, steps=4, kind="corners", targets=plan)}
+    ).get_json()["calib"]
+    assert state["marker"] == plan[1] and [p["marker"] for p in state["points"]] == [plan[0]]
+    # Another plan is another calibration: a fresh picture.
+    moved = [{"x": p["x"], "y": 0.5} for p in plan]
+    fresh = {"calib": _calib(3, steps=4, kind="corners", targets=moved, approx=True)}
+    state = client.post("/api/screen", json=fresh).get_json()["calib"]
+    assert state["points"] == [] and state["approx"] is True
+
+
+@pytest.mark.parametrize(
+    "calib",
+    [
+        _calib(1, steps=2, targets=[{"x": 0.5, "y": 0.5}]),  # one spot per step
+        _calib(1, steps=11, targets=[{"x": 0.5, "y": 0.5}] * 11),  # at most 10 targets
+        _calib(1, steps=2, targets=[{"x": 0.5, "y": 0.5}, {"x": 1.5, "y": 0.5}]),
+        _calib(1, steps=1, targets=[[0.5, 0.5]]),
+        _calib(1, steps=1, targets={"x": 0.5, "y": 0.5}),
+        _calib(1, approx="yes"),
+        _calib(1, approx=1),
+    ],
+)
+def test_calib_targets_are_checked_strictly(server, calib):
+    client = server.app.test_client()
+    client.post("/api/screen", json={"mode": "probe"})
+    reply = client.post("/api/screen", json={"calib": calib})
+    assert reply.status_code == 400 and client.get("/api/screen").get_json()["calib"] is None
+
+
+def test_show_calibration_step_sends_the_plan(server):
+    from benelux_hack.screen import get_screen, set_screen, show_calibration_step
+
+    live = _LiveServer(server)
+    try:
+        set_screen("probe", server=live.url)
+        plan = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9)]
+        assert show_calibration_step("height", 2, 3, targets=plan, approx=True, server=live.url)
+        calib = get_screen(live.url)["calib"]
+        assert calib["targets"] == [{"x": x, "y": y} for x, y in plan] and calib["approx"]
+        assert calib["marker"] == {"x": 0.9, "y": 0.1}
+        # A plan with a spot off the screen (or the wrong length) is not sent: no targets.
+        for bad in ([(0.1, 0.1), (1.2, 0.1), (0.9, 0.9)], [(0.1, 0.1)]):
+            assert show_calibration_step("height", 2, 3, targets=bad, server=live.url)
+            assert get_screen(live.url)["calib"]["targets"] is None
+    finally:
+        live.close()

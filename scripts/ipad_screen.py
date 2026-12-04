@@ -1,9 +1,11 @@
-"""Switch what the iPad shows, without touching it: app, board, latency, blank or centre.
+"""Switch what the iPad shows, without touching it: app, board, latency, blank, centre, probe.
 
     python scripts/ipad_screen.py board      # the ChArUco calibration board (camera_calibrate.py)
     python scripts/ipad_screen.py latency    # the latency clock marker (camera_latency.py)
     python scripts/ipad_screen.py blank      # a black screen
     python scripts/ipad_screen.py centre     # white screen with crosshair and red centre dot
+    python scripts/ipad_screen.py probe      # calm height-calibration screen (touches recorded);
+                                             # scripts/tablet_probe.py switches to it by itself
     python scripts/ipad_screen.py app        # back to the tap app
     python scripts/ipad_screen.py            # print the current mode and what the iPad shows
 

@@ -14,7 +14,10 @@
   <title>Grasp test bench</title>
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; color: #333;
-                 font-family: sans-serif; touch-action: none; user-select: none; }
+                 font-family: sans-serif; touch-action: none; user-select: none;
+                 /* iPad: a long press must not select, "lift" or pop a menu on the picture. */
+                 -webkit-user-select: none; -webkit-touch-callout: none; }
+    img { -webkit-user-drag: none; -webkit-touch-callout: none; }
     /* Backgrounds ("table tops"). The server picks one per trial (scene.bg) and the page puts
        the class bg-<name> on <body>. Textures are drawn with CSS gradients: no image files. */
     .bg-plain    { background: radial-gradient(circle at 50% 45%, #f4f1ec 0%, #dcd6cc 100%); }
@@ -83,7 +86,7 @@
     #viewport { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #333;
                 background: rgba(255,255,255,.65); padding: 2px 6px; border-radius: 6px;
                 pointer-events: none; }
-    /* Screen modes (screen.js): board, latency clock, blank or centre cover the whole app
+    /* Screen modes (screen.js): board, latency clock, blank, centre or probe cover the whole app
        (strictly above #controls and #panel so the gear/settings UI never leaks over them). */
     #screenLayer { position: fixed; inset: 0; z-index: 1000; background: #fff; overflow: hidden; }
     #screenLayer.blank { background: #000; }
@@ -92,6 +95,18 @@
                              color: #555; background: #fff; }
     #centreView { position: fixed; inset: 0; background: #fff; }
     #centreView svg { display: block; width: 100%; height: 100%; }
+    /* "probe" mode (the calibrations): pure black, no text. Touches on it are red dots (kept for
+       the whole calibration). With step info (POST /api/screen "calib") screen.js draws every
+       target of the plan in white: upcoming faint, active full white, done dimmed. Nothing else.
+       pointer-events: none lets the stylus touch go to the layer. */
+    #screenLayer.probe { background: #000; }
+    #probeView { position: fixed; inset: 0; pointer-events: none; }
+    #screenLayer.probe .touch { width: 9px; height: 9px; background: #ff2b2b; }
+    #screenLayer.calib .touch { display: none; }  /* screen.js draws the touches from the server */
+    #calibView { position: fixed; inset: 0; pointer-events: none; }
+    #calibSvg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #calibSvg .breathe { animation: calibBreathe 3s ease-in-out infinite; }
+    @keyframes calibBreathe { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
   </style>
 </head>
 <body class="bg-plain">
@@ -146,7 +161,8 @@
     <div class="note">Used from the next target. In finger mode, Apply shows a new target right away.</div>
   </div>
   <!-- Screen mode layer: scripts switch the tablet to the calibration board, the latency clock,
-       a blank screen or the centre alignment dot (POST /api/screen, see app/API.md). Hidden in "app" mode. -->
+       a blank screen, the centre alignment dot or the calm calibration ("probe") screen
+       (POST /api/screen, see app/API.md). Hidden in "app" mode. -->
   <div id="screenLayer" hidden>
     <div id="boardView" hidden><img id="boardImg" alt="ChArUco board"><div id="boardHint"></div></div>
     <div id="clockView" hidden><canvas id="clock"></canvas><div id="clockInfo">syncing</div></div>
@@ -157,6 +173,11 @@
         <circle cx="50%" cy="50%" r="9" fill="#e00"/>
       </svg>
     </div>
+    <!-- Shown during the calibrations (scripts/tablet_probe.py, the 4-corner fit): black, no
+         text. Touches on it are still sent to the server (see onTouch) and drawn as red dots. -->
+    <div id="probeView" hidden></div>
+    <!-- The same probe screen with the calibration targets, when a script sends them (screen.js). -->
+    <div id="calibView" hidden><svg id="calibSvg" aria-hidden="true"></svg></div>
   </div>
 
   <script>
@@ -343,7 +364,8 @@
           $("target").style.top = trial.target.y * 100 + "%";
         }
       }
-      document.querySelectorAll(".touch").forEach((el) => el.remove());  // clear old red dots
+      // Clear the app's old red dots. Not the probe screen's: they stay for the whole calibration.
+      document.querySelectorAll("#stage .touch").forEach((el) => el.remove());
       tapped = false;  // new target: ready for one tap
     }
 
@@ -382,7 +404,8 @@
       // Not full screen yet: this first tap only goes full screen (enterFullscreen, on "click").
       if (!fullscreenAsked && displayMode() === "browser") return;
       // The board, latency clock, blank or centre screen is showing: not a trial tap (screen.js).
-      if (window.currentScreenMode && window.currentScreenMode() !== "app") return;
+      // The "probe" screen (height calibration) does send its touches, like the app itself.
+      if (window.screenTakesTouches && !window.screenTakesTouches()) return;
       // One tap per trial (see API.md): skip double taps and taps before a target is shown.
       if (tapped || !trial.target) return;
       tapped = true;
@@ -395,14 +418,17 @@
       const w = window.innerWidth, h = window.innerHeight;
       const touch = { x: ev.clientX / w, y: ev.clientY / h };  // normalised 0..1, top-left origin
 
-      // Red dot where it landed, so you can see the error (not shown in calibration mode).
+      // Red dot where it landed, so you can see the error (not shown in calibration mode, except
+      // on the probe screen, which draws every touch). On the probe screen the stage is covered,
+      // so the dot goes on the covering layer.
+      const probing = window.currentScreenMode && window.currentScreenMode() === "probe";
       let dot = null;
-      if (!wasCalibration) {
+      if (!wasCalibration || probing) {
         dot = document.createElement("div");
         dot.className = "dot touch";
         dot.style.left = ev.clientX + "px";
         dot.style.top = ev.clientY + "px";
-        $("stage").appendChild(dot);
+        (probing ? $("screenLayer") : $("stage")).appendChild(dot);
       }
 
       const tapPayload = {
@@ -633,6 +659,10 @@
     });
     $("stage").addEventListener("pointerdown", onTouch);
     $("stage").addEventListener("click", enterFullscreen);
+    // A stylus that rests on the glass a little long must not start the iPad's select / drag /
+    // long-press menu on the object picture: cancel all three.
+    for (const name of ["contextmenu", "dragstart", "selectstart"])
+      document.addEventListener(name, (event) => event.preventDefault());
     const onViewportChange = () => { if (!trial.calibration) placePhoto(); showViewport(); };
     window.addEventListener("resize", onViewportChange);
     document.addEventListener("fullscreenchange", onViewportChange);
@@ -651,7 +681,7 @@
     })();
     // TODO (Tuana): bigger photos, a nicer target marker.
   </script>
-  <!-- Screen modes (board / latency / blank / centre), switched by the server: see screen.js. -->
+  <!-- Screen modes (board / latency / blank / centre / probe), switched by the server: see screen.js. -->
   <script src="/static/screen.js"></script>
 </body>
 </html>
