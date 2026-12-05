@@ -205,6 +205,7 @@ Mandatory hackathon social tags for X / LinkedIn posts (drafts in [`docs/DEMO_SC
 - [`docs/GPU_VLM.md`](docs/GPU_VLM.md) — `Qwen2.5-VL` grab-point server on GCP L4, SSH tunnel, stdlib client, and `--vlm` bench integration.
 - [`docs/CAMERAS.md`](docs/CAMERAS.md) — dual Logitech C920 layout C study, iPad ChArUco calibration, latency measurement, and PyAV optimization.
 - [`docs/CAMERA_VIEW.md`](docs/CAMERA_VIEW.md) — live dual-camera overlays and real-time 3D workspace view (`camera_view.py`).
+- [`docs/CAMERA.md`](docs/CAMERA.md) — optional one-camera screen check from ArUco corner markers (`/?markers=1`, off by default; `camera_check.py`).
 - [`app/API.md`](app/API.md) — single-source-of-truth contract for the tablet Flask server, coordinates, scenes, and remote screen modes.
 
 ### Track Background & SO-101

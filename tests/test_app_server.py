@@ -1160,6 +1160,39 @@ return { btnHiddenOff, inCal, afterTap, backToNormal };
     }
 
 
+def test_tablet_page_corner_markers_are_off_by_default_and_opt_in():
+    # docs/CAMERA.md: the camera corner markers appear only with /?markers=1.
+    result = _run_tablet_page_js(
+        """
+const byDefault = document.body.children.filter((el) => el.className === "cornerMarker").length;
+const requested = ["", "?markers=0", "?markers", "?finger=1", "?markers=1", "?finger=1&markers=1"]
+  .map((q) => cornerMarkersRequested(q));
+showCornerMarkers();
+showCornerMarkers();  // again (a resize): resizes, does not add more
+const imgs = document.body.children.filter((el) => el.className === "cornerMarker");
+return {
+  byDefault,
+  requested,
+  srcs: imgs.map((el) => el.src),
+  sizes: imgs.map((el) => [el.style.width, el.style.height]),
+  places: imgs.map((el) => [el.style.left, el.style.right, el.style.top, el.style.bottom]),
+  touches: imgs.map((el) => el.style.pointerEvents),
+};
+"""
+    )
+    assert result["byDefault"] == 0
+    assert result["requested"] == [False, False, False, False, True, True]
+    assert result["srcs"] == [f"/static/markers/m{i}.png" for i in range(4)]
+    assert result["sizes"] == [["164px", "164px"]] * 4  # 20% of the 820 px short side
+    assert result["places"] == [
+        ["0", None, "0", None],
+        [None, "0", "0", None],
+        [None, "0", None, "0"],
+        ["0", None, None, "0"],
+    ]
+    assert result["touches"] == ["none"] * 4
+
+
 def test_tablet_page_finger_mode_calibrate_button_walks_four_corners():
     snippet = """
 const timers = [];

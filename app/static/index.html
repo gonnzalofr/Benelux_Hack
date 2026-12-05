@@ -1003,13 +1003,50 @@
       if (nextTimer !== null) { clearTimeout(nextTimer); nextTimer = null; }
       if (await startTrial({ calibration: true, corner: 0 })) await poll();
     });
+
+    // Camera corner markers (docs/CAMERA.md), OFF by default: open the page as /?markers=1 to draw
+    // four ArUco markers (DICT_4X4_50, ids 0..3 = top-left, top-right, bottom-right, bottom-left)
+    // in the screen corners, so a camera above the tablet can find the screen. Create the PNGs once
+    // with scripts/make_markers.py. Each padded marker is MARKER_FRAC of the viewport's short side,
+    // as benelux_hack.screen_camera.marker_layout expects. They sit under the screen-mode layer, so
+    // the board, clock, blank, centre and probe screens never show them, and they take no touches.
+    const MARKER_FRAC = 0.2;
+    const cornerMarkersRequested = (search) => new URLSearchParams(search).get("markers") === "1";
+    let cornerMarkers = [];
+    function showCornerMarkers() {
+      if (!cornerMarkers.length) {
+        const corners = [["left", "top"], ["right", "top"], ["right", "bottom"], ["left", "bottom"]];
+        cornerMarkers = corners.map(([h, v], id) => {
+          const img = document.createElement("img");
+          img.className = "cornerMarker";
+          img.alt = "";
+          img.src = "/static/markers/m" + id + ".png";
+          img.addEventListener("error", () => {
+            $("status").textContent = "corner markers missing: run python scripts/make_markers.py";
+          });
+          Object.assign(img.style, { position: "fixed", pointerEvents: "none", imageRendering: "pixelated" });
+          img.style[h] = "0";
+          img.style[v] = "0";
+          document.body.appendChild(img);
+          return img;
+        });
+      }
+      const side = MARKER_FRAC * Math.min(window.innerWidth, window.innerHeight) + "px";
+      for (const img of cornerMarkers) { img.style.width = side; img.style.height = side; }
+    }
+    if (cornerMarkersRequested(location.search)) showCornerMarkers();
+
     $("stage").addEventListener("pointerdown", onTouch);
     $("stage").addEventListener("click", enterFullscreen);
     // A stylus that rests on the glass a little long must not start the iPad's select / drag /
     // long-press menu on the object picture: cancel all three.
     for (const name of ["contextmenu", "dragstart", "selectstart"])
       document.addEventListener(name, (event) => event.preventDefault());
-    const onViewportChange = () => { if (!trial.calibration) placePhoto(); showViewport(); };
+    const onViewportChange = () => {
+      if (!trial.calibration) placePhoto();
+      showViewport();
+      if (cornerMarkers.length) showCornerMarkers();  // keep them at 20% of the new viewport
+    };
     window.addEventListener("resize", onViewportChange);
     document.addEventListener("fullscreenchange", onViewportChange);
     document.addEventListener("webkitfullscreenchange", onViewportChange);
