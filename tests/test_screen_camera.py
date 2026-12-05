@@ -144,3 +144,5 @@ def test_camera_check_on_a_saved_frame(tmp_path, capsys):
     cv2.imwrite(str(blank), np.full((CAM_H, CAM_W, 3), 40, dtype=np.uint8))
     assert camera_check.main(["--image", str(blank)]) == 2  # fewer than 2 markers
     assert camera_check.main(["--image", str(tmp_path / "missing.png")]) == 1
+    bad_save = str(tmp_path / "no-such-folder" / "out.png")
+    assert camera_check.main(["--image", str(image), "--save", bad_save]) == 1

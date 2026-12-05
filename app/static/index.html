@@ -1013,6 +1013,21 @@
     const MARKER_FRAC = 0.2;
     const cornerMarkersRequested = (search) => new URLSearchParams(search).get("markers") === "1";
     let cornerMarkers = [];
+    // Missing PNGs: a fixed red line in the app screen (the status line is hidden in the plain
+    // style and rewritten by every poll), kept until the page is reloaded with the files there.
+    let missingMarkersNote = null;
+    function showMissingMarkers() {
+      if (missingMarkersNote) return;
+      missingMarkersNote = document.createElement("div");
+      missingMarkersNote.className = "cornerMarkerError";
+      missingMarkersNote.textContent =
+        "corner markers missing: run python scripts/make_markers.py, then reload";
+      Object.assign(missingMarkersNote.style, {
+        position: "fixed", left: "50%", top: "8px", transform: "translateX(-50%)",
+        color: "#ff2b2b", font: "14px sans-serif", pointerEvents: "none",
+      });
+      document.body.appendChild(missingMarkersNote);
+    }
     function showCornerMarkers() {
       if (!cornerMarkers.length) {
         const corners = [["left", "top"], ["right", "top"], ["right", "bottom"], ["left", "bottom"]];
@@ -1021,9 +1036,7 @@
           img.className = "cornerMarker";
           img.alt = "";
           img.src = "/static/markers/m" + id + ".png";
-          img.addEventListener("error", () => {
-            $("status").textContent = "corner markers missing: run python scripts/make_markers.py";
-          });
+          img.addEventListener("error", showMissingMarkers);
           Object.assign(img.style, { position: "fixed", pointerEvents: "none", imageRendering: "pixelated" });
           img.style[h] = "0";
           img.style[v] = "0";

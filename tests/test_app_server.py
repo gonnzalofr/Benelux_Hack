@@ -1177,6 +1177,13 @@ return {
   sizes: imgs.map((el) => [el.style.width, el.style.height]),
   places: imgs.map((el) => [el.style.left, el.style.right, el.style.top, el.style.bottom]),
   touches: imgs.map((el) => el.style.pointerEvents),
+  errorBefore: document.body.children.filter((el) => el.className === "cornerMarkerError").length,
+  errorAfter: (() => {
+    imgs[0].dispatch("error");
+    imgs[1].dispatch("error");  // one note, not one per image
+    const notes = document.body.children.filter((el) => el.className === "cornerMarkerError");
+    return [notes.length, notes[0].textContent];
+  })(),
 };
 """
     )
@@ -1191,6 +1198,9 @@ return {
         ["0", None, None, "0"],
     ]
     assert result["touches"] == ["none"] * 4
+    assert result["errorBefore"] == 0
+    assert result["errorAfter"][0] == 1
+    assert "scripts/make_markers.py" in result["errorAfter"][1]
 
 
 def test_tablet_page_finger_mode_calibrate_button_walks_four_corners():

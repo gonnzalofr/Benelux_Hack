@@ -29,8 +29,11 @@ The corner markers are a URL switch on the tablet page, like `/?finger=1`:
 The markers sit under the screen-mode layer (`app/API.md` "Screen mode"), so the `board`,
 `latency`, `blank`, `centre` and `probe` screens never show them. They take no touches (taps pass
 through to the app) and are resized when the viewport changes (full screen). To turn them off,
-reload the page without `markers=1`. If the PNGs are missing, the page's status line says to run
-`scripts/make_markers.py`.
+reload the page without `markers=1`.
+
+The marker images are `app/static/markers/m0.png` to `m3.png`, made by `python scripts/make_markers.py`
+(step 1 below). If they are missing, the app screen shows a red line at the top saying so; check
+that the four files exist, run the script, then reload the page.
 
 Do not leave `markers=1` on while `camera_target.py` locates tap targets: it fits the screen from
 the lit display's edges, and white marker squares in the corners can disturb that fit.
@@ -54,11 +57,14 @@ calibration (`results/tablet_frame.json`, see "From the screen to the arm" in `d
    needs OpenCV).
 2. Start the app server, open `/?markers=1` on the iPad, full screen, auto-brightness off.
 3. Choose the camera with `--cam N` (or `wendy:0` for a Jetson camera), or leave it out to use the
-   first entry of `CAMERAS` in `.env`, as the other camera scripts do (`docs/CAMERAS.md`).
-   `python scripts/camera_calibrate.py list` shows the cameras. It opens the camera the same way
-   (fixed focus `CAMERA_FOCUS`), but accepts any resolution and autofocus: it only looks.
+   first entry of `CAMERAS` in `.env`, as the other camera scripts do (`docs/CAMERAS.md`). It opens
+   the camera the same way (fixed focus `CAMERA_FOCUS`), but accepts any resolution and autofocus:
+   it only looks. `python scripts/camera_calibrate.py list` lists only the Jetson's cameras
+   (`wendy:N`). For a laptop USB camera, try `--cam 1`, `--cam 2`, ... with `--save` and look at
+   the saved image (index 0 is usually the laptop's own camera).
 4. `python scripts/camera_check.py --save out.png --screen W H` where W H is the page size in CSS px
-   (the `screen_px` in `results/taps.csv`; the default 1280 800 is only a guess). Output: markers
+   (the `screen_w` and `screen_h` columns in `results/taps.csv`; the default 1280 800 is only a
+   guess). Output: markers
    found, homography, RMS reprojection error, and the frame next to the rectified screen.
    `--image frame.png` re-runs on a saved frame. Exit code 2 means fewer than 2 markers were found.
 

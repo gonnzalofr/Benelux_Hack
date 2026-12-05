@@ -96,7 +96,9 @@ def main(argv: list[str] | None = None) -> int:
         shown = side_by_side(shown, rect)
 
     if args.save:
-        cv2.imwrite(args.save, shown)
+        if not cv2.imwrite(args.save, shown):
+            print(f"Could not write {args.save} (does the folder exist?)")
+            return 1
         print("saved", args.save)
     if args.show:
         cv2.imshow("camera_check", shown)
