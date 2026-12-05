@@ -316,3 +316,22 @@ python scripts/dobot_grid_test.py --draw --yes  # cross at P1, then one dot per 
   stop path talks to the arm again.
 - Its packet checksum is wrong for 2 of the 256 possible values. The Dobot drops such a packet,
   which shows up as a move timeout; retry the tap.
+
+## Known limits of the stop path and speed writes (need a hardware check)
+
+Found in the review of #71 and left as they are: the fake device cannot model the arm's replies
+well enough to show that a change fails safe, so each needs a test on the arm first.
+
+- **Queue clear is not confirmed.** `halt()` sends force-stop (which also stops the move in
+  progress), clear and start, without checking the arm's replies. If the clear packet is lost,
+  start can resume the halted move before the lift runs. That move was checked against the
+  workspace before it was sent. Refusing to start the queue after an unconfirmed clear would
+  also block the stop path's lift to hover, so which way fails safer is for a test on the arm.
+  On connect or reconnect, `start_quietly()` sends a plain queue stop (not force-stop), clear,
+  the slow speeds and start, with the same gap: a lost clear could let a command left in the
+  queue run.
+- **A late speed reply can confirm a lost speed write.** A reply carries only a queue index, not
+  the speed. If the reply to an earlier speed write arrives after the next write's input flush
+  and that next write was lost, `_set_coordinate_speed` takes the old reply as its confirmation.
+  Requiring the queue index to grow would catch it, but how the index behaves after a queue
+  clear has not been checked on the arm.

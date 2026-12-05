@@ -227,6 +227,59 @@ def test_wait_for_tap_times_out(client):
         client.wait_for_tap(trial.trial_id, timeout=2.0)
 
 
+def test_next_trial_with_an_object_asks_for_the_objects_style(client, app):
+    sent = []
+    handle = app.handle
+
+    def spy(method, path, body=None):
+        if path == "/api/next":
+            sent.append(body)
+        return handle(method, path, body)
+
+    client._call = spy
+    client.next_trial("mug")
+    client.next_trial()
+    assert sent == [{"object": "mug", "style": "objects"}, {}]
+
+
+def test_a_late_touch_on_retry_is_checked_against_the_calibrated_viewport(client):
+    from benelux_hack.bench_app import finish_app_trial
+
+    trial = client.next_trial()
+    # A touch that came in late, after the page lost full screen (address bar back).
+    client.post_tap(trial.trial_id, (0.5, 0.5), (1180, 750))
+
+    class NeverTapper:
+        def tap(self, trial_id, command):
+            raise AssertionError("a retry with a registered touch must not tap again")
+
+    with pytest.raises(AppError, match="viewport changed since calibration"):
+        finish_app_trial(
+            client,
+            nominal_frame(),
+            NoCorrection(),
+            NeverTapper(),
+            trial,
+            {},
+            retap=True,
+            expected_screen_px=(1180.0, 820.0),
+        )
+    # The same late touch at the calibrated viewport is still scored.
+    trial = client.next_trial()
+    client.post_tap(trial.trial_id, (0.5, 0.5), (1180, 820))
+    error = finish_app_trial(
+        client,
+        nominal_frame(),
+        NoCorrection(),
+        NeverTapper(),
+        trial,
+        {},
+        retap=True,
+        expected_screen_px=(1180.0, 820.0),
+    )
+    assert error >= 0.0
+
+
 class _Handler(BaseHTTPRequestHandler):
     app: FakeApp
 

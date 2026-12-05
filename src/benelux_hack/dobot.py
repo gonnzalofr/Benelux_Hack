@@ -107,6 +107,9 @@ QUEUE_INDEX_CMD_ID = 246  # GetQueuedCmdCurrentIndex
 # fixed 0.2 s; the arm itself answers in a few milliseconds.
 SERIAL_REPLY_TIMEOUT_S = 0.3  # a reply that has not come by then is lost
 SERIAL_READ_POLL_S = 0.005  # the port's read timeout while waiting for a reply
+# pydobot's wait=True (wait until a queued command is the current one) gives up after this long.
+# Longer than any move here (300 mm at the slowest speed is under a minute).
+QUEUE_WAIT_TIMEOUT_S = 120.0
 MAX_REPLY_LEN = 80  # a Dobot reply's len byte (id + ctrl + params); larger means garbage
 RECONNECT_TIMEOUT_S = 10.0  # how long a dropped USB link may take to come back
 RECONNECT_POLL_S = 0.5
@@ -790,7 +793,9 @@ class DobotArm:
             steep = sideways <= abs(pose.z - target_z)
             self._set_speed(segment_speed, self.acceleration if steep else self.travel_acceleration)
             self._send_move(x, y, target_z)
-            pose = self._wait_until_at((x, y, target_z), self.move_timeout_s)
+            # The pose read before sending is the path's start: a sample taken after dispatch
+            # could already be off the line and would then redefine it.
+            pose = self._wait_until_at((x, y, target_z), self.move_timeout_s, start=pose)
         return pose
 
     def tap(self, x: float, y: float) -> None:
@@ -937,7 +942,7 @@ class DobotArm:
         self.workspace.check(now.x, now.y, hover_z, floor)
         self._set_speed(self.z_speed)
         self._send_move(now.x, now.y, hover_z)
-        self._wait_until_at((now.x, now.y, hover_z), self.move_timeout_s)
+        self._wait_until_at((now.x, now.y, hover_z), self.move_timeout_s, start=now)
 
     def _check_descent_speed(
         self, start: Pose, end: tuple[float, float, float], speed: float, by_caller: bool
@@ -1056,8 +1061,15 @@ class DobotArm:
                 anchor, still_since = now, self.clock()
         return now
 
-    def _wait_until_at(self, target: tuple[float, float, float], timeout_s: float) -> Pose:
+    def _wait_until_at(
+        self, target: tuple[float, float, float], timeout_s: float, start: Pose | None = None
+    ) -> Pose:
         """Wait until the arm is at `target`, which `_send_move` has just been sent.
+
+        `start` is the pose read before sending: the off-path check measures against the line
+        from there. Without it the first pose read here stands in (after dispatch, less strict).
+        "Nothing has moved" (for the resend) is judged from the first pose read here instead: the
+        previous move may still have settled a little between that read and the dispatch.
 
         Now and then the arm never executes a move (about 2 in 100 probe steps on the bench: no
         alarm, the pose sits exactly where it was). So if nothing has moved `RESEND_AFTER_S` after
@@ -1066,7 +1078,9 @@ class DobotArm:
         """
         sent_at = self.clock()
         deadline = sent_at + timeout_s
-        start = self.pose()
+        settled = self.pose()  # where the arm sat once the move was sent
+        if start is None:
+            start = settled
         resent = False
         while True:
             now = self.pose()
@@ -1082,7 +1096,7 @@ class DobotArm:
             if (
                 not resent
                 and self.clock() - sent_at > RESEND_AFTER_S
-                and _distance(now, start) <= 0.1
+                and _distance(now, settled) <= 0.1
             ):
                 resent = True
                 print(f"dobot: no motion {RESEND_AFTER_S:g} s after a move: sending it again")
@@ -1379,11 +1393,13 @@ class FastSerial:
         lock: Any,
         timeout_s: float = SERIAL_REPLY_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.ser = ser
         self.lock = lock  # pydobot's lock: PydobotDevice.halt and close see the same one
         self.timeout_s = timeout_s
         self.clock = clock
+        self.sleep = sleep
 
     def send_command(self, msg: Any, wait: bool = False) -> Reply | None:
         cmd_id, ctrl = _plain_int(msg.id), _plain_int(msg.ctrl)
@@ -1406,8 +1422,14 @@ class FastSerial:
             return None
         if wait and len(reply.params) >= 4:  # pydobot's wait=True: until it is the current one
             expected = struct.unpack_from("<I", reply.params, 0)[0]
+            deadline = self.clock() + QUEUE_WAIT_TIMEOUT_S
             while self._current_index() != expected:
-                time.sleep(0.05)
+                if self.clock() > deadline:
+                    raise DobotError(
+                        f"the Dobot did not reach queued command {expected} within "
+                        f"{QUEUE_WAIT_TIMEOUT_S:g} s (alarm, or the queue is stopped)"
+                    )
+                self.sleep(0.05)
         return reply
 
     def _current_index(self) -> int:
@@ -1473,6 +1495,16 @@ def _finite_float(value: Any, label: str) -> float:
     if not math.isfinite(num):
         raise ValueError(f"{label} must be finite, got {value!r}")
     return num
+
+
+def speed_limits_from_env() -> tuple[float, float]:
+    """(z_speed, approach_speed) that `DobotArm.from_config` uses: from .env, else the defaults."""
+    z_speed = _env_float("DOBOT_Z_SPEED")
+    approach = _env_float("DOBOT_APPROACH_SPEED")
+    return (
+        DEFAULT_Z_SPEED if z_speed is None else z_speed,
+        DEFAULT_APPROACH_SPEED if approach is None else approach,
+    )
 
 
 def _env_float(name: str) -> float | None:

@@ -52,6 +52,7 @@ from benelux_hack.dobot import (  # noqa: E402
     Workspace,
     WorkspaceError,
     dobot_z_min,
+    speed_limits_from_env,
 )
 from benelux_hack.screen import (  # noqa: E402
     MAX_TARGETS,
@@ -87,6 +88,7 @@ from benelux_hack.tablet_probe import (  # noqa: E402
     auto_settings,
     check_points,
     env_lines,
+    fit_arm_speeds,
     level,
     load_anchor,
     save,
@@ -654,6 +656,7 @@ def run(argv: list[str], search_top: float | None = None) -> int:
         if not (math.isfinite(args.press) and 0.0 <= args.press <= MAX_PRESS_MM):
             raise ValueError(f"--press {args.press} mm must be in [0, {MAX_PRESS_MM:g}]")
         global_floor_z, workspace = resolve_z_limits(args.floor)
+        remote = bool(config.get("DOBOT_URL"))
         settings = ProbeSettings(
             start_z=start_z,
             max_travel_mm=args.max_travel,
@@ -666,6 +669,15 @@ def run(argv: list[str], search_top: float | None = None) -> int:
             place_tolerance_mm=args.place_tolerance,
             workspace=workspace,
         )
+        if not remote:
+            # The local arm refuses a descent faster than its own .env speeds: probe within them.
+            fitted = fit_arm_speeds(settings, *speed_limits_from_env())
+            if fitted != settings:
+                print(
+                    f"Probe speeds lowered to the arm's: z {fitted.z_speed:g} mm/s, approach "
+                    f"{fitted.approach_speed:g} mm/s (DOBOT_Z_SPEED / DOBOT_APPROACH_SPEED)"
+                )
+            settings = fitted
         if args.points:
             points = parse_points(args.points)
         elif anchor is not None:
@@ -682,7 +694,6 @@ def run(argv: list[str], search_top: float | None = None) -> int:
             check_points(points[:1], settings)
         else:
             check_points(points, settings)
-        remote = bool(config.get("DOBOT_URL"))
         if not remote:
             low, high = settings.workspace.z[0], TABLET_Z_RANGE[1]
             if not low <= settings.floor_z <= high:
@@ -795,7 +806,8 @@ def run(argv: list[str], search_top: float | None = None) -> int:
             "and verify the stylus is clear of the glass before intervening. Nothing saved."
         )
         return 130
-    except (ProbeAbort, DobotError, WorkspaceError, AppError, TimeoutError) as error:
+    except (ProbeAbort, DobotError, WorkspaceError, AppError, TimeoutError, ValueError) as error:
+        # ValueError: a target or speed the arm refused (nothing was sent for that move).
         if prober is None:
             print(f"ABORTED before probing (nothing moved): {error}")
         elif prober.lifted_after_abort is True:

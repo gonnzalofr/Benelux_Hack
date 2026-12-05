@@ -1221,6 +1221,23 @@ def test_fast_serial_asks_a_read_twice_then_raises():
     assert len(port.written) == 2
 
 
+def test_fast_serial_wait_gives_up_when_the_queue_never_reaches_the_command():
+    def respond(packet):
+        if packet[3] == dobot.QUEUE_INDEX_CMD_ID:
+            return [reply_to(packet, struct.pack("<Q", 6))]  # stuck on the command before
+        return [reply_to(packet, struct.pack("<Q", 7))]  # queued as index 7
+
+    port = FakeSerialPort(respond)
+
+    def sleep(seconds):
+        port.now += seconds
+
+    transport = dobot.FastSerial(port, threading.Lock(), clock=port.clock, sleep=sleep)
+    with pytest.raises(DobotError, match="did not reach queued command 7"):
+        transport.send_command(types.SimpleNamespace(id=84, ctrl=3, params=bytes(17)), wait=True)
+    assert port.now == pytest.approx(dobot.QUEUE_WAIT_TIMEOUT_S, abs=1.0)
+
+
 def test_fast_serial_never_resends_a_write_and_the_speed_still_stops_the_run(raw_messages):
     port, transport = fast(lambda packet: None)
     assert transport.send_command(types.SimpleNamespace(id=84, ctrl=3, params=bytes(17))) is None
@@ -1370,6 +1387,54 @@ def test_after_a_position_error_only_straight_lifts_are_allowed():
         arm.move_to(220.0, 10.0, TABLET.hover_z + 5.0)  # staying put is fine
         arm.home()
         assert not arm.position_suspect  # homed: taps are allowed again
+
+
+def test_an_early_deviation_cannot_redefine_the_expected_path():
+    class DriftDevice(FakeDevice):
+        """The first sample after dispatch is already 5 mm off the line, then it heads home."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.script = []
+
+        def move_to(self, x, y, z, r):
+            start = self.position[:2]
+            super().move_to(x, y, z, r)
+            if (x, y) == (240.0, 0.0):
+                # On the line from the drifted sample to the target, not from the start.
+                self.script = [(start[0], 5.0), (start[0] + 2.0, 4.5), (240.0, 0.0)]
+
+        def pose(self):
+            if self.script:
+                self.position[0], self.position[1] = self.script.pop(0)
+            return super().pose()
+
+    device = DriftDevice(start=(220.0, 0.0, TABLET.hover_z, 0.0))
+    with pytest.raises(dobot.ArmPositionError, match="off its path"), make_arm(device) as arm:
+        arm.move_to(240.0, 0.0, TABLET.hover_z)
+    assert arm.position_suspect
+
+
+def test_a_dropped_move_is_resent_even_if_the_last_move_settled_during_dispatch():
+    class SettleThenDropDevice(FakeDevice):
+        """Accepted 0.5 mm short of x=220, it settles there while the next move is dropped."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.sent = []
+
+        def move_to(self, x, y, z, r):
+            self.sent.append((x, y, z))
+            if len(self.sent) == 1:
+                self.position[0] = 220.0  # the previous move finishes; this packet is lost
+                return
+            super().move_to(x, y, z, r)
+
+    device = SettleThenDropDevice(start=(219.5, 0.0, TABLET.hover_z, 0.0))
+    with make_arm(device) as arm:
+        arm.move_to(240.0, 0.0, TABLET.hover_z)
+        assert not arm.position_suspect
+    assert device.sent == [(240.0, 0.0, TABLET.hover_z)] * 2  # sent once more, then arrived
 
 
 def test_a_move_that_never_arrives_is_a_position_error():

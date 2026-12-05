@@ -555,6 +555,43 @@ def test_cli_abort_and_ctrl_c_messages_reflect_clearance_honestly(tmp_path, monk
     assert "verify the stylus is clear" in captured
 
 
+def test_cli_probes_within_a_lower_configured_arm_speed(tmp_path, monkeypatch, capsys):
+    script = load_script()
+    out = tmp_path / "level.json"
+    monkeypatch.setenv("DOBOT_Z_SPEED", "10")
+    monkeypatch.setenv("DOBOT_APPROACH_SPEED", "2")
+    device = FakeDevice(start=(220.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        script,
+        "open_arm",
+        lambda settings: make_arm(
+            device,
+            tablet=script.probe_envelope(settings),
+            workspace=settings.workspace,
+            z_speed=10.0,
+            approach_speed=2.0,
+        ),
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt: "q")
+    rc = script.main(["--start-z", "-38", "--manual", "--no-app", "--out", str(out), "--yes"])
+    assert rc == 1  # stopped by hand at the first step, not by a speed ValueError
+    assert "aborted by hand" in capsys.readouterr().out
+
+
+def test_probe_speeds_fit_the_arm_caps_or_refuse_before_moving():
+    from benelux_hack.tablet_probe import PROBE_APPROACH_SPEED, fit_arm_speeds
+
+    fitted = fit_arm_speeds(SETTINGS, z_speed=10.0, approach_speed=2.0)
+    assert fitted.z_speed == 10.0 and fitted.approach_speed == 2.0
+    same = fit_arm_speeds(SETTINGS, z_speed=50.0, approach_speed=8.0)
+    assert (same.z_speed, same.approach_speed) == (PROBE_Z_SPEED, PROBE_APPROACH_SPEED)
+    with pytest.raises(ValueError, match="DOBOT_Z_SPEED"):
+        fit_arm_speeds(SETTINGS, z_speed=0.0, approach_speed=2.0)
+    # The probe never steps slower than its minimum: an arm capped below it is refused up front.
+    with pytest.raises(ValueError, match="DOBOT_APPROACH_SPEED.*0.5"):
+        fit_arm_speeds(SETTINGS, z_speed=10.0, approach_speed=0.3)
+
+
 # -- DOBOT_Z_MIN & deep hardware setup ----------------------------------------------------------
 
 
