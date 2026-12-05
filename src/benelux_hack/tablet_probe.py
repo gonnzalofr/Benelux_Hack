@@ -278,6 +278,21 @@ class Anchor:
         return (self.x, self.y)
 
 
+def fit_arm_speeds(settings: ProbeSettings, z_speed: float, approach_speed: float) -> ProbeSettings:
+    """The probe's speeds, never above the arm's own (DOBOT_Z_SPEED, DOBOT_APPROACH_SPEED).
+
+    The local arm refuses a caller's descent faster than its own limits allow, mid-probe. Slower
+    is always fine for the probe, so take the lower of each. Raises ValueError before anything
+    moves if the arm's settings are not usable speeds.
+    """
+    for name, value in (("DOBOT_Z_SPEED", z_speed), ("DOBOT_APPROACH_SPEED", approach_speed)):
+        if isinstance(value, bool) or not (math.isfinite(value) and value > 0):
+            raise ValueError(f"{name}={value!r} mm/s is not a positive speed")
+    z = min(settings.z_speed, z_speed)
+    approach = min(settings.approach_speed, approach_speed, z)
+    return replace(settings, z_speed=z, approach_speed=approach)
+
+
 def anchor_points(centre: Point, span_mm: float = DEFAULT_SPAN_MM) -> list[Point]:
     """Centre first, then the 4 corners (ax+-span, ay+-span) around `centre` (mm)."""
     ax, ay = centre

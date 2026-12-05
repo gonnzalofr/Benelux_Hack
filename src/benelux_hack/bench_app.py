@@ -178,6 +178,22 @@ def _format_screen_px(size: tuple[float, float] | None) -> str:
     return "unknown" if size is None else f"{size[0]:g}x{size[1]:g}"
 
 
+def _check_viewport(
+    row: dict, trial_id: int, expected_screen_px: tuple[float, float] | None
+) -> None:
+    """Raise AppError if a tap row's viewport differs from the calibrated one (when known)."""
+    if expected_screen_px is None:
+        return
+    actual = _screen_px_from_row(row)
+    if actual is None or not _screen_px_matches(actual, expected_screen_px):
+        raise AppError(
+            f"viewport changed since calibration (trial {trial_id}: expected "
+            f"{_format_screen_px(expected_screen_px)}, got "
+            f"{_format_screen_px(actual)}): keep the tablet full screen and "
+            "recalibrate."
+        )
+
+
 @dataclass(frozen=True)
 class Trial:
     trial_id: int
@@ -286,10 +302,13 @@ class AppClient:
         return [r for r in self.taps(since=trial_id - 1) if int(r["trial_id"] or 0) == trial_id]
 
     def next_trial(self, object_name: str | None = None) -> Trial:
-        """POST /api/next: the app picks (or is told) an object and shows its grab point."""
-        reply = self._call_object(
-            "POST", "/api/next", {"object": object_name} if object_name else {}
-        )
+        """POST /api/next: the app picks (or is told) an object and shows its grab point.
+
+        Naming an object asks for the objects style too: the default plain style has no objects
+        (the server refuses an object there).
+        """
+        body = {"object": object_name, "style": "objects"} if object_name else {}
+        reply = self._call_object("POST", "/api/next", body)
         target = reply.get("target")
         if not target:
             raise AppError(f"/api/next returned no target: {reply}")
@@ -409,15 +428,7 @@ class AppClient:
             rows = self._taps_of(trial_id)
             if len(rows) > skip:
                 row = rows[skip]
-                if expected_screen_px is not None:
-                    actual = _screen_px_from_row(row)
-                    if actual is None or not _screen_px_matches(actual, expected_screen_px):
-                        raise AppError(
-                            f"viewport changed since calibration (trial {trial_id}: expected "
-                            f"{_format_screen_px(expected_screen_px)}, got "
-                            f"{_format_screen_px(actual)}): keep the tablet full screen and "
-                            "recalibrate."
-                        )
+                _check_viewport(row, trial_id, expected_screen_px)
                 return (float(row["touch_x"]), float(row["touch_y"]))
             if self.clock() > deadline:
                 raise TouchTimeout(
@@ -772,11 +783,22 @@ def start_app_trial(
     return trial, timing
 
 
-def registered_touch(client: AppClient, trial: Trial) -> Point | None:
-    """The touch the app already saved for `trial` (normalised), or None (GET /api/taps)."""
+def registered_touch(
+    client: AppClient,
+    trial: Trial,
+    *,
+    expected_screen_px: tuple[float, float] | None = None,
+) -> Point | None:
+    """The touch the app already saved for `trial` (normalised), or None (GET /api/taps).
+
+    With `expected_screen_px`, a touch from another viewport raises AppError, as in
+    `AppClient.wait_for_tap`: a late touch is scored only if the calibration still holds.
+    """
     rows = client._taps_of(trial.trial_id)
     if len(rows) > trial.stale:
-        return (float(rows[trial.stale]["touch_x"]), float(rows[trial.stale]["touch_y"]))
+        row = rows[trial.stale]
+        _check_viewport(row, trial.trial_id, expected_screen_px)
+        return (float(row["touch_x"]), float(row["touch_y"]))
     return None
 
 
@@ -802,7 +824,7 @@ def finish_app_trial(
 
     def tap(command_mm: Point) -> Point:
         if retap:
-            late = registered_touch(client, trial)
+            late = registered_touch(client, trial, expected_screen_px=expected_screen_px)
             if late is not None:
                 return norm_to_mm(frame, late)
             shown = client.current().get("trial_id")

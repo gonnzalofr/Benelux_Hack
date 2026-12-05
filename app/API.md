@@ -69,7 +69,9 @@ on the **style** (below): in the default `plain` style a random spot for the whi
 a row when picking randomly). Optional body `{"style": "objects"}` to choose the style for this
 trial only (anything other than `plain` / `objects` is HTTP 400). In the `objects` style also
 `{"object": "mug"}` to choose one, and `{"angle": 30}` to choose the rotation instead of a random
-one (a number of degrees; anything else is HTTP 400).
+one (a number of degrees; anything else is HTTP 400). In the `plain` style `object` and `angle`
+are ignored, in the body as in the settings: to choose an object, send `{"style": "objects"}`
+with it (`AppClient.next_trial("mug")` does).
 Pass `{"calibration": true, "corner": 0..3}` (optional `"inset"`) for 4-corner calibration
 instead of a normal trial (see "Calibration mode" below); calibration trials ignore the style.
 

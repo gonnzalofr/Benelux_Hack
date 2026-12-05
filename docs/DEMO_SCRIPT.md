@@ -329,3 +329,11 @@ Both use the same arm settings. If the camera run looks bad, run it again withou
 nothing else changes. Each run writes `results/demo_live.csv`, which the live chart
 (`scripts/live_chart.py --csv results/demo_live.csv`, port 8050) reads; the previous run is moved
 to `results/demo_runs/` first. Extra flags go straight to `run_tap_bench.py` (e.g. `--trials 20`).
+
+No `--calibrate` here, on purpose: the launcher takes the tablet frame from the height probe's
+level file (`results/tablet_level.json`: the nominal frame centred on the probed centre) and the
+affine corrector learns the rest from the first taps, so no four corner taps before the show.
+Without that calibration the bench knows no viewport size, so it does not check one: keep the
+page full screen (no address bar) for the whole run. After the stylus or the tablet moved,
+re-run the height probe, or add `--calibrate` (passed through) for a fresh four-corner fit with
+the viewport check.
