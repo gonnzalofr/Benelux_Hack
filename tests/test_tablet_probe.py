@@ -587,6 +587,9 @@ def test_probe_speeds_fit_the_arm_caps_or_refuse_before_moving():
     assert (same.z_speed, same.approach_speed) == (PROBE_Z_SPEED, PROBE_APPROACH_SPEED)
     with pytest.raises(ValueError, match="DOBOT_Z_SPEED"):
         fit_arm_speeds(SETTINGS, z_speed=0.0, approach_speed=2.0)
+    # The probe never steps slower than its minimum: an arm capped below it is refused up front.
+    with pytest.raises(ValueError, match="DOBOT_APPROACH_SPEED.*0.5"):
+        fit_arm_speeds(SETTINGS, z_speed=10.0, approach_speed=0.3)
 
 
 # -- DOBOT_Z_MIN & deep hardware setup ----------------------------------------------------------

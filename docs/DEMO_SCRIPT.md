@@ -335,5 +335,6 @@ level file (`results/tablet_level.json`: the nominal frame centred on the probed
 affine corrector learns the rest from the first taps, so no four corner taps before the show.
 Without that calibration the bench knows no viewport size, so it does not check one: keep the
 page full screen (no address bar) for the whole run. After the stylus or the tablet moved,
-re-run the height probe, or add `--calibrate` (passed through) for a fresh four-corner fit with
-the viewport check.
+re-run the height probe first (it writes the level file: height and centre). `--calibrate`
+(passed through) is a separate step on top: a fresh four-corner XY fit with the viewport check.
+It does not re-measure the height.

@@ -61,6 +61,7 @@ MAX_FAR_STEP_MM = 2.5
 # accelerated at 16 mm/s^2, so a step of d mm peaked at sqrt(16 * d): 4 mm/s for 1 mm, 1.3 mm/s
 # for 0.1 mm.
 PROBE_APPROACH_SPEED = 4.0
+PROBE_MIN_STEP_SPEED = 0.5  # no probe step is slower (the tiniest fine steps)
 # Down to a height known to be clear of the glass. Capped at the old 12 mm/s: the start height
 # comes from --start-z or a level file, and a wrong one should not meet the glass at full speed.
 PROBE_Z_SPEED = min(DEFAULT_Z_SPEED, 12.0)
@@ -237,7 +238,7 @@ class ProbeSettings:
         step = max(z_from - z_to, 0.0)
         slow = min(self.approach_speed, math.sqrt(_OLD_STEP_ACCELERATION * step))
         if self.glass_z is None or step <= self.step_mm + _EPS:
-            return max(slow, 0.5)
+            return max(slow, PROBE_MIN_STEP_SPEED)
         return self._limit(z_to)
 
     def _limit(self, z: float) -> float:
@@ -288,6 +289,12 @@ def fit_arm_speeds(settings: ProbeSettings, z_speed: float, approach_speed: floa
     for name, value in (("DOBOT_Z_SPEED", z_speed), ("DOBOT_APPROACH_SPEED", approach_speed)):
         if isinstance(value, bool) or not (math.isfinite(value) and value > 0):
             raise ValueError(f"{name}={value!r} mm/s is not a positive speed")
+        if value < PROBE_MIN_STEP_SPEED:
+            raise ValueError(
+                f"{name}={value:g} mm/s is below the probe's slowest step "
+                f"({PROBE_MIN_STEP_SPEED:g} mm/s): the arm would refuse it mid-probe. Raise it "
+                "for the probe."
+            )
     z = min(settings.z_speed, z_speed)
     approach = min(settings.approach_speed, approach_speed, z)
     return replace(settings, z_speed=z, approach_speed=approach)

@@ -1415,6 +1415,28 @@ def test_an_early_deviation_cannot_redefine_the_expected_path():
     assert arm.position_suspect
 
 
+def test_a_dropped_move_is_resent_even_if_the_last_move_settled_during_dispatch():
+    class SettleThenDropDevice(FakeDevice):
+        """Accepted 0.5 mm short of x=220, it settles there while the next move is dropped."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.sent = []
+
+        def move_to(self, x, y, z, r):
+            self.sent.append((x, y, z))
+            if len(self.sent) == 1:
+                self.position[0] = 220.0  # the previous move finishes; this packet is lost
+                return
+            super().move_to(x, y, z, r)
+
+    device = SettleThenDropDevice(start=(219.5, 0.0, TABLET.hover_z, 0.0))
+    with make_arm(device) as arm:
+        arm.move_to(240.0, 0.0, TABLET.hover_z)
+        assert not arm.position_suspect
+    assert device.sent == [(240.0, 0.0, TABLET.hover_z)] * 2  # sent once more, then arrived
+
+
 def test_a_move_that_never_arrives_is_a_position_error():
     class StuckDevice(FakeDevice):
         def move_to(self, x, y, z, r):

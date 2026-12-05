@@ -1068,6 +1068,8 @@ class DobotArm:
 
         `start` is the pose read before sending: the off-path check measures against the line
         from there. Without it the first pose read here stands in (after dispatch, less strict).
+        "Nothing has moved" (for the resend) is judged from the first pose read here instead: the
+        previous move may still have settled a little between that read and the dispatch.
 
         Now and then the arm never executes a move (about 2 in 100 probe steps on the bench: no
         alarm, the pose sits exactly where it was). So if nothing has moved `RESEND_AFTER_S` after
@@ -1076,8 +1078,9 @@ class DobotArm:
         """
         sent_at = self.clock()
         deadline = sent_at + timeout_s
+        settled = self.pose()  # where the arm sat once the move was sent
         if start is None:
-            start = self.pose()
+            start = settled
         resent = False
         while True:
             now = self.pose()
@@ -1093,7 +1096,7 @@ class DobotArm:
             if (
                 not resent
                 and self.clock() - sent_at > RESEND_AFTER_S
-                and _distance(now, start) <= 0.1
+                and _distance(now, settled) <= 0.1
             ):
                 resent = True
                 print(f"dobot: no motion {RESEND_AFTER_S:g} s after a move: sending it again")
