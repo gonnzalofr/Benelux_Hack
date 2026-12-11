@@ -2,9 +2,11 @@
 
 **Benelux Robotics Hackathon — Embodied AI track** (`northstar` · `imec NL and partners` · `#beneluxroboticshackhton`)
 
+> **Status: Hackathon complete (archived).** The Benelux Robotics Hackathon (December 2026) has wrapped up. This repository is preserved as a read-only reference snapshot of the final hackathon build on `main`—including the complete offline simulation/demo stack, interactive judging pack, Dobot + iPad hardware bringup tooling, and automated test suite.
+
 Factory and lab robots lose accuracy the moment a mount is bumped, a tool bends, or temperature drifts — and recalibrating them normally requires a specialist and expensive metrology gear. **We inverted robot evaluation:** a **Dobot Magician** taps object grab points shown on a flat **€200 consumer 11" iPad**, the capacitive touchscreen measures where every tap landed at **0.096 mm/px** with zero human labelling, and an online **Dual-Frame adaptive corrector** re-aims the arm after every tap while a live offline chart tracks convergence and bump recovery.
 
-[How It Works](#how-it-works) · [Interactive Pitch Pack](#interactive-pitch-and-judging-pack-100-offline) · [Measured Hardware vs Simulation](#measured-hardware-vs-simulation-status) · [Quick Start](#quick-start-zero-hardware) · [Friday Demo Runbook](#friday-demo-preflight-and-bringup) · [Safety](#safety-by-design) · [Docs](#documentation) · [Layout](#repository-layout)
+[How It Works](#how-it-works) · [Interactive Pitch Pack](#interactive-pitch-and-judging-pack-100-offline) · [Measured Hardware vs Simulation](#measured-hardware-vs-simulation-status) · [Quick Start](#quick-start-zero-hardware) · [Hardware Demo Runbook](#hardware-demo-preflight-and-bringup) · [Safety](#safety-by-design) · [Docs](#documentation) · [Layout](#repository-layout)
 
 ---
 
@@ -51,7 +53,7 @@ Open these directly in any browser at the table — zero Wi-Fi or external CDNs 
 
 | Resource | Purpose | Controls / Notes |
 |---|---|---|
-| [`docs/pitch/judging-showcase.html`](docs/pitch/judging-showcase.html) | Interactive Judging Evidence Deck (**Creativity** & **Technical Execution**) | Hotkeys `[0]` Overview, `[1]` Creativity, `[2]` Technical Execution, `[T]` Dark/Light. Includes 30-seed curves, Jetson latency chart, 5-Change Stress Matrix, 5×8 `ResidualMap` heatmaps, and a drag-and-drop analyzer for Friday's real `results/trials.csv`. |
+| [`docs/pitch/judging-showcase.html`](docs/pitch/judging-showcase.html) | Interactive Judging Evidence Deck (**Creativity** & **Technical Execution**) | Hotkeys `[0]` Overview, `[1]` Creativity, `[2]` Technical Execution, `[T]` Dark/Light. Includes 30-seed curves, Jetson latency chart, 5-Change Stress Matrix, 5×8 `ResidualMap` heatmaps, and a drag-and-drop analyzer for real `results/trials.csv` logs. |
 | [`docs/pitch/ipad-four-instruments.html`](docs/pitch/ipad-four-instruments.html) | Isometric figure: 1 locked €200 iPad = 4 lab instruments | Keys `1`–`4`, `Space` next, `P` pause, `T` Dark/Light. |
 | [`docs/pitch/tap-bench-architecture.html`](docs/pitch/tap-bench-architecture.html) | Interactive isometric bench architecture (**simulation**) | `Space` tap, `B` bump 4 mm, `P` pause, `R` reset. Runs `AffineCorrector` + `SimTablet` math and is labelled `sim`. |
 | [`docs/pitch/JUDGING_GUIDE.md`](docs/pitch/JUDGING_GUIDE.md) | 3-minute spoken pitch playbook & Top 10 judge Q&As | 20-second hook, timed rubric beats, split Hardware vs Sim cheat sheet, and safe table choreography. |
@@ -67,7 +69,7 @@ python scripts/build_judging_showcase.py --in results/judging_benchmark.json --o
 
 ## Measured Hardware vs Simulation Status
 
-> **Honesty & verification rule:** we strictly separate **measured real-hardware / CI results** from **reproducible simulation benchmarks**. End-to-end closed-loop tap recovery on the physical Dobot + iPad rig is **pending Friday's live hardware run** — see [`docs/REVIEW_OF_APPROACH.md`](docs/REVIEW_OF_APPROACH.md) for our ranked risks and [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) for the morning bringup plan. Once real `results/trials.csv` logs exist, [`src/benelux_hack/bench_fit.py`](src/benelux_hack/bench_fit.py) fits real pose, noise `σ`, and `recommend_jump_mm(σ)` directly from hardware data.
+> **Honesty & verification rule:** we strictly separate **measured real-hardware / CI results** from **reproducible simulation benchmarks**. This archived snapshot preserves the verified hardware subsystem measurements below alongside the reproducible 30-seed `SimTablet` benchmarks and full hardware bringup tooling; [`src/benelux_hack/bench_fit.py`](src/benelux_hack/bench_fit.py) fits real pose, noise `σ`, and `recommend_jump_mm(σ)` directly from hardware `results/trials.csv` logs.
 
 ### A. Verified on Real Hardware & CI
 
@@ -78,7 +80,7 @@ python scripts/build_judging_showcase.py --in results/judging_benchmark.json --o
 | **Laptop CPU (dual 1080p streams)** | `233%` | **`72%`** (**3.2× lower**) | H.264 AUD splitter + in-process PyAV |
 | **iPad metrology & viewport lock** | ~75 CSS px (~14 mm Y) Safari chrome drift | **0.096 mm/px** (11" A16, 264 ppi), **0 mm** chrome drift | [`src/benelux_hack/screen.py`](src/benelux_hack/screen.py), [`app/static/screen.js`](app/static/screen.js) |
 | **Dobot safety & Jetson deploy path** | Unchecked `pydobot` queue startup | Convex workspace, `SetHOMECmd(31)`, 0.1 mm Z-probe, 3 mm gate, 50 ms stop-fence | [`docs/DOBOT.md`](docs/DOBOT.md), [`docs/DOBOT_ON_JETSON.md`](docs/DOBOT_ON_JETSON.md) |
-| **Automated CI verification** | — | **986 pytest tests passing**, `ruff check` & `ruff format` green, secret/binary guard | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+| **Automated CI verification** | — | **1,085 pytest tests passing** (`63` optional-dep skips), `ruff check` & `ruff format` green, secret/binary guard | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
 ### B. Reproducible Simulation Benchmarks (`SimTablet`, 30 seeds unless noted)
 
@@ -125,9 +127,9 @@ python scripts/camera_view.py --sim --open
 
 ---
 
-## Friday Demo Preflight and Bringup
+## Hardware Demo Preflight and Bringup
 
-Follow the fast-path **[`docs/MORNING_CHECKLIST.md`](docs/MORNING_CHECKLIST.md)**, the full **[`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md)**, and **[`docs/SETUP_AND_CALIBRATION.md`](docs/SETUP_AND_CALIBRATION.md)**. Keep a hand near the **Dobot base power switch** whenever a command includes `--yes`.
+Follow the fast-path **[`docs/MORNING_CHECKLIST.md`](docs/MORNING_CHECKLIST.md)**, the full **[`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md)**, and **[`docs/SETUP_AND_CALIBRATION.md`](docs/SETUP_AND_CALIBRATION.md)**. Use `python scripts/morning_setup.py --launch-services` to start the tablet app and live chart. Only after completing homing, anchoring, and Z-bed probing below, you can run either `run_tap_bench.py` directly or the one-command physical Dobot demo wrapper `python scripts/demo.py` (which passes `--yes` to `run_tap_bench.py` and moves the arm). Keep a hand near the **Dobot base power switch** whenever running `scripts/demo.py` or any command with `--yes`.
 
 ```powershell
 # 1. One-command status + launch tablet app (:5000) & live chart (:8050), then print timestamped run plan
@@ -221,25 +223,25 @@ Mandatory hackathon social tags for X / LinkedIn posts (drafts in [`docs/DEMO_SC
 - **`src/benelux_hack/`** — shared library (pure-stdlib core where possible):
   - *Bench & learning:* `bench.py` (`TabletFrame`, `AffineCorrector`, `MapCorrector`, `ResidualMap`, `TrialLog`), `bench_sim.py` (`SimTablet`), `bench_fit.py` (real-to-sim empirical fit & `recommend_jump_mm`), `bench_app.py` (`AppClient`, `VLMTargetResolver`, retries), `neural_corrector.py` (in-context Transformer + pure-NumPy `.npz` runtime), `judging_bench.py` (30-seed benchmark suite).
   - *Hardware & safety:* `config.py` (`.env` loader), `safety.py` (`safe_robot()`), `bump_pause.py` (Safe Bump Pause hover lock), `dobot.py` (`DobotArm`, workspace box, `SetHOMECmd`), `remote_dobot.py` (Jetson HTTP client), `tablet_probe.py` (5-point capacitive bed levelling), `preflight.py` (shared read-only checks), `arm.py` & `sim.py` (SO-101 MuJoCo interface).
-  - *Tablet kiosk, vision & VLM:* `screen.py` (single-URL remote iPad modes), `board.py` (ChArUco board math), `vision.py` (intrinsics/extrinsics/triangulation), `cameras.py` & `wendy_camera.py` (local + low-latency Jetson PyAV/AUD cameras), `camera_scene.py` (3D live scene builder), `latency.py` (optical ArUco clock math), `vlm_grab.py` (stdlib GPU VLM client).
+  - *Tablet kiosk, vision & VLM:* `screen.py` (single-URL remote iPad modes), `board.py` (ChArUco board math), `vision.py` (intrinsics/extrinsics/triangulation), `cameras.py` & `wendy_camera.py` (local + low-latency Jetson PyAV/AUD cameras), `camera_scene.py` (3D live scene builder), `camera_target.py` (camera-based target finder), `screen_camera.py` (optional corner-marker screen check), `latency.py` (optical ArUco clock math), `vlm_grab.py` (stdlib GPU VLM client).
 - **`scripts/`** — CLI entry points:
-  - *Preflight & bringup:* `morning_setup.py`, `doctor.py`, `demo_preflight.py` (`--rehearse`), `dobot_check.py`, `dobot_grid_test.py`, `tablet_probe.py`, `ipad_screen.py`, `run_tap_bench.py`.
+  - *Preflight & bringup:* `demo.py`, `morning_setup.py`, `doctor.py`, `demo_preflight.py` (`--rehearse`), `dobot_check.py`, `dobot_grid_test.py`, `tablet_probe.py`, `ipad_screen.py`, `run_tap_bench.py`.
   - *Charts, sim & judging:* `live_chart.py`, `push_results_hf.py`, `sim_tap_bench.py`, `sim_bench_view.py`, `benchmark_judging.py`, `build_judging_showcase.py`, `train_neural_corrector.py`.
-  - *VLM, cameras & SO-101:* `vlm_server.py`, `vlm_predict.py`, `camera_view.py`, `camera_calibrate.py`, `camera_latency.py`, `camera_layout_study.py`, `board_server.py`, `latency_page.py`, `fetch_sim_assets.py`, `sim_pick_place.py`.
+  - *VLM, cameras & SO-101:* `vlm_server.py`, `vlm_predict.py`, `camera_view.py`, `camera_calibrate.py`, `camera_latency.py`, `camera_layout_study.py`, `camera_target_eval.py`, `camera_check.py`, `make_markers.py`, `board_server.py`, `latency_page.py`, `fetch_sim_assets.py`, `sim_pick_place.py`.
 - **`app/`** — tablet test app (`app/server.py`, `app/static/index.html`, `app/static/screen.js`, `app/objects.json`, `app/API.md`).
 - **`chart/` & `space/`** — zero-dependency offline live accuracy chart (`?ymax=` cap, threshold pills, Pause for Bump) and Hugging Face Space card.
 - **`viz/`** — 3D camera field viewer HTML (`viz/camera_view.html`).
 - **`jetson/dobot_service/`** — containerized WendyOS HTTP service (`app.py`, `Dockerfile`, `wendy.json`, `sync_driver.py`).
 - **`docs/pitch/`** — offline interactive HTML pitch visuals, Anatomy build scripts, and judging guide.
-- **`tests/`** — 986 pytest unit and integration tests run in CI.
+- **`tests/`** — 1,085 pytest unit and integration tests passing in CI (plus 63 optional-dependency skips).
 
 ---
 
-## Contributing
+## Archive & Local Verification
 
-All changes go through a pull request (no direct pushes to `main`). Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for the branch/PR workflow and [`REVIEW.md`](REVIEW.md) for the rules every PR is checked against.
+This repository is archived (read-only) following the Benelux Robotics Hackathon. For historical workflow and safety review standards, see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`REVIEW.md`](REVIEW.md).
 
-Before opening a PR, run the repo checks as separate commands (Windows PowerShell 5.1 does not support `&&`):
+If you fork or run the codebase locally, run the repo checks as separate commands (Windows PowerShell 5.1 does not support `&&`):
 
 ```powershell
 ruff check .
