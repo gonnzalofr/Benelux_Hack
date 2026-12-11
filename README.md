@@ -2,7 +2,7 @@
 
 **Benelux Robotics Hackathon — Embodied AI track** (`northstar` · `imec NL and partners` · `#beneluxroboticshackhton`)
 
-> **Status: Hackathon complete (archived).** The Benelux Robotics Hackathon (December 2026) has wrapped up. This repository is preserved as a read-only reference snapshot of the final hackathon build (through PR #74, tagged `v1.0-hackathon`)—including the complete offline simulation/demo stack, interactive judging pack, Dobot + iPad hardware bringup tooling, and automated test suite.
+> **Status: Hackathon complete (archived).** The Benelux Robotics Hackathon (December 2026) has wrapped up. This repository is preserved as a read-only reference snapshot of the final hackathon build on `main`—including the complete offline simulation/demo stack, interactive judging pack, Dobot + iPad hardware bringup tooling, and automated test suite.
 
 Factory and lab robots lose accuracy the moment a mount is bumped, a tool bends, or temperature drifts — and recalibrating them normally requires a specialist and expensive metrology gear. **We inverted robot evaluation:** a **Dobot Magician** taps object grab points shown on a flat **€200 consumer 11" iPad**, the capacitive touchscreen measures where every tap landed at **0.096 mm/px** with zero human labelling, and an online **Dual-Frame adaptive corrector** re-aims the arm after every tap while a live offline chart tracks convergence and bump recovery.
 
@@ -129,7 +129,7 @@ python scripts/camera_view.py --sim --open
 
 ## Hardware Demo Preflight and Bringup
 
-Follow the fast-path **[`docs/MORNING_CHECKLIST.md`](docs/MORNING_CHECKLIST.md)**, the full **[`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md)**, and **[`docs/SETUP_AND_CALIBRATION.md`](docs/SETUP_AND_CALIBRATION.md)** (or launch the bundled demo services with `python scripts/demo.py`). Keep a hand near the **Dobot base power switch** whenever a command includes `--yes`.
+Follow the fast-path **[`docs/MORNING_CHECKLIST.md`](docs/MORNING_CHECKLIST.md)**, the full **[`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md)**, and **[`docs/SETUP_AND_CALIBRATION.md`](docs/SETUP_AND_CALIBRATION.md)**. Use `python scripts/morning_setup.py --launch-services` to start the tablet app and live chart. Only after completing homing, anchoring, and Z-bed probing below, you can run either `run_tap_bench.py` directly or the one-command physical Dobot demo wrapper `python scripts/demo.py` (which passes `--yes` to `run_tap_bench.py` and moves the arm). Keep a hand near the **Dobot base power switch** whenever running `scripts/demo.py` or any command with `--yes`.
 
 ```powershell
 # 1. One-command status + launch tablet app (:5000) & live chart (:8050), then print timestamped run plan
